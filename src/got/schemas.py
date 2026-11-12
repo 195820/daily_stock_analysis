@@ -311,6 +311,11 @@ class SectorDetail(BaseModel):
         default=None,
         description="主线入口类型：backstop=P1 回调兜底；None=常规主线/其他",
     )
+    lane: Optional[str] = Field(
+        default=None,
+        description="输出桶归属：mainline / ambush / cooling / exhausted / defensive / near_miss。"
+                    "enabled 相位机不再产出 ambush state，下游角色判断读 lane，state 只保留状态机语义与审计",
+    )
     tier: Optional[str] = None  # S / A / B
     mainline_quality: Optional[str] = Field(
         default=None,
@@ -886,6 +891,15 @@ class SectorIntel(BaseModel):
         default="mainline",
         description="mainline / ambush / cooling / independent / holding"
                     "（holding=H1 持仓补入，仅存于 UnifiedContext.holdings_intel，不进选股通道）",
+    )
+    lane: Optional[str] = Field(
+        default=None,
+        description="Node 2 输出桶归属（mainline/ambush/cooling/exhausted/defensive）；"
+                    "enabled 下 state 不再产出 ambush，角色判断读 lane",
+    )
+    entry_role: Optional[str] = Field(
+        default=None,
+        description="主线入口类型：backstop=P1 回调兜底；None=常规主线/其他（归因用，不改排序）",
     )
     mainline_tier: Optional[str] = Field(default=None, description="S / A / B（仅 mainline，来自 Node 2 MainlineGroup.tier）")
     mainline_quality: Optional[str] = Field(default=None, description="strong / weak（仅 mainline）")

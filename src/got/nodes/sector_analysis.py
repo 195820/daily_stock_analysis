@@ -1608,6 +1608,9 @@ class SectorAnalysisNode:
                 coverage["missing"].append(info.get("name", ""))
                 continue
             details.append(detail)
+            # 2026-11-12：补拉板块不进输出桶，但 H1 持仓守卫需要角色证据；
+            # 按同一口径补 lane（enabled 无 ambush state，改由 6 维分判定）。
+            detail.lane = self._lane_for_detail(detail)
             coverage["tracked"].append(detail.name)
 
         if coverage["missing"]:
@@ -1825,6 +1828,45 @@ class SectorAnalysisNode:
     # 单板块分析流水线
     # =================================================================
 
+    @staticmethod
+    def _recommended_action(
+        mode: str,
+        state: str,
+        lifecycle_state: Optional[LifecycleState],
+        legacy_lifecycle: Optional[LifecycleInfo],
+        rrg_quadrant: str = "",
+    ) -> Optional[str]:
+        """板块推荐操作文本（纯展示，无决策消费者）。
+
+        enabled：launch（P1 回调兜底）与 expansion 同属可交易主升段。2026-11-10
+        launch 由 ambush 改映射 active_mainline 后，若仍只认 expansion 会出现
+        「Phase 2 priority=95 但 action=reduce_or_hold」的文本回归，故一并给 buy。
+        legacy：保留 RRG 象限 + 生命周期映射。
+        """
+        if mode == "enabled":
+            if state == "ambush":
+                return "buy"
+            if state == "active_mainline":
+                if lifecycle_state is not None and lifecycle_state.phase in (
+                    PHASE_LAUNCH, PHASE_EXPANSION,
+                ):
+                    return "buy"
+                return "reduce_or_hold"
+            if state == "high_position_cooling":
+                return "reduce_or_hold"
+            if state == "exhausted_mainline":
+                return "exit"
+            return None
+        if state == "active_mainline" and rrg_quadrant in ("leading", "improving"):
+            return _LIFECYCLE_ACTION_MAP.get(
+                legacy_lifecycle.phase if legacy_lifecycle else "mature",
+            )
+        if state == "exhausted_mainline":
+            return "exit"
+        if state == "high_position_cooling":
+            return "reduce_or_hold"
+        return None
+
     def _analyze_single_sector(
         self,
         sector_info: dict,
@@ -1975,8 +2017,8 @@ class SectorAnalysisNode:
                 overheat_level=overheat_level,
                 break_signals={
                     "price_chg_5d": price_chg_5d,
-                    "above_ma20": bool(above_ma20),
-                    "high20_pos": float(high20_pos),
+                    "above_ma20": above_ma20,
+                    "high20_pos": high20_pos,
                     "overheat_level": overheat_level,
                     "score_drop": score_drop,
                 },
@@ -2008,8 +2050,8 @@ class SectorAnalysisNode:
             tier = self._classify_mainline_tier(sector_info, indicators)
             break_signals = {
                 "price_chg_5d": round(float(price_chg_5d), 4) if price_chg_5d is not None else None,
-                "above_ma20": bool(above_ma20),
-                "high20_pos": round(float(high20_pos), 4),
+                "above_ma20": above_ma20,
+                "high20_pos": round(float(high20_pos), 4) if high20_pos is not None else None,
                 "overheat_level": overheat_level,
                 "score_drop": round(float(score_drop), 2),
             }
@@ -2070,29 +2112,9 @@ class SectorAnalysisNode:
             lifecycle = self._classify_lifecycle_v3(rrg, prev_days)
 
         # 7) 推荐操作
-        action: Optional[str] = None
-        if mode == "enabled":
-            # 只是建议文本；最终 buy 仍需 Node 6、选股与 Phase 2 闸门
-            if state == "ambush":
-                action = "buy"
-            elif state == "active_mainline":
-                action = "buy" if (
-                    lifecycle_state is not None and lifecycle_state.phase == PHASE_EXPANSION
-                ) else "reduce_or_hold"
-            elif state == "high_position_cooling":
-                action = "reduce_or_hold"
-            elif state == "exhausted_mainline":
-                action = "exit"
-            else:
-                action = None
-        elif state == "active_mainline" and rrg.quadrant in ("leading", "improving"):
-            action = _LIFECYCLE_ACTION_MAP.get(
-                lifecycle.phase if lifecycle else "mature",
-            )
-        elif state == "exhausted_mainline":
-            action = "exit"
-        elif state == "high_position_cooling":
-            action = "reduce_or_hold"  # 高位降温：防新买入，持仓者减仓/持有
+        action = self._recommended_action(
+            mode, state, lifecycle_state, lifecycle, rrg.quadrant,
+        )
 
         # 8) 主线质量：B级标记为 weak（仅 active/exhausted 视为"主线质量"）
         mainline_quality: Optional[str] = None
@@ -2974,30 +2996,41 @@ class SectorAnalysisNode:
         lifecycle_phase: str = "",
         *,
         overheat: Optional[OverheatSeverity] = None,
-    ) -> tuple[Optional[float], bool, float, str]:
+    ) -> tuple[Optional[float], Optional[bool], Optional[float], str]:
         """计算状态机的破位/未破位判据信号。
 
         返回 (price_chg_5d, above_ma20, high20_pos, overheat_level)。
         price_chg_5d 用真实 5 日涨幅（不随当日截面排名变），是区分
         high_position_cooling（回调未破位）与 exhausted_mainline（破位）的主判据。
 
+        历史不足时返回 None（数据未知），不伪造成 False/1.0：
+        - <5 根：price_chg_5d=None；
+        - <20 根：above_ma20=None、high20_pos=None（MA20/20 日高算不出来）。
+        enabled 据此走 neutral；legacy `_apply_state_machine` 的 `not above_ma20`
+        对 None 仍为 True（保持旧行为），但 high20_pos 已加 None 守卫。
+
         `overheat` 传入时直接用其 level，跳过内部重复检测（enabled 路径：过热对象
         已按「previous phase + next_age」算过一次，不执行两遍 9 维检测）；
         未传（legacy）走原逻辑。
         """
         if df is None or len(df) == 0:
-            return None, False, 1.0, "normal"
+            return None, None, None, "normal"
         close = df["close"]
         # 全部转 native 类型：pandas 比较/除法产出 numpy 标量，沿 context 泄漏进 Phase 2 会崩序列化
-        price_chg_5d = float(close.iloc[-1] / close.iloc[-5] - 1.0) if len(close) >= 5 and close.iloc[-5] > 0 else 0.0
-        above_ma20 = bool(
-            close.iloc[-1] > close.rolling(20).mean().iloc[-1]
-            if len(close) >= 20 else False
+        price_chg_5d = (
+            float(close.iloc[-1] / close.iloc[-5] - 1.0)
+            if len(close) >= 5 and close.iloc[-5] > 0 else None
         )
-        if len(close) >= 20 and max(close.iloc[-20:]) > 0:
-            high20_pos = float(close.iloc[-1] / max(close.iloc[-20:]))
+        if len(close) >= 20:
+            ma20 = close.rolling(20).mean().iloc[-1]
+            above_ma20 = bool(close.iloc[-1] > ma20) if pd.notna(ma20) else None
         else:
-            high20_pos = 1.0
+            above_ma20 = None
+        if len(close) >= 20:
+            max20 = max(close.iloc[-20:])
+            high20_pos = float(close.iloc[-1] / max20) if max20 > 0 else None
+        else:
+            high20_pos = None
         if overheat is not None:
             overheat_level = overheat.level
         else:
@@ -3053,8 +3086,8 @@ class SectorAnalysisNode:
         rs_momentum: float,
         strength_score: float,
         price_chg_5d: Optional[float],
-        above_ma20: bool,
-        high20_pos: float,
+        above_ma20: Optional[bool],
+        high20_pos: Optional[float],
         overheat_level: str,
         today_change: Optional[float],
         score_drop: float,
@@ -3096,7 +3129,7 @@ class SectorAnalysisNode:
         broken = bool(
             (price_chg_5d is not None and price_chg_5d <= 0)
             or (not above_ma20)
-            or (overheat_level == "exhausted" and high20_pos < 0.60)
+            or (overheat_level == "exhausted" and high20_pos is not None and high20_pos < 0.60)
             or (score_drop >= 20)
         )
 
@@ -3417,12 +3450,12 @@ class SectorAnalysisNode:
 
         # 破位判据输入快照（P2-5 落盘：broken = OR(price_chg_5d<=0, 跌破MA20,
         # overheat exhausted 且 high20_pos<0.60, 单日崩>=20, 单日暴跌<-4%)）
-        # 强制转 native 类型：above_ma20 是 numpy 比较结果（np.bool_），
-        # round(np.float64) 也保持 numpy 标量，袋子里混 numpy 会导致 Phase 2 序列化崩溃
+        # above_ma20/high20_pos 已在 _compute_break_signals 转 native（None=数据不足）；
+        # price_chg_5d/score_drop 仍 round 防 numpy 标量混入 Phase 2 序列化。
         break_signals = {
             "price_chg_5d": round(float(price_chg_5d), 4) if price_chg_5d is not None else None,
-            "above_ma20": bool(above_ma20),
-            "high20_pos": round(float(high20_pos), 4),
+            "above_ma20": above_ma20,
+            "high20_pos": round(float(high20_pos), 4) if high20_pos is not None else None,
             "overheat_level": overheat_level,
             "score_drop": round(float(score_drop), 2),
         }
@@ -4160,11 +4193,40 @@ class SectorAnalysisNode:
         except (TypeError, ValueError):
             return 0.0
 
+    @classmethod
+    def _lane_for_detail(cls, detail: "SectorDetail") -> Optional[str]:
+        """单板块输出桶归属（持仓补拉等未走 `_build_mainline_output` 的路径用）。
+
+        enabled 下状态机只产 5 态（无 ambush），埋伏角色改由 6 维分判定：
+        neutral + accumulation_score ≥ floor → ambush。legacy 仍按 state 映射。
+        """
+        state = detail.state
+        if state == "active_mainline":
+            return "mainline"
+        if state == "high_position_cooling":
+            return "cooling"
+        if state == "exhausted_mainline":
+            return "exhausted"
+        if state == "defensive_rotation":
+            return "defensive"
+        if state == "ambush":
+            return "ambush"
+        if state == "neutral":
+            score = detail.accumulation_score
+            if score is not None and score >= cls.AMBUSH_SCORE_FLOOR:
+                return "ambush"
+        return None
+
     def _select_ambush_by_score(self, analyzed, used_codes):
-        """6 维埋伏分排序（Track1 状态机 + Track2 补位），enabled/legacy 共用。"""
+        """6 维埋伏分排序（Track1 状态机 + Track2 补位，enabled/legacy 共用）。
+
+        enabled 相位机不产出 `ambush` state → Track1 恒空，实际只有 Track2（6 维分）；
+        Track1 保留给 legacy 兼容，`AMBUSH_TRACK1_MAX` 只在 legacy 生效。
+        """
         excluded_states = {"active_mainline", "exhausted_mainline",
                            "high_position_cooling", "defensive_rotation"}
         score = self._ambush_rank_score
+        # 仅 legacy 会命中；enabled 走下方 Track2
         track1 = [s for s in analyzed if s.state == "ambush" and s.code not in used_codes]
         track1.sort(key=score, reverse=True)
         track1 = track1[:self.AMBUSH_TRACK1_MAX]
@@ -4414,6 +4476,21 @@ class SectorAnalysisNode:
                 if (s.overheat_severity or 0) > 0.3:
                     _family_overheat_count[fg] = _family_overheat_count.get(fg, 0) + 1
         crowded_families = [fg for fg, cnt in _family_overheat_count.items() if cnt >= 3]
+
+        # ── lane 盖章（输出桶归属，2026-11-12）──
+        # enabled 相位机不再产出 ambush state；下游角色判断统一读 lane，
+        # state 只保留状态机语义与审计。top_by_score 是描述桶，不盖章。
+        for _group in mainline_groups:
+            for _member in _group.members:
+                _member.lane = "mainline"
+        for _s in ambush_list:
+            _s.lane = "ambush"
+        for _s in cooling_list:
+            _s.lane = "cooling"
+        for _s in exhausted_mainline:
+            _s.lane = "exhausted"
+        for _s in defensive:
+            _s.lane = "defensive"
 
         return SectorContext(
             active_mainline=mainline_groups,

@@ -305,19 +305,26 @@ def _anchor_from_age(age: int, trade_date: date, calendar: Sequence[date]) -> Op
     return calendar[pos]
 
 
-def _bootstrap_age(evidence: LifecycleEvidence, calendar: Sequence[date]) -> tuple[int, Optional[date]]:
+def _bootstrap_age(
+    evidence: LifecycleEvidence,
+    calendar: Sequence[date],
+) -> tuple[int, Optional[date], bool]:
     """legacy bootstrap 年龄：wave_start 到当日的交易日数，缺失时用 mainline_days 兜底。
 
-    Returns: (age, adjusted_anchor)。age 至少 1。
+    Returns: (age, adjusted_anchor, reliable)。
+    - wave_start 可定位 → (真实年龄, wave_start, True)；
+    - 缺失/不可定位 → (max(1, mainline_days), 反算 anchor, False)。
+      不再用 `max(mainline_days, MATURE_FLOOR=11)` 伪造 mature；兜底年龄只作
+      相位近似，调用方须把 data_status 标 unknown。
     """
     index = _calendar_index(calendar)
     trade_date = evidence.trade_date
     if evidence.legacy_wave_start is not None and trade_date in index:
         age = _phase_age(evidence.legacy_wave_start, trade_date, index)
         if age is not None and age >= 1:
-            return age, evidence.legacy_wave_start
-    fallback = max(int(evidence.legacy_mainline_days or 0), MATURE_FLOOR)
-    return fallback, _anchor_from_age(fallback, trade_date, calendar)
+            return age, evidence.legacy_wave_start, True
+    fallback = max(1, int(evidence.legacy_mainline_days or 1))
+    return fallback, _anchor_from_age(fallback, trade_date, calendar), False
 
 
 # =============================================================================
@@ -356,7 +363,7 @@ def transition_lifecycle(
     # 旧状态 exhausted_mainline → phase=decline（healthy=0/weak=0），与硬破位同终态，
     # 但保留了 wave_start 锚日，使首日被路由的板块也有 LifecycleInfo。
     if previous is None and evidence.legacy_state in LEGACY_MAINLINE_STATES:
-        age, anchor = _bootstrap_age(evidence, cal)
+        age, anchor, age_reliable = _bootstrap_age(evidence, cal)
         if evidence.trend_broken is True or evidence.legacy_state == "exhausted_mainline":
             # 首日即破位：保留 bootstrap 锚日，但相位必须是 decline（不能因旧状态是
             # active_mainline 就当成健康中段）
@@ -382,12 +389,16 @@ def transition_lifecycle(
             peak_close=evidence.close,
             last_observation_date=trade_date,
             transition_reason=REASON_LEGACY_BOOTSTRAP,
-            data_status="ok" if in_calendar else "unknown",
+            data_status="ok" if (in_calendar and age_reliable) else "unknown",
         )
 
     # ── 3) 硬破位优先（过热/拥挤不豁免年龄，也不因年龄豁免风险）──
     if evidence.trend_broken is True:
         anchor = previous.anchor_date if previous is not None else None
+        if anchor is None:
+            # 首日/无锚破位：以当日为 decline 起点落账，次日才能 hydrate。
+            # 不猜历史 anchor（legacy wave_start 可能属于 neutral/defensive 段）。
+            anchor = trade_date
         peak = previous.peak_close if previous is not None else evidence.close
         age = _phase_age(anchor, trade_date, index)
         return LifecycleState(
@@ -400,7 +411,7 @@ def transition_lifecycle(
             peak_close=peak,
             last_observation_date=trade_date,
             transition_reason=REASON_HARD_BREAK,
-            data_status="ok" if (age is not None or anchor is None) else "unknown",
+            data_status="ok" if age is not None else "unknown",
         )
 
     launch_ok = can_start(evidence)
@@ -524,7 +535,7 @@ def phase_age_inputs(
     """
     if previous is None and evidence.bar_complete \
             and evidence.legacy_state in LEGACY_MAINLINE_STATES:
-        age, _anchor = _bootstrap_age(evidence, calendar)
+        age, _anchor, _reliable = _bootstrap_age(evidence, calendar)
         if evidence.legacy_state == "exhausted_mainline":
             return PHASE_DECLINE, age
         phase = _phase_for_age(age)

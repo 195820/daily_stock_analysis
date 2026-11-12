@@ -21,6 +21,7 @@ from src.got.sector_lifecycle import (
     build_lifecycle_evidence,
     can_start,
     compute_launch_score,
+    dormant_state,
     get_lifecycle_mode,
     is_trend_broken,
     lifecycle_state_from_prev_trend,
@@ -388,13 +389,49 @@ class TestBootstrap(TestCase):
         self.assertEqual(st.healthy_days, 0)
         self.assertEqual(st.transition_reason, "legacy_bootstrap")
 
-    def test_broken_first_day_without_legacy_mainline_state_has_no_anchor(self):
-        """无旧主线状态又当日破位：decline 但无锚（不猜 anchor）。"""
+    def test_broken_first_day_without_legacy_mainline_state_anchors_today(self):
+        """无旧主线状态又当日破位：decline 以当日为锚，次日可 hydrate。"""
         ev = evidence(0, legacy_state="neutral", r5=-0.02, above=False)
         st = transition_lifecycle(None, ev, CAL)
         self.assertEqual(st.phase, PHASE_DECLINE)
-        self.assertIsNone(st.anchor_date)
+        self.assertEqual(st.anchor_date, CAL[0])
+        self.assertEqual(st.phase_age, 1)
+        self.assertEqual(st.data_status, "ok")
         self.assertEqual(st.transition_reason, "hard_break")
+        # 次日仍破位：anchor 不丢，age 递增
+        st2 = transition_lifecycle(
+            st,
+            evidence(1, legacy_state="exhausted_mainline", r5=-0.02, above=False),
+            CAL,
+        )
+        self.assertEqual(st2.anchor_date, CAL[0])
+        self.assertEqual(st2.phase_age, 2)
+
+    def test_hard_break_with_unanchored_previous_anchors_today(self):
+        """前一日存在但无 anchor（dormant）→ 硬破位以当日补锚。"""
+        st = transition_lifecycle(
+            dormant_state(),
+            evidence(1, legacy_state="neutral", r5=-0.02, above=False),
+            CAL,
+        )
+        self.assertEqual(st.phase, PHASE_DECLINE)
+        self.assertEqual(st.anchor_date, CAL[1])
+        self.assertEqual(st.phase_age, 1)
+
+    def test_bootstrap_fallback_uses_mainline_days_not_mature_floor(self):
+        """无 wave_start 时用 mainline_days，不再强制 MATURE_FLOOR=11。"""
+        ev = evidence(20, legacy_state="active_mainline", legacy_mainline_days=2)
+        st = transition_lifecycle(None, ev, CAL)
+        self.assertEqual(st.phase, PHASE_LAUNCH)
+        self.assertEqual(st.phase_age, 2)
+        self.assertEqual(st.data_status, "unknown")
+
+    def test_bootstrap_fallback_age_12_is_mature_not_floor_11(self):
+        ev = evidence(20, legacy_state="active_mainline", legacy_mainline_days=12)
+        st = transition_lifecycle(None, ev, CAL)
+        self.assertEqual(st.phase, PHASE_MATURE)
+        self.assertEqual(st.phase_age, 12)
+        self.assertEqual(st.data_status, "unknown")
 
     def test_exhausted_mainline_maps_to_decline(self):
         ev = evidence(20, legacy_state="exhausted_mainline", legacy_wave_start=CAL[5])
@@ -417,6 +454,12 @@ class TestBootstrap(TestCase):
         prev_phase, age = phase_age_inputs(st, evidence(4), CAL)
         self.assertEqual(prev_phase, PHASE_EXPANSION)
         self.assertEqual(age, 5)
+
+    def test_phase_age_inputs_bootstrap_fallback_uses_mainline_days(self):
+        ev = evidence(20, legacy_state="active_mainline", legacy_mainline_days=2)
+        phase, age = phase_age_inputs(None, ev, CAL)
+        self.assertEqual(phase, PHASE_LAUNCH)
+        self.assertEqual(age, 2)
 
     def test_lifecycle_state_from_prev_trend_requires_three_fields(self):
         self.assertIsNone(lifecycle_state_from_prev_trend(None))

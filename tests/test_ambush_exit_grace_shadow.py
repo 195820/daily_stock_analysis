@@ -95,6 +95,10 @@ class TestAmbushExitGraceShadow(unittest.TestCase):
             shutil.rmtree(_TEST_DAY_DIR)
         elif _TEST_DAY_DIR.exists():
             _TEST_DAY_DIR.unlink()
+        # 本文件测的是 legacy 状态机边 E14；.env 可能为 enabled，显式钉 legacy。
+        self._mode_patch = patch.dict(os.environ, {"GOT_NODE2_LIFECYCLE": "legacy"})
+        self._mode_patch.start()
+        self.addCleanup(self._mode_patch.stop)
         self.node = ag.AggregatorNode.__new__(ag.AggregatorNode)
         self.node._run_date = _FIXED_TODAY
 
@@ -224,6 +228,19 @@ class TestAmbushExitGraceShadow(unittest.TestCase):
         bk01 = next(r for r in record["records"] if r["sector_code"] == "BK01")
         self.assertFalse(bk01["grace_would_hold"])  # 过去事件不入窗
         self.assertIsNone(bk01["nearest_event"])
+
+    # T9 ─────────────────────────────────────────────────────────
+    def test_t9_enabled_mode_marks_not_applicable(self):
+        """enabled 无 ambush state：不查 DB，落 N/A 标记而不是恒空样本。"""
+        with patch.dict(os.environ, {"GOT_NODE2_LIFECYCLE": "enabled"}):
+            with patch("src.storage.DatabaseManager",
+                       side_effect=AssertionError("enabled 不应查询 DB")):
+                self.node._compute_ambush_exit_grace_shadow(None, _news_with_events([]))
+        record = json.loads(_SHADOW_FILE.read_text(encoding="utf-8"))
+        self.assertEqual(record["status"], "not_applicable")
+        self.assertEqual(record["mode"], "enabled")
+        self.assertEqual(record["grace_candidates_count"], 0)
+        self.assertEqual(record["records"], [])
 
 
 if __name__ == "__main__":

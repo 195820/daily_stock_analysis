@@ -1193,6 +1193,19 @@ class AggregatorNode:
 
     # ── H1 持仓专属情报（2026-10-27，原则②供数）───────────────
 
+    @staticmethod
+    def _iter_sector_bucket_details(sector: SectorContext):
+        """遍历 Node 2 所有输出桶里的 SectorDetail（主线组展开 members）。"""
+        for group in getattr(sector, "active_mainline", None) or []:
+            for member in getattr(group, "members", None) or []:
+                yield member
+        for field in (
+            "exhausted_mainline", "ambush", "near_miss_ambush",
+            "defensive_rotation", "cooling_down", "top_by_score",
+        ):
+            for item in getattr(sector, field, None) or []:
+                yield item
+
     def _build_holdings_intel(
         self,
         sector: SectorContext,
@@ -1225,6 +1238,11 @@ class AggregatorNode:
         detail_by_name: dict[str, SectorDetail] = {}
         for detail in (getattr(sector, "holdings_sectors", None) or []):
             if detail and detail.name:
+                detail_by_name[detail.name] = detail
+        # 2026-11-12：诉求板块若在 Node 2 任一输出桶（未 confirmed 但有 role），
+        # 用真实 detail 覆盖“仅强度”分支，保留 lane/entry_role 供 H1 守卫判断。
+        for detail in self._iter_sector_bucket_details(sector):
+            if detail and detail.name and detail.name not in detail_by_name:
                 detail_by_name[detail.name] = detail
 
         strength_lookup = getattr(sector, "strength_lookup", None) or {}
@@ -1262,6 +1280,8 @@ class AggregatorNode:
                 sector_type="concept",
                 board_state=getattr(detail, "state", None),
                 sector_role="holding",
+                lane=getattr(detail, "lane", None),
+                entry_role=getattr(detail, "entry_role", None),
                 tech_score=round(float(detail.strength_score), 1),
                 tech_detail=(
                     f"state={getattr(detail, 'state', '')}, "
@@ -2539,6 +2559,7 @@ class AggregatorNode:
             code=candidate.sector_code,
             name=candidate.sector_name,
             state="ambush",
+            lane="ambush",
             strength_score=strength,
             lifecycle=lifecycle,
         )
@@ -2689,6 +2710,8 @@ class AggregatorNode:
             sector_type="concept",
             board_state=getattr(detail, "state", None) if detail else None,
             sector_role=sector_role,
+            lane=getattr(detail, "lane", None) if detail else None,
+            entry_role=getattr(detail, "entry_role", None) if detail else None,
             mainline_tier=role_info.get("tier"),
             mainline_quality=role_info.get("quality"),
             mainline_days=role_info.get("mainline_days"),
@@ -3314,6 +3337,27 @@ class AggregatorNode:
         当日 E14 判据用当日 DB 行（rrg_momentum_ema / strength_score，0-100 口径，
         与 _apply_state_machine 同源落库）。落 shadow_ambush_exit_grace.json。
         """
+        if get_lifecycle_mode() == "enabled":
+            # E14（ambush→neutral）是 legacy 状态机边；enabled 相位机不产出 ambush state，
+            # 继续按 state 过滤只会得到恒空样本，落 N/A 标记避免误读为“无出场”。
+            record = {
+                "date": self._run_date.strftime("%Y%m%d"),
+                "switch": True,
+                "mode": "enabled",
+                "status": "not_applicable",
+                "reason": "enabled 相位机不产出 ambush state；E14 是 legacy 状态机边",
+                "grace_candidates_count": 0,
+                "records": [],
+            }
+            day_dir = Path("data/got_daily") / self._run_date.strftime("%Y%m%d")
+            day_dir.mkdir(parents=True, exist_ok=True)
+            out = day_dir / "shadow_ambush_exit_grace.json"
+            tmp = out.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(out)
+            logger.info("[Node 6] 出场宽限影子: enabled 模式不产出 ambush state，跳过（not_applicable）")
+            return
+
         from src.storage import DatabaseManager, Node2SectorTrendRecord
 
         today = self._run_date

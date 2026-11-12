@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import os
 from datetime import date
+from types import SimpleNamespace
 from unittest import TestCase, mock
+
+import pandas as pd
 
 from src.got.nodes.sector_analysis import SectorAnalysisNode
 from src.got.schemas import (
@@ -24,6 +27,8 @@ from src.got.sector_lifecycle import (
     PHASE_MATURE,
     LifecycleEvidence,
     LifecycleState,
+    build_lifecycle_evidence,
+    is_trend_broken,
 )
 
 D0 = date(2026, 11, 3)
@@ -96,6 +101,9 @@ class TestStateMapping(TestCase):
         self.assertEqual(self.map(lc_state(PHASE_EXPANSION, age=6)), "active_mainline")
         self.assertEqual(self.map(lc_state(PHASE_EXPANSION), trend_broken=None), "neutral")
 
+    def test_mature_unknown_break_maps_to_neutral(self):
+        self.assertEqual(self.map(lc_state(PHASE_MATURE, age=12), trend_broken=None), "neutral")
+
     def test_mature_rrg_weakening_cools(self):
         self.assertEqual(
             self.map(lc_state(PHASE_MATURE, age=12), rrg_quadrant="weakening"),
@@ -147,7 +155,31 @@ class TestAmbushRouting(TestCase):
         self.assertEqual(
             [m.code for g in out.active_mainline for m in g.members], ["880001"],
         )
+        self.assertEqual(out.active_mainline[0].members[0].lane, "mainline")
         self.assertEqual(out.ambush, [])
+
+    def test_ambush_pool_members_carry_lane_not_state(self):
+        """enabled 无 ambush state：埋伏池成员 state=neutral，角色证据落 lane。"""
+        scored = detail("880007", "低位吸筹", "neutral", strength=50.0, accumulation=0.6)
+        with mock.patch.dict(os.environ, {"GOT_NODE2_LIFECYCLE": "enabled"}):
+            out = self.node._build_mainline_output(SectorContext(), [scored], attack_power=0.5)
+        self.assertEqual(len(out.ambush), 1)
+        self.assertEqual(out.ambush[0].state, "neutral")
+        self.assertEqual(out.ambush[0].lane, "ambush")
+
+    def test_lane_for_supplementary_detail(self):
+        """持仓补拉板块不走输出桶：按同一口径补 lane。"""
+        self.assertEqual(
+            self.node._lane_for_detail(detail("880008", "吸筹", "neutral", accumulation=0.6)),
+            "ambush",
+        )
+        self.assertIsNone(
+            self.node._lane_for_detail(detail("880009", "低分", "neutral", accumulation=0.1)),
+        )
+        self.assertEqual(
+            self.node._lane_for_detail(detail("880010", "衰竭", "exhausted_mainline")),
+            "exhausted",
+        )
 
     def test_ambush_uses_accumulation_score_when_v2_missing(self):
         """enabled 只写 accumulation_score；ambush 排序必须回落，否则恒 0、Track2 永远空。"""
@@ -379,6 +411,111 @@ class TestSingleTimeWeight(TestCase):
         row = ("中性", 60.0, "neutral", "neutral", d, "mainline", {}, {})
         patched = AggregatorNode._apply_lifecycle_time_weight([row])
         self.assertAlmostEqual(patched[0][1], 60.0, places=4)
+
+
+class TestRecommendedAction(TestCase):
+    """action 文本纯函数：enabled launch/expansion 同给 buy，legacy 分支不变。"""
+
+    node = SectorAnalysisNode(use_mock=True)
+
+    def test_enabled_launch_and_expansion_are_buy(self):
+        for phase in (PHASE_LAUNCH, PHASE_EXPANSION):
+            self.assertEqual(
+                self.node._recommended_action(
+                    "enabled", "active_mainline", lc_state(phase), None, "",
+                ),
+                "buy",
+            )
+
+    def test_enabled_mature_is_reduce_or_hold(self):
+        self.assertEqual(
+            self.node._recommended_action(
+                "enabled", "active_mainline", lc_state(PHASE_MATURE), None, "leading",
+            ),
+            "reduce_or_hold",
+        )
+
+    def test_enabled_other_states(self):
+        cases = [
+            (("enabled", "ambush", None, None, ""), "buy"),
+            (("enabled", "high_position_cooling", lc_state(PHASE_MATURE), None, ""),
+             "reduce_or_hold"),
+            (("enabled", "exhausted_mainline", lc_state(PHASE_DECLINE), None, ""),
+             "exit"),
+            (("enabled", "neutral", None, None, ""), None),
+        ]
+        for args, expected in cases:
+            self.assertEqual(self.node._recommended_action(*args), expected, args)
+
+    def test_legacy_branch_preserved(self):
+        info = launch_info()
+        self.assertEqual(
+            self.node._recommended_action(
+                "legacy", "active_mainline", None, info, "leading",
+            ),
+            "aggressive_buy",
+        )
+        self.assertIsNone(
+            self.node._recommended_action(
+                "legacy", "active_mainline", None, info, "lagging",
+            )
+        )
+        self.assertEqual(
+            self.node._recommended_action(
+                "legacy", "high_position_cooling", None, None, "",
+            ),
+            "reduce_or_hold",
+        )
+
+
+class TestShortHistoryBreakSignals(TestCase):
+    """<20 根 K 线时 MA20/20 日高不可算 → None，enabled 不误判破位。"""
+
+    node = SectorAnalysisNode(use_mock=True)
+
+    @staticmethod
+    def _df(n: int) -> pd.DataFrame:
+        return pd.DataFrame({"close": [100.0 + i for i in range(n)]})
+
+    def test_15_bars_ma20_unknown(self):
+        chg, above, high20, level = self.node._compute_break_signals(
+            self._df(15), {"name": "新概念"},
+            overheat=SimpleNamespace(level="normal"),
+        )
+        self.assertIsNotNone(chg)
+        self.assertIsNone(above)
+        self.assertIsNone(high20)
+        self.assertIsNone(is_trend_broken(chg, above, high20, level, 0.0))
+
+    def test_20_bars_ma20_known(self):
+        chg, above, high20, level = self.node._compute_break_signals(
+            self._df(20), {"name": "老板块"},
+            overheat=SimpleNamespace(level="normal"),
+        )
+        self.assertIsNotNone(above)
+        self.assertIsNotNone(high20)
+        self.assertFalse(is_trend_broken(chg, above, high20, level, 0.0))
+
+    def test_3_bars_all_unknown(self):
+        chg, above, high20, level = self.node._compute_break_signals(
+            self._df(3), {"name": "数据不足"},
+            overheat=SimpleNamespace(level="normal"),
+        )
+        self.assertIsNone(chg)
+        self.assertIsNone(above)
+        self.assertIsNone(high20)
+        self.assertIsNone(is_trend_broken(chg, above, high20, level, 0.0))
+
+    def test_short_history_evidence_is_unknown_not_broken(self):
+        ev = build_lifecycle_evidence(
+            D0, bar_complete=True,
+            trend_window={"r5": 0.045, "r10": 0.09, "high20_dist": -0.02, "close": 115.0},
+            break_signals={
+                "price_chg_5d": 0.045, "above_ma20": None, "high20_pos": None,
+                "overheat_level": "normal", "score_drop": 0.0,
+            },
+        )
+        self.assertIsNone(ev.trend_broken)
 
 
 class TestPoolDetailBackfill(TestCase):

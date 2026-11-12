@@ -484,6 +484,57 @@ def test_build_holdings_intel_isolated_from_confirmed():
     assert by_name["银行"].confidence == 0.3
 
 
+def test_build_holdings_intel_reads_detail_from_bucket():
+    """持仓诉求板块在 Node 2 输出桶里（未 confirmed）时，用真实 detail 带出 lane。"""
+    from src.got.nodes.aggregator import AggregatorNode
+
+    node = AggregatorNode(use_mock=True)
+    amb = SectorDetail(
+        code="880777", name="埋伏道", state="neutral",
+        strength_score=52.0, lane="ambush",
+    )
+    sector = SectorContext(ambush=[amb])
+    holdings = HoldingsContext(sector_wishes=["埋伏道"])
+
+    intel = node._build_holdings_intel(sector, [], holdings)
+    assert len(intel) == 1
+    assert intel[0].lane == "ambush"
+    assert intel[0].board_state == "neutral"
+
+
+def test_sector_intel_row_carries_lane_and_entry_role():
+    from src.got.nodes.portfolio_decision import PortfolioDecisionNode
+    from src.got.schemas import SectorIntel
+
+    node = PortfolioDecisionNode(use_mock=True)
+    intel = SectorIntel(
+        sector_name="半导体", sector_role="holding",
+        lane="ambush", entry_role="backstop",
+    )
+    row = node._sector_intel_row(intel)
+    assert row["lane"] == "ambush"
+    assert row["entry_role"] == "backstop"
+
+
+def test_is_sector_confirmed_prefers_lane():
+    from src.got.nodes.portfolio_decision import PortfolioDecisionNode
+
+    assert PortfolioDecisionNode._is_sector_confirmed(
+        {"sector_role": "holding", "lane": "ambush", "board_state": "neutral"},
+    )
+    assert not PortfolioDecisionNode._is_sector_confirmed(
+        {"sector_role": "holding", "lane": None, "board_state": "neutral"},
+    )
+    # legacy / 旧归档回退：无 lane 时仍认 board_state
+    assert PortfolioDecisionNode._is_sector_confirmed(
+        {"sector_role": "holding", "board_state": "ambush"},
+    )
+    assert PortfolioDecisionNode._is_sector_confirmed(
+        {"classification": "actionable", "sector_role": "mainline"},
+    )
+    assert not PortfolioDecisionNode._is_sector_confirmed(None)
+
+
 def test_build_holdings_intel_without_wishes_returns_empty():
     from src.got.nodes.aggregator import AggregatorNode
 

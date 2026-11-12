@@ -1055,24 +1055,10 @@ class PortfolioDecisionNode:
             _intel_row = sector_intel_map.get(sector_name) if sector_name else None
             # 「板块仍被确认」的两种证据（都在 intel 行里，无需新 IO）：
             # ① 选股通道已确认（actionable + mainline/ambush）；
-            # ② H1 持仓补入通道：Node 2 状态机仍判该板块为 mainline/ambush/降温态
-            #    （role=holding，不发 actionable 以免污染选股口径，但 state 是 Node 2 的真判定）。
+            # ② H1 持仓补入通道：Node 2 仍判该板块为 mainline/ambush/降温态
+            #    （role=holding；enabled 无 ambush state，读 lane，board_state 仅回退）。
             # 二者皆无 → 视为「无信息」，仍走 40/60 降温档（不做无条件庇护）。
-            sector_confirmed = bool(
-                _intel_row
-                and (
-                    (
-                        _intel_row.get("classification") == "actionable"
-                        and _intel_row.get("sector_role") in ("mainline", "ambush")
-                    )
-                    or (
-                        _intel_row.get("sector_role") == "holding"
-                        and _intel_row.get("board_state") in (
-                            "active_mainline", "ambush", "high_position_cooling",
-                        )
-                    )
-                )
-            )
+            sector_confirmed = self._is_sector_confirmed(_intel_row)
 
             # P4 埋伏退出事实（纯计算；有快照才求值，与旧分支同口径）
             ambush_fact = None
@@ -1465,6 +1451,8 @@ class PortfolioDecisionNode:
             'sentiment_check': sector_intel.sentiment_check,
             'tech_score': sector_intel.tech_score,
             'sector_role': getattr(sector_intel, 'sector_role', 'mainline'),
+            'lane': getattr(sector_intel, 'lane', None),
+            'entry_role': getattr(sector_intel, 'entry_role', None),
             'board_state': getattr(sector_intel, 'board_state', None),
             'lifecycle_phase': lifecycle_phase,
             'lifecycle_day': lifecycle_day,
@@ -1473,6 +1461,28 @@ class PortfolioDecisionNode:
             'momentum_state': getattr(sector_intel, 'momentum_state', None),
             'rs_mom_decay_2d': getattr(sector_intel, 'rs_mom_decay_2d', None),
         }
+
+    @staticmethod
+    def _is_sector_confirmed(intel_row: Optional[Dict[str, Any]]) -> bool:
+        """板块仍被确认：选股通道 actionable，或 H1 持仓补入通道仍有角色证据。
+
+        enabled 相位机不产出 ambush state，角色判断优先读 lane；
+        board_state 保留给 legacy 与旧归档回退。
+        """
+        if not intel_row:
+            return False
+        if (
+            intel_row.get("classification") == "actionable"
+            and intel_row.get("sector_role") in ("mainline", "ambush")
+        ):
+            return True
+        if intel_row.get("sector_role") != "holding":
+            return False
+        if intel_row.get("lane") in ("mainline", "ambush", "cooling"):
+            return True
+        return intel_row.get("board_state") in (
+            "active_mainline", "ambush", "high_position_cooling",
+        )
 
     @staticmethod
     def _match_holdings_flow_row(
