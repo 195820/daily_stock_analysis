@@ -128,6 +128,7 @@
 | [plans/主题账本验证报告_20261105.md](got/plans/主题账本验证报告_20261105.md) | 账本/Node 2 板块收益只读回测 |
 | [plans/主题驱动全链路收益改进实施稿_20261105.md](got/plans/主题驱动全链路收益改进实施稿_20261105.md) | 分阶段实施稿（P2-b-3/P3-b 未开始，无收益改善结论） |
 | [plans/GOT_NODE2_FACTOR_AUDIT_20261116.md](got/plans/GOT_NODE2_FACTOR_AUDIT_20261116.md) | Node 2 四维强度因子审计（5/10/20 日方向为负，cutover 闸门未过） |
+| [plans/GOT_NODE2_FACTOR_CALIBRATION_20261116.md](got/plans/GOT_NODE2_FACTOR_CALIBRATION_20261116.md) | Node 2 因子校准实验（regime split / 单因子归因 / time_weight 对照；beta 证伪，权重臂全未过闸） |
 
 > ℹ️ **MEG / FTS / FXG 三道买入侧闸门无独立计划文档**（判据在 [verification.md](got/verification.md)，设计与回测在 `plans/加速末期识别缺陷分析_20261008.md` §七）。新计划一律写入 `docs/got/plans/`，**仓库根目录不留 PLAN 稿**（见 [AGENTS.md](AGENTS.md) 文档治理条款）。
 

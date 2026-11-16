@@ -157,8 +157,19 @@ _INDEPENDENT_MARKET_SCORE = 90.0
 _INDEPENDENT_MARKET_MIN_STRONG = 2
 _INDEPENDENT_MARKET_EXEMPT_MAX = 2
 _MAINLINE_FAMILY_MAX_MEMBERS = 3
-# 主线分组候选车道
-_LANE_GROUPED = ("mainline", "launch")
+# 主线分组候选车道（launch 自 2026-11-16 起仅观察：P1 未过 BH-FDR，
+# 代理相位链 T+5 前向超额 −0.74% CI [−2.09%, +0.78%] 无正向证据）
+_LANE_GROUPED = ("mainline",)
+
+
+def _time_weight_ranking_enabled() -> bool:
+    """`GOT_NODE2_TIME_WEIGHT_RANKING`（缺省 1）：排序是否乘 `lifecycle.time_weight`。
+
+    2026-11-16 1c 对照臂（`scripts/audit_node2_time_weight_ab.py`）：乘权重臂
+    top1/top5 超额显著为负，排序决策权证据不足。`=0` 时 strength 原值排序，
+    时间权重仍写入 `_lifecycle_time_weight` 供审计，不参与排序/复合分。
+    """
+    return os.getenv("GOT_NODE2_TIME_WEIGHT_RANKING", "1") == "1"
 
 
 def _wave_coeff(wave_days: Optional[int]) -> float:
@@ -1299,7 +1310,12 @@ class AggregatorNode:
 
     @staticmethod
     def _rank_score_of(detail: SectorDetail) -> float:
-        """分组排序分：`strength_score × lifecycle.time_weight`（缺生命周期 → 1.0）。"""
+        """分组排序分：`strength_score × lifecycle.time_weight`（缺生命周期 → 1.0）。
+
+        `GOT_NODE2_TIME_WEIGHT_RANKING=0` → 只取 strength_score（回滚路径）。
+        """
+        if not _time_weight_ranking_enabled():
+            return float(detail.strength_score)
         weight = 1.0
         if detail.lifecycle is not None:
             try:
@@ -1315,8 +1331,8 @@ class AggregatorNode:
     ) -> list[MainlineGroup]:
         """从特征行重建主线组（v1 `_build_mainline_output` 的分组语义搬到 Node 6）。
 
-        - 候选成员：`lane_hint in {"mainline","launch"}`（launch = P1 回调兜底，等价旧
-          `entry_role=backstop`），并复用贴高入口约束 `get_mainline_entry_max_dist()`。
+        - 候选成员：`lane_hint == "mainline"`（launch 自 2026-11-16 起降级观察，不进分组），
+          并复用贴高入口约束 `get_mainline_entry_max_dist()`。
         - 分组键：`frame_group or _build_frame_group(name)`；`group_score = max(strength×time_weight)`；
           `tier = max(tier_hint)`（S>A>B）；`mainline_quality = strong if tier in {S,A} else weak`。
         - 家族成员按 `strength×time_weight` 降序保留前 `_MAINLINE_FAMILY_MAX_MEMBERS` 个。
@@ -1627,7 +1643,8 @@ class AggregatorNode:
                 # 降温车道：独立角色，走 hold/reduce（v1 口径 quality=weak）
                 role, quality = "cooling", "weak"
             else:
-                # exhausted / defensive / neutral：只进 A6 语义聚合，不参与 actionable 竞争
+                # exhausted / defensive / neutral / launch：只进 A6 语义聚合，
+                # 不参与 actionable 竞争（launch 2026-11-16 起降级观察）
                 role, quality = "watch", "weak"
             candidates.append((detail.name, detail, _role_info(detail, role, quality=quality)))
             seen_names.add(detail.name)
@@ -2887,7 +2904,9 @@ class AggregatorNode:
 
         无 `LifecycleInfo` 的板块（neutral/未路由）权重 1.0，不做折价——缺失不当作利空。
         折价系数写入 `other["_lifecycle_time_weight"]` 供审计，不改技术面 raw 分。
+        `GOT_NODE2_TIME_WEIGHT_RANKING=0` → 只留审计字段，composite 不乘权重。
         """
+        ranking_enabled = _time_weight_ranking_enabled()
         patched: list[tuple] = []
         for row in raw_data:
             (name, composite, capital_check, news_check, detail,
@@ -2903,8 +2922,9 @@ class AggregatorNode:
             other = dict(other)
             other["_lifecycle_time_weight"] = weight
             other["_lifecycle_phase"] = getattr(lifecycle, "continuous_phase", None)
+            composite_out = clip(composite * weight, 0, 100) if ranking_enabled else composite
             patched.append((
-                name, clip(composite * weight, 0, 100), capital_check, news_check,
+                name, composite_out, capital_check, news_check,
                 detail, sector_role, role_info, other,
             ))
         return patched

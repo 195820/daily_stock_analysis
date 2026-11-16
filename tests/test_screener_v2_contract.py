@@ -3,7 +3,7 @@
 
 锁定计划 §7.1：
 - `sector_type` 取 `lane_hint`，`sector_score` 取 `strength_score`；
-- 只有 mainline/launch/ambush 车道进选股池；
+- 只有 mainline/ambush 车道进选股池（launch 自 2026-11-16 起仅观察）；
 - `actionable_names` 存在时按名单过滤；`candidate_universe` 未覆盖的板块不造候选。
 """
 
@@ -70,9 +70,9 @@ def test_universe_reads_v2_features_and_lane_vocabulary():
         universe = screener._extract_got_universe(ctx)
 
     by_code = {row["code"]: row for row in universe}
-    assert set(by_code) == {"600001", "600002", "600003"}
+    assert set(by_code) == {"600001", "600003"}
+    assert "600002" not in by_code  # launch 仅观察，不进选股池
     assert by_code["600001"]["sector_type"] == "mainline"
-    assert by_code["600002"]["sector_type"] == "launch"
     assert by_code["600003"]["sector_type"] == "ambush"
     assert by_code["600001"]["sector_score"] == 88.0
 

@@ -314,8 +314,9 @@ class TestCollectCandidatesReplay0903(unittest.TestCase):
 
         candidates, member_to_group = node._collect_sector_candidates(sector, ambush_pool)
 
-        # 0903 基线：24 个 confirmed_sectors
-        self.assertEqual(len(candidates), 24, f"0903 基线应为 24 条候选，实际 {len(candidates)}")
+        # 0903 基线（2026-11-16 重钉：launch 降级观察后候选 24→31；
+        # 计数只作归档回归护栏，不是候选契约）
+        self.assertEqual(len(candidates), 31, f"0903 基线应为 31 条候选，实际 {len(candidates)}")
         # member_to_group 非空（主线有多成员组）
         self.assertGreater(len(member_to_group), 0)
 

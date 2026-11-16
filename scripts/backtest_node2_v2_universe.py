@@ -159,6 +159,32 @@ def build_universe_features(
 
 # ── 单臂执行 ────────────────────────────────────────────────────────────
 
+def pct_bucket_excess(
+    scores: dict[str, float],
+    returns: dict[str, Optional[float]],
+    benchmark: float,
+    buckets: int = 5,
+) -> dict[int, float]:
+    """按 score 升序等频分组，返回 {Q1..Qn: 组均值收益 − benchmark}（Q1=最弱）。"""
+    ordered = sorted(
+        (code for code in scores if returns.get(code) is not None),
+        key=lambda code: (scores[code], code),
+    )
+    n = len(ordered)
+    if n == 0:
+        return {}
+    size = max(1, n // buckets)
+    out: dict[int, float] = {}
+    for q in range(1, buckets + 1):
+        lo = (q - 1) * size
+        hi = n if q == buckets else q * size
+        vals = [returns[code] for code in ordered[lo:hi]]
+        vals = [v for v in vals if v is not None]
+        if vals:
+            out[q] = sum(vals) / len(vals) - benchmark
+    return out
+
+
 def _topk(
     node: AggregatorNode,
     features: list[SectorDetail],
@@ -177,6 +203,7 @@ def run_backtest(
     ks: tuple[int, ...] = DEFAULT_KS,
     max_days: int = 80,
     forward_days: int = FORWARD_DAYS,
+    regime_split: bool = False,
 ) -> dict[str, Any]:
     cache_payload = _load_json(OHLCV_CACHE) or {}
     if not cache_payload:
@@ -196,6 +223,7 @@ def run_backtest(
     day_records: list[dict[str, Any]] = []
     skipped_not_in_cache = 0
     ic_by_date: dict[str, float] = {}
+    bench_by_date: dict[str, float] = {}
     bench_values: list[float] = []
     quintiles: dict[int, dict[str, list]] = {
         q: {"excess": [], "by_date": {}} for q in range(1, 6)
@@ -247,6 +275,7 @@ def run_backtest(
 
         # ── 分位组合（等频 5 组，升序排列 → Q1=最弱，Q5=最强）──
         bench_values.append(benchmark)
+        bench_by_date[day_dir.name] = benchmark
         ranked_asc = sorted(features_all, key=lambda f: (float(f.strength_score), f.code))
         q_size = max(1, len(ranked_asc) // 5)
         for q in range(1, 6):
@@ -365,7 +394,75 @@ def run_backtest(
             "n_days": len(payload["by_date"]),
         }
     summary["days_detail"] = day_records
+    if regime_split:
+        summary["regime_split"] = _regime_split(
+            bench_by_date=bench_by_date,
+            per_arm=per_arm,
+            quintiles=quintiles,
+            ic_by_date=ic_by_date,
+            arms=arms,
+            ks=ks,
+        )
     return summary
+
+
+def _regime_split(
+    *,
+    bench_by_date: dict[str, float],
+    per_arm: dict[str, dict[int, dict[str, Any]]],
+    quintiles: dict[int, dict[str, list]],
+    ic_by_date: dict[str, float],
+    arms: tuple[str, ...],
+    ks: tuple[int, ...],
+) -> dict[str, Any]:
+    """按当日基准涨跌分组：Q5−Q1 spread / IC / 各臂超额各自重算 CI。
+
+    判定表（审计 §7）：仅下跌日显著负 → beta/择时问题；涨跌日均负 → 真反转。
+    平盘（bench == 0）归入 down 组，样本极少，读数时注意。
+    """
+    groups: dict[str, list[str]] = {"up": [], "down": []}
+    for day, bench in bench_by_date.items():
+        groups["up" if bench > 0 else "down"].append(day)
+
+    out: dict[str, Any] = {}
+    for name, days in groups.items():
+        if not days:
+            out[name] = {"days": 0}
+            continue
+        day_set = set(days)
+        q1 = {d: quintiles[1]["by_date"][d][0] for d in days if d in quintiles[1]["by_date"]}
+        q5 = {d: quintiles[5]["by_date"][d][0] for d in days if d in quintiles[5]["by_date"]}
+        spread = {d: [q5[d] - q1[d]] for d in sorted(set(q1) & set(q5))}
+        spread_lo, spread_hi = date_cluster_bootstrap_ci(spread)
+        ic = {d: [ic_by_date[d]] for d in days if d in ic_by_date}
+        ic_lo, ic_hi = date_cluster_bootstrap_ci(ic)
+        entry: dict[str, Any] = {
+            "days": len(days),
+            "bench_mean": _mean([bench_by_date[d] for d in days]),
+            "q1_excess_mean": _mean(list(q1.values())),
+            "q5_excess_mean": _mean(list(q5.values())),
+            "spread_mean": _mean([v[0] for v in spread.values()]),
+            "spread_ci95": [spread_lo, spread_hi],
+            "spread_win_rate": _mean([1.0 if v[0] > 0 else 0.0 for v in spread.values()]),
+            "ic_mean": _mean([v[0] for v in ic.values()]),
+            "ic_ci95": [ic_lo, ic_hi],
+            "arms": {},
+        }
+        for arm in arms:
+            entry["arms"][arm] = {}
+            for k in ks:
+                by_date = {
+                    d: vals for d, vals in per_arm[arm][k]["excess_by_date"].items()
+                    if d in day_set
+                }
+                lo, hi = date_cluster_bootstrap_ci(by_date)
+                entry["arms"][arm][f"top{k}"] = {
+                    "excess_mean": _mean([v for vals in by_date.values() for v in vals]),
+                    "excess_ci95": [lo, hi],
+                    "n_days": len(by_date),
+                }
+        out[name] = entry
+    return out
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -376,12 +473,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--forward-days", type=int, default=FORWARD_DAYS,
                         help="持有窗口：T+1 open → T+N close（默认 5）")
     parser.add_argument("--json", default="")
+    parser.add_argument("--regime-split", action="store_true",
+                        help="按当日基准涨跌分组，分别输出 Q5−Q1 spread/IC/各臂超额 CI")
     args = parser.parse_args(argv)
 
     ks = tuple(int(x) for x in args.k.split(",") if x.strip())
     summary = run_backtest(
         window=_parse_window(args.window), ks=ks,
         max_days=args.max_days, forward_days=args.forward_days,
+        regime_split=args.regime_split,
     )
 
     print(
@@ -424,6 +524,29 @@ def main(argv: Optional[list[str]] = None) -> int:
     for q, m in summary["quintiles"].items():
         ci = m["excess_ci95"]
         print(f"  {q}: {m['excess_mean']:>8.4%}  CI95 [{ci[0]:>8.4%},{ci[1]:>8.4%}]  n={m['n_days']}")
+    if summary.get("regime_split"):
+        print("\nregime split（当日基准涨跌：up=bench>0，down=bench<=0 含平盘）")
+        for name in ("up", "down"):
+            m = summary["regime_split"][name]
+            if not m.get("days"):
+                print(f"  {name:4s}: 无样本")
+                continue
+            s_ci = m["spread_ci95"]
+            i_ci = m["ic_ci95"]
+            print(
+                f"  {name:4s} n={m['days']:2d} bench {_pct(m['bench_mean'])} "
+                f"Q1 {_pct(m['q1_excess_mean'])} Q5 {_pct(m['q5_excess_mean'])} "
+                f"spread {_pct(m['spread_mean'])} "
+                f"CI95 [{_pct(s_ci[0], 8)},{_pct(s_ci[1], 8)}] win {_num(m['spread_win_rate'], '.1%', 6)} "
+                f"| IC {_num(m['ic_mean'])} CI95 [{i_ci[0]:.3f},{i_ci[1]:.3f}]"
+            )
+            for k in ks:
+                u = m["arms"]["universe"][f"top{k}"]
+                a_ci = u["excess_ci95"]
+                print(
+                    f"       universe top{k}: {_pct(u['excess_mean'])} "
+                    f"CI95 [{_pct(a_ci[0], 8)},{_pct(a_ci[1], 8)}] n={u['n_days']}"
+                )
     if args.json:
         out = Path(args.json)
         out.parent.mkdir(parents=True, exist_ok=True)

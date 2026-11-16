@@ -337,16 +337,15 @@ class TestMainlineEntryConstraint(TestCase):
             groups = self._agg()._build_groups_from_features(boards, attack_power=0.5)
         self.assertEqual(groups, [])
 
-    def test_launch_member_enters_mainline_group(self):
-        """launch 车道（P1 回调兜底）与 mainline 一起进主线组，不与 ambush 混。"""
+    def test_launch_member_stays_observation_only(self):
+        """launch 自 2026-11-16 起降级观察：不进主线组（P1 未过 BH-FDR + 前向无正超额）。"""
         launch_board = self._board("880020", "兜底", 94.0, 100.0, lane="launch")
         ambush_board = detail("880021", "低位", strength=60.0, accumulation=0.6,
                               lane_hint="ambush")
         groups = self._agg()._build_groups_from_features(
             [launch_board, ambush_board], attack_power=0.5,
         )
-        codes = [m.code for g in groups for m in g.members]
-        self.assertEqual(codes, ["880020"])
+        self.assertEqual(groups, [])
 
 
 class TestUniversePercentile(TestCase):

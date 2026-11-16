@@ -62,6 +62,31 @@
   仍可用，但读新 v2 归档需改用 `features`+`lane_hint`（或先经 `node2/legacy_v1` 反向投影）。生产链路不依赖
   这些脚本；逐个迁移属于后续清理项，不阻塞本次代码侧 cutover。
 
+## 2026-11-16 Node 2 因子校准（Phase 1 三实验；beta 证伪，权重臂全未过闸）
+
+- **性质**：只读离线实验（`board_ohlcv_cache` 全宇宙 57 日，T+1 open→T+h close，日期簇 bootstrap）。
+  报告 [`plans/GOT_NODE2_FACTOR_CALIBRATION_20261116.md`](plans/GOT_NODE2_FACTOR_CALIBRATION_20261116.md)；
+  Phase 0 契约冻结提交 `92d77d3`。
+- **1a regime split**：Q5−Q1 负 spread 集中在**上涨日**：T+5 −0.96% [−1.98,−0.11]（up n=25）vs
+  下跌日 −0.20% [−1.13,+0.71]（n=32）；T+10 −2.43% [−4.49,−0.79] vs −0.83% [−2.22,+0.44]；
+  T+20 −1.30% [−2.78,−0.06] vs −1.39% [−3.34,+0.43]。→ beta 假说（跌市补跌）证伪；形态是
+  上涨日追高反转，不是全 regime 真反转。上涨日样本仅 15–25 天，不据此建 regime 择时策略。
+- **1b 单因子**：T+5 IC：PM +0.014 [−0.076,+0.093]（无信号）、TE −0.111 [−0.174,−0.044]、
+  RS −0.096 [−0.193,−0.004]、BH −0.034 [−0.104,+0.046]；composite −0.075 [−0.153,−0.001]。
+  三窗口唯一 CI 全 <0 的因子是 `turnover_expansion`。审计「PM+RS 0.55 权重拖累」只成立一半
+  （RS 拖累、PM 不拖累）。
+- **权重臂 gate**：`baseline`/`no_te`/`no_te_rs`/`pm_only`/`bh_only`/`inverse` × top3/top5 ×
+  T+5/10/20，CI95 下界**全部 <0** → **不切生产、不进 shadow、不改 `STRENGTH_WEIGHTS`**。
+- **1c time_weight**：`strength × time_weight` vs 纯 strength：paired top1 −1.84% [−3.18,−0.58]、
+  top5 −0.37% [−0.66,−0.06]、top3 −0.49% [−1.04,+0.01]。代理相位链 181 日、99.7% 权重 <1，
+  非生产分布。已加 `GOT_NODE2_TIME_WEIGHT_RANKING`（缺省 1）；缺省暂不翻 0，待生产锚链复验。
+- **launch 降级观察（2026-11-16 裁决）**：代理链 launch T+5 全集合 −0.74% [−2.09,+0.78]、
+  top1 −1.27% [−2.80,+0.52]、top3 −0.67% [−2.03,+0.84]；P1 亦未过 BH-FDR。据此
+  `lane_hint=launch` 不进选股池/主线分组（`role=watch`），诊断字段保留；恢复条件 = 生产相位链
+  前向超额 CI95 下界 >0 后另行裁决。
+- **产物**：`data/_replay/node2_v2_universe_backtest_h{5,10,20}_regime.json`、
+  `data/_replay/node2_single_factor_audit.json`、`data/_replay/node2_time_weight_ab_h5.json`。
+
 ## 影子模式准入 / 退出（2026-11-03）
 
 > 规则真源：[`docs/AGENTS.md`](../AGENTS.md)「影子模式治理」；机器登记表：`src/got/shadow_registry.py`；检查器：`scripts/check_shadow_registry.py`。

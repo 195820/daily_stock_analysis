@@ -188,15 +188,16 @@ def test_candidate_roles_follow_lane():
     candidates, _ = _node()._collect_sector_candidates(sector, attack_power=1.0)
     roles = {c[0]: c[2]["role"] for c in candidates}
     assert roles["主线"] == "mainline"
-    assert roles["启动"] == "mainline"
     assert roles["埋伏"] == "ambush"
     assert roles["降温"] == "cooling"
-    # 角色过滤下沉到本层：三条非交易车道只进 A6 语义聚合，不参与 actionable 竞争
+    # 角色过滤下沉到本层：四条非交易车道只进 A6 语义聚合，不参与 actionable 竞争
+    # （launch 自 2026-11-16 起降级观察：P1 未过 BH-FDR + 代理链前向无正超额）
+    assert roles["启动"] == "watch"
     assert roles["衰竭"] == "watch"
     assert roles["防守"] == "watch"
     assert roles["中性"] == "watch"
     launch_entry = next(c[2] for c in candidates if c[0] == "启动")
-    assert launch_entry["entry_role"] == "backstop"
+    assert launch_entry["entry_role"] is None
 
 
 # ── 4. 技术分与单次计权 ──────────────────────────────────────────────────
@@ -221,3 +222,17 @@ def test_lifecycle_time_weight_applied_once():
     patched = AggregatorNode._apply_lifecycle_time_weight(rows)
     assert patched[0][1] == pytest.approx(45.0)
     assert patched[0][-1]["_lifecycle_time_weight"] == 0.5
+
+
+# ── 5. 时间权重排序开关（回滚路径）──────────────────────────────────────
+
+
+def test_time_weight_ranking_switch_off_keeps_strength():
+    """GOT_NODE2_TIME_WEIGHT_RANKING=0 → 排序/复合分只取 strength，审计字段保留。"""
+    detail = _detail("S3", "成熟", strength=80.0, weight=0.5)
+    rows = [("成熟", 90.0, "neutral", "neutral", detail, "mainline", {}, {})]
+    with mock.patch.dict(os.environ, {"GOT_NODE2_TIME_WEIGHT_RANKING": "0"}):
+        patched = AggregatorNode._apply_lifecycle_time_weight(rows)
+        assert patched[0][1] == pytest.approx(90.0)
+        assert patched[0][-1]["_lifecycle_time_weight"] == 0.5
+        assert AggregatorNode._rank_score_of(detail) == pytest.approx(80.0)

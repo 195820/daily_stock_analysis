@@ -1110,6 +1110,9 @@ class StockScreenerPipeline:
         `got_context["actionable_names"]`（Phase 2 传入的可操作板块名单）过滤名称；
         `sector_type` 直接取 `lane_hint`，`sector_score` 取 `strength_score`。
 
+        `launch` 自 2026-11-16 起仅观察（P1 未过 BH-FDR、本窗口前向无正超额），
+        不进选股池；诊断/归档仍保留 `lane_hint=launch`。
+
         Returns:
             [{"code": "600519", "name": "贵州茅台", "sector": "白酒",
               "sector_type": "mainline", "sector_score": 80}, ...]
@@ -1123,7 +1126,9 @@ class StockScreenerPipeline:
         for item in features:
             name = item.get("name") or ""
             lane = item.get("lane_hint") or "neutral"
-            # 只有主线道（mainline/launch）与埋伏道进选股池；其余车道仅作描述
+            # 只有主线道（mainline）与埋伏道进选股池；launch 仅观察，其余车道仅作描述
+            if lane == "launch":
+                continue
             if lane not in MAINLINE_LANES and lane != AMBUSH_LANE:
                 continue
             if actionable is not None and name not in actionable:
