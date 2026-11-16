@@ -134,6 +134,19 @@
   报告 `docs/got/plans/GOT_NODE2_PHASE6C_RECALL_REPORT_20261116.md`；产物
   `data/_replay/phase6c_recall_probe.json`（`/data/` 忽略）。验证：`test_phase6c_recall_probe`
   **7 passed**（事件排除边界/容量分类/日等权+随机基线配对）。
+- **2026-11-17 五族 41 因子天花板探针（0/41 过闸）**：预注册
+  `docs/got/plans/GOT_NODE2_FACTOR_CEILING_PREREGISTRATION_20261117.md` 先于运行冻结；
+  报告 `docs/got/plans/GOT_NODE2_FACTOR_CEILING_REPORT_20261117.md`。口径：358 板×581 日、
+  train 58/OOS 516、A 宽度动态 8/B Node2 已算层 11/C 经典价量 12/D 库函数 4/E 截面结构 6，
+  单因子 average-rank 百分位→top30；主指标 T+5 quiet8 容量日（232 日）日加权召回，
+  主闸门 OOS 配对差 block CI95 下界>0 且 BH-FDR q<0.10。读数：基线复现 15.8%
+  （all）/8.4%/16.6%；**0/41 过闸**；仅 11 个配对差为正、2 个 CI 下界>0
+  （`c_ma60_bias` +8.3pp [+2.0,+14.4] q=0.277；`c_ma20_bias` +5.1pp [+0.6,+9.6] q=0.277），
+  最高绝对召回 25.3%（仍低于 80%）；宽度族最大 +0.75pp、全员绝对召回 <18%；
+  IC 最高 +0.045（D 族）但 top5 超额多为负。判定：不调 K、不改权重/符号、不进第②级/
+  shadow/生产；B 族仅 11/约 30，未覆盖 launch/吸筹完整复合/FAST/phase-age，故不宣称
+  node2 自有信息实证耗尽。验证：`tests/test_node2_factor_ceiling.py` **5 passed**
+  （注册表冻结/D 族库函数对拍/无前视/并列秩/tie-break）；全量约 137s。
 
 ## 影子模式准入 / 退出（2026-11-03）
 

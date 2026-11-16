@@ -59,6 +59,8 @@
 | [`plans/GOT_NODE2_PHASE5_REPORT_20261116.md`](plans/GOT_NODE2_PHASE5_REPORT_20261116.md) | Phase 5 扩史复核：581 缓存日 → 574 日（train 58 / OOS 516）；57 日负 IC/regime/time_weight 负贡献未复现；无臂过闸，Phase 3 不触发 |
 | [`plans/GOT_NODE2_PHASE6C_PREREGISTRATION_20261116.md`](plans/GOT_NODE2_PHASE6C_PREREGISTRATION_20261116.md) | Phase 6c 预注册：population 召回主指标（T+5 绝对≥8%、容量充足日、事件排除代理、80% 验收）运行前冻结 |
 | [`plans/GOT_NODE2_PHASE6C_RECALL_REPORT_20261116.md`](plans/GOT_NODE2_PHASE6C_RECALL_REPORT_20261116.md) | Phase 6c 召回探针：quiet8 15.8% vs 80%，raw 23.5%，top5 18.3%；现行短名单不合格 → node6 多源融合/召回导向重构 |
+| [`plans/GOT_NODE2_FACTOR_CEILING_PREREGISTRATION_20261117.md`](plans/GOT_NODE2_FACTOR_CEILING_PREREGISTRATION_20261117.md) | 五族 41 因子天花板预注册：A 宽度动态/B Node2 已算层/C 经典价量/D 库函数/E 截面结构；quiet8 + BH-FDR 闸门（运行前冻结） |
+| [`plans/GOT_NODE2_FACTOR_CEILING_REPORT_20261117.md`](plans/GOT_NODE2_FACTOR_CEILING_REPORT_20261117.md) | 41 因子天花板探针：0/41 过闸；最好 `c_ma60_bias` 25.3%（q=0.277）；宽度动态族 null；不宣称 node2 信息耗尽 |
 
 **需裁决事项**入口：[`backlog.md` §7](backlog.md)——§7 现共 **22 条**：**#15 / #16**（`industry_top` / `cross_node_signals`）**待分析**（先出分析稿、不得直接接线；#15 分析稿已出待拍板）；**#22**（CLS 电报分页不前进）挂起待查；**#11**（bundle 预算）挂起观察、**#12**（家族兜底阈值）WI 代码侧已落待样本；其余均已拍板/实施（含 **#14** ④ jump penalty、**#18/#19/#20/#21** 已实施）。§1.J 四条已**分侧处置**（二删除 / 三并入 §3.1 **OPEN-2** / 一四转待分析）；**OPEN-C3 已拍板并归档**（`archive/decision_brief_openc3_20260928.md`）。
 
