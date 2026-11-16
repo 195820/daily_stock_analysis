@@ -525,7 +525,8 @@ class CapitalAnalysisNode:
                 # 主线板块连续性（连续正流入天数，按板块 dict）
                 if sector_context:
                     mainline_names = {
-                        m.name for g in sector_context.active_mainline for m in g.members
+                        f.name for f in (getattr(sector_context, "features", None) or [])
+                        if f.lane_hint in ("mainline", "launch")
                     }
                     for ml_name in mainline_names:
                         series = archive_sector_series.get(ml_name, [])
@@ -555,7 +556,8 @@ class CapitalAnalysisNode:
             sorted_flows = sorted(sector_flow_all.values())
             n_sectors = len(sorted_flows)
             mainline_names = {
-                m.name for g in sector_context.active_mainline for m in g.members
+                f.name for f in (getattr(sector_context, "features", None) or [])
+                if f.lane_hint in ("mainline", "launch")
             }
             mainline_pct_ranks = []
             for ml_name in mainline_names:

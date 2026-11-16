@@ -20,7 +20,6 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, replace
 from datetime import date
 from typing import Optional, Sequence
@@ -92,18 +91,8 @@ _ADAPTED_PHASE_MAP = {
     PHASE_DORMANT: None,
 }
 
-_VALID_MODES = ("legacy", "enabled")
-
-
-def get_lifecycle_mode() -> str:
-    """Node 2 生命周期模式开关：`legacy`（缺省）/ `enabled`。
-
-    环境变量 `GOT_NODE2_LIFECYCLE`；非法值（含离线回测专用的 `ab` 标记）一律回退
-    `legacy`——生产进程只认这两个值，不新增 Node2 shadow/`ab` 生产态。
-    """
-    mode = (os.getenv("GOT_NODE2_LIFECYCLE", "legacy") or "").strip().lower()
-    return mode if mode in _VALID_MODES else "legacy"
-
+# `GOT_NODE2_LIFECYCLE` 开关已随 node2.v2 退役（2026-11-16）：连续相位是唯一路径，
+# 不再有 legacy 状态机分支，也不再读取该环境变量。
 
 def map_lifecycle_phase(phase: Optional[str]) -> Optional[str]:
     """连续相位 → 下游既有 `LifecycleInfo.phase` 词表。

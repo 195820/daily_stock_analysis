@@ -259,8 +259,10 @@ class TestR4SoftGuarantee(unittest.TestCase):
 
         got_context = {
             "sector_context": {
-                "active_mainline": [{"members": [{"name": "water_product"}]}],
-                "ambush": [{"name": "auto_chip"}],
+                "features": [
+                    {"name": "water_product", "lane_hint": "mainline"},
+                    {"name": "auto_chip", "lane_hint": "ambush"},
+                ],
             }
         }
 
@@ -279,8 +281,10 @@ class TestR4SoftGuarantee(unittest.TestCase):
 
         got_context = {
             "sector_context": {
-                "active_mainline": [{"members": [{"name": "water_product"}]}],
-                "ambush": [{"name": "auto_chip"}],
+                "features": [
+                    {"name": "water_product", "lane_hint": "mainline"},
+                    {"name": "auto_chip", "lane_hint": "ambush"},
+                ],
             }
         }
 
@@ -296,8 +300,10 @@ class TestR4SoftGuarantee(unittest.TestCase):
 
         got_context = {
             "sector_context": {
-                "active_mainline": [{"members": [{"name": "water_product"}]}],
-                "ambush": [{"name": "auto_chip"}],
+                "features": [
+                    {"name": "water_product", "lane_hint": "mainline"},
+                    {"name": "auto_chip", "lane_hint": "ambush"},
+                ],
             }
         }
 
@@ -312,8 +318,10 @@ class TestR4SoftGuarantee(unittest.TestCase):
 
         got_context = {
             "sector_context": {
-                "active_mainline": [{"members": [{"name": "water_product"}]}],
-                "ambush": [{"name": "auto_chip"}],
+                "features": [
+                    {"name": "water_product", "lane_hint": "mainline"},
+                    {"name": "auto_chip", "lane_hint": "ambush"},
+                ],
             }
         }
 
@@ -342,22 +350,23 @@ class TestR4SoftGuarantee(unittest.TestCase):
         guaranteed = result_sectors - {"dominant"}
         self.assertLessEqual(len(guaranteed), 2, "保底至多 2 个板块")
 
-    def test_old_format_compatibility(self):
-        """旧格式（无 members）的 active_mainline 也能拿到保底"""
+    def test_launch_lane_gets_guarantee(self):
+        """launch 车道（P1 回调兜底）与 mainline 同属主线道，同样享保底通道"""
         candidates = [self._make_candidate(f"C{i:02d}", "dominant", 90) for i in range(8)]
         candidates.append(self._make_candidate("M01", "legacy_sector", 55))
 
-        # 旧格式：active_mainline 元素直接是 SectorDetail（无 members）
         got_context = {
             "sector_context": {
-                "active_mainline": [{"name": "legacy_sector"}],
-                "ambush": [{"name": "dominant"}],
+                "features": [
+                    {"name": "legacy_sector", "lane_hint": "launch"},
+                    {"name": "dominant", "lane_hint": "ambush"},
+                ],
             }
         }
 
         result = StockScreenerPipeline._apply_r4_filter(candidates, got_context)
         result_codes = {c["code"] for c in result}
-        self.assertIn("M01", result_codes, "旧格式主线票应通过保底入选")
+        self.assertIn("M01", result_codes, "launch 车道票应通过保底入选")
 
     def test_non_actionable_not_guaranteed(self):
         """非 actionable 板块的票不能走保底"""

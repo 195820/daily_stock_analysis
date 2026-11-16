@@ -4,7 +4,9 @@
 > **版本**: v2.0（2026-08-31）  
 > **基于代码实际实现**（反映 2026-08-31 代码状态）  
 > **架构**: 半 GOTT 前半段图结构并行 + 后半段线性流水线决策 + 催化剂前瞻系统  
-> **时效注记（末次刷新 2026-10-10；初版 2026-09-29）**：本文正文基线为 **0831 快照**，未覆盖其后变更（只追清单、不改正文各节）：
+> **时效注记（末次刷新 2026-11-16；初版 2026-09-29）**：本文正文基线为 **0831 快照**，未覆盖其后变更（只追清单、不改正文各节）；**2026-11-16 已局部重写 §3 Node 2（node2.v2 契约 + 文件拆分）与 §1.4 代码规模**，其余章节仍按下述快照阅读：
+> - **2026-11-16**：Node 2 切 `node2.v2`（`features`/`candidate_universe`/`diagnostics`，删除十个硬桶），实现拆到 `src/got/node2/` 13 模块；`GOT_NODE2_LIFECYCLE` 与 legacy 状态机删除，连续相位为唯一路径；Node 6 改读 `_pre_rank_features` / `_build_groups_from_features`；选股 `sector_type` 改用 `lane_hint` 词表（mainline/launch/ambush）。**v2 因子未过回测闸门（top3 CI 下界 < 0），生产 cutover 停在因子校准**，见 [`verification.md`](verification.md) 2026-11-16 条。
+> **历史变更（2026-11-16 之前）**：
 > - **0917–0929**：A6 glue 转正与接线、选股胜率优化 4 步、audit_20260922 两轮审核修复、规则评分模式退役（0926，`_cross_check_*` 三件套已删，漏命中改 neutral 垫底）、§7.1 regime 振荡修复（0926，迟滞豁免 + `transition_events`）、排期轮批 1–5 影子态（0928：`market_theme.py` Step 2 / `disagreement.py` / Step 1.5 超限减仓 / `funnel_stats` / `tradability.py` GATE-1）、C-P12/C-P13（`glue_pipeline.py` 休眠）、批次 5 审查修复（0929：`aggregator.run()` 缺 `import os` 使 3b/4b 影子字段自 0928 起从未真正产出，读数起算作废重起）。
 > - **10-01**：入场分道与持仓延续性工作流 A/B/C（commit `4be371b`：G4 缺资金流冻结放行 `GOT_AMBUSH_G4_FREEZE`、Node 1 熊市收手闸门、持仓延续性退出）。
 > - **10-06～07**：M3 人工抽查结案转正（误配率 2.8%，放弃 `--sample-mode full` 前置）；prompt 家族白名单同源化（`PROMPT_EXPOSED_FAMILIES`）；WI-P1-7(b) 家族兜底 embedding 首批 shadow 读数坐实现值不可达（enabled 冻结）；WI-P1-11 基本面取数修复（按报告期取全市场表 + 进程内缓存 + 新增 `earnings.forecast_type`，选行改净利润口径）。
@@ -104,7 +106,7 @@
 | **评分归一化** | 截面百分位排名(Node 2) | 自适应牛熊市，避免硬阈值 |
 | **矛盾检测** | 规则决策树 + LLM 仲裁(T3, medium/high) | 规则稳定 + LLM 语义补充 |
 | **仓位计算** | 两层: 波动率目标 × 状态缩放 | Moreira & Muir 2017 |
-| **状态机** | RRG 四象限 + 6 态 Markov | 比硬编码阈值更灵活 |
+| **行情相位** | 连续相位机 dormant/launch/expansion/mature/decline（v2 唯一路径，`state` 标签由相位派生） | 行情年龄与交易状态解耦；旧 6 态 Markov 已退役（2026-11-16） |
 | **埋伏检测** | 6 维加权评分(非 AND 闸门) | 消除硬闸门归零陷阱 |
 | **催化剂排序** | B 公式(影响×临近×置信+冗余封顶 40%) | 前瞻维度注入选股 |
 | **板块名解析** | 四层: 清洗→别名→模糊→统一入口 | TDX/THS 不一致是常见故障源 |
@@ -113,24 +115,24 @@
 
 | 模块 | 文件 | 行数 | LLM 调用 |
 |------|------|------|---------|
-| Node 1 大盘 | market_analysis.py | 1042 | 1 |
-| Node 2 板块 | sector_analysis.py | 4373 | 1 |
-| Node 3 资金 | capital_analysis.py | 859 | 1 |
-| Node 4 消息 | news_analysis.py | 1072 | 4 |
-| Node 5 情绪 | sentiment_analysis.py | 1351 | 1 |
-| Node 6 聚合 | aggregator.py | 3438 | 3-6 |
-| Node 7 决策 | portfolio_decision.py | 2527 | 1 |
-| 催化剂日历 | catalyst_calendar.py | 1642 | 3(T5+T2+叙事) |
-| 催化剂兑现 | catalyst_realization.py | 772 | 0 |
-| 新闻采集 | news_feeds.py | 793 | 0 |
-| 选股流水线 | stock_screener.py | 2912 | 0-2(T1) |
-| **总计** | | **~21,000** | **12-15** |
+| Node 1 大盘 | market_analysis.py | 973 | 0（展示型 LLM 已于 10-30 删除） |
+| Node 2 板块 | `node2/`（13 模块） | 10,462 | 0 |
+| Node 3 资金 | capital_analysis.py | 710 | 0 |
+| Node 4 消息 | news_analysis.py | 2,110 | 3-5（标题粗筛/事件提取/概念/风险/low 复审） |
+| Node 5 情绪 | sentiment_analysis.py | 1,455 | 1 |
+| Node 6 聚合 | aggregator.py | 6,889 | 1-6（A6 + 条件性 override/T3/nominate） |
+| Node 7 决策 | portfolio_decision.py | 6,215 | 0-3（板块身份校验；T3 在 Node 6） |
+| 催化剂日历 | catalyst_calendar.py | 1,803 | 0-1（叙事提取；T5 已退役） |
+| 催化剂兑现 | catalyst_realization.py | 784 | 0 |
+| 新闻采集 | news_feeds.py + news_retrieval.py | 2,043 | 0 |
+| 选股流水线 | stock_screener.py | 4,241 | 0-2（T1） |
+| **总计** | | **~36,500** | **5-18** |
 
 ---
 
 ## 2. Node 1: 大盘分析
 
-**文件**: `src/got/nodes/market_analysis.py` (1042 行)
+**文件**: `src/got/nodes/market_analysis.py` (973 行)
 
 **职责**: 5 指数 250 日 K 线分析 + 多时间框架 mini-GOT + 仓位上限计算
 
@@ -201,27 +203,53 @@
 
 ## 3. Node 2: 板块分析
 
-**文件**: `src/got/nodes/sector_analysis.py` (4373 行，最大文件)
+**文件**: `src/got/nodes/sector_analysis.py`（39 行，仅 re-export）+ `src/got/node2/`（13 模块，10,462 行；`legacy_v1.py` 只读投影历史 v1 归档）
 
-**职责**: 板块 4 维百分位评分 + RRG 状态机 + 主线分级 + 埋伏检测
+| 模块 | 职责 |
+|---|---|
+| `engine.py` | `SectorAnalysisNode` 编排 + 单板块装配 |
+| `data.py` | 板块/指数/成分股取数与 K 线转换 |
+| `features.py` | 4 维原始指标、截面百分位、RRG、过热、吸筹分 |
+| `lifecycle.py` | 连续相位包装、状态→风险/车道标签（`derive_labels`） |
+| `scoring.py` | S/A/B 分级、6 维吸筹、防守判定、家族拥挤 |
+| `theme.py` / `industry.py` | 家族聚类 / 行业板块视角 |
+| `persistence.py` | `node2_sector_trends` 读写（`lane_hint` 主语义） |
+| `output.py` / `diagnostics.py` | `candidate_universe` / 观察清单 / 降级留痕 |
+| `routing.py` | `derive_labels`：风险、车道提示、tier |
+| `constants.py` | 词表、常量、共享纯函数 |
 
-**输入**: `MarketContext`（attack_power→主线数量限制，today_change→弱市检测）  
-**输出**: `SectorContext`
+**职责**: 板块特征供给（4 维截面百分位强度 + 连续行情相位 + 风险/车道标签 + 诊断）；**不产硬桶、不做候选截断**。分组、短名单与 A6 词表由 Node 6 在同一 release 内融合。
+
+**输入**: `MarketContext`（today_change→弱市检测）、板块 K 线/注册表/THS 热度、可选 `HoldingsContext`（持仓板块兜底追踪，不参与截面排名）  
+**输出**: `SectorContext`（`schema_version="node2.v2"`）
 
 ### 3.1 核心 Schema 字段
 
-**SectorContext**:
-- `active_mainline`: list[MainlineGroup]
-- `exhausted_mainline`: 已消耗主线
-- `ambush`: 埋伏板块
-- `near_miss_ambush`: 差一点够到埋伏门槛的板块（含 near_miss_conditions）
-- `defensive_rotation`: 防守轮动
-- `cooling_down`: 高位降温
-- `industry_top`: 行业板块 Top
+**SectorContext（node2.v2）**:
+- `schema_version`: 固定 `"node2.v2"`
+- `features`: list[SectorDetail] 全量特征行（不截断、不分桶）
+- `candidate_universe`: 高召回候选 code（≥20 根有效 K 线 + `lifecycle.data_status=ok`；
+  **不施加** strength/lane/吸筹阈值，按 code 升序）
+- `diagnostics`: `Node2Diagnostics` — `launch_watch`（全部 launch 相位逐条留痕）/
+  `accumulation_watch`（吸筹 Top16）/ `near_miss`（0.21≤分<0.30，Top10）/
+  `top_by_strength`（Top5）/ `phase_data_quality` / `degradation_notes`（**只观察**）
+- `phase_lookup`: 板块名→`LifecycleInfo` 原始字典（供 Node 6 回填年龄）
+- `industry_top`: 行业板块 Top 10（881xxx 宇宙，独立于概念板块）
 - `theme_families`: 题材家族（K 线聚类：最近 60 日**残差**收益相关，剔除截面市场因子 +
   complete linkage@0.65；≥10 成员的大簇在 0.88 下二级切分。`GOT_FAMILY_CLUSTER_BASIS/WINDOW/SPLIT*` 可调）
-- `strength_lookup`: dict[板块名→强度分]（供 Node 6 消费）
-- `confidence_level`: "high"/"medium"/"low"
+- `strength_lookup`: dict[板块名→强度分]（全量 analyzed，供 Node 6 升格/持仓回填）
+- `holdings_sectors` / `holdings_coverage`: 持仓诉求板块兜底追踪（不参与主线/埋伏分类）
+- `market_direction` / `confidence_level` / `status` / `data_quality`
+
+**SectorDetail（特征行）**:
+`code` / `name` / `strength_score(0-100 技术强度，非最终 composite)` / `indicators{}` /
+`lifecycle{phase, continuous_phase, anchor_date, phase_age, time_weight, data_status, ...}` /
+`risk`（normal/cooling/exhausted/defensive，**描述标签**）/
+`lane_hint`（mainline/launch/ambush/cooling/exhausted/defensive/neutral，**仅描述，不构成候选资格**）/
+`tier_hint`（S/A/B）/ `is_defensive` / `today_change` / `rrg` / `overheat_severity` /
+`momentum_state` / `rs_mom_decay_2d` / `break_signals{}` / `strength_trajectory[]` 等。
+
+> v1 的 `active_mainline`/`exhausted_mainline`/`ambush`/`near_miss_ambush`/`defensive_rotation`/`cooling_down`/`top_by_score`/`early_watch`/`launch_watch`/`accumulation_watch` 十个硬桶，以及 `SectorDetail.state/lane/tier/mainline_quality/recommended_action/entry_role` 等字段均已删除。历史 v1 `sector.json` 由 `node2/legacy_v1.sector_context_from_v1()` 只读投影，`archive.load_daily_contexts` 与选股读档自动转换。
 
 ### 3.2 评分体系（4 维截面百分位）
 
@@ -242,19 +270,23 @@ THS 热榜加分: Top10 +5, Top20 +3, Top30 +1
 - 四象限: Leading(≥0.5,≥0.5) / Improving / Weakening / Lagging
 - 阈值: 0.5/0.5
 
-### 3.4 6 态状态机（Markov）
+### 3.4 连续行情相位状态机（`src/got/sector_lifecycle.py`）
 
-```
-neutral → active_mainline → high_position_cooling → exhausted_mainline → neutral
-neutral → ambush → active_mainline
-neutral → defensive_rotation → neutral
-```
+**五个行情相位**（行情年龄，不等于交易状态）：
 
-- 无主线→埋伏直边
-- 硬触发: HI1（分数暴跌≥20→即时降级），HI2（单日>8%+leading+score>70→破例入主线），HI4（反弹: 单日>3%+score>80→快速回主线）
-- E12b 飞刀驱逐: momentum<0.2 + score<25 → 强制退出 ambush→neutral
-- 退出压力: score<50→+1/天; T-0 跌<-3%→+2; <-1.5%→+1; S/A 容忍 3 天，B=1 天
-- 驻留确认: 多数转移需连续日确认（HMM 持久化）
+| 相位 | 年龄 | 权重（只在 Node 6 composite 计一次） |
+|---|---|---|
+| `dormant` | 未开段 | 1.00 |
+| `launch` | 1–3 日 | 1.00 |
+| `expansion` | 4–10 日 | `1.00 − 0.02×(age−4)` |
+| `mature` | ≥11 日（无硬死线） | `max(0.50, 0.85 − 0.03×(age−11))` |
+| `decline` | 硬破位或连续 3 个真实弱观测 | 0.50（仅诊断排序，禁止新开仓） |
+
+- 锚点 = 趋势启动日，跨旧 state（ambush→active_mainline→cooling）继承；日内 RRG 变化只改**风险状态**，不改相位。
+- 启动条件 **P1**：`above_ma20 ∧ high20_dist ∈ [−10%, −5%] ∧ r5 ∈ [2%, 5%] ∧ vol20_pct ≥ 0.70`（`vol20` = 20 日收益 std 的当日截面分位）。P1 **未通过 BH-FDR**（t=2.64、p=0.0082、检验族 N=318、临界 p=0.0077），只作结构相位供给/回调兜底，**不作 alpha 声明**。
+- decline 后需 ≥2 个观测日才允许重新启动；缺 bar 只推进日历年龄，不推进确认计数。
+- `LifecycleInfo.phase` 做一层下游适配：`launch→launch`、`expansion→acceleration`、`mature→mature`、`decline→mature_exhausted`、`dormant→None`。
+- **`GOT_NODE2_LIFECYCLE` 开关与 legacy 状态机已删除**（2026-11-16）。相位机是唯一路径；`_apply_lifecycle_state_machine` 仅把相位 + 当日风险证据映射成内部 route_state，再经 `derive_labels` 落 `risk`/`lane_hint`/`tier_hint`，不产生任何列表/桶。
 
 ### 3.5 9 维过热检测
 
@@ -264,7 +296,11 @@ neutral → defensive_rotation → neutral
   D7: 龙头极端，D8: 主线疲劳，D9: 成分股追涨
 - severity >0.5=exhausted，>0.3=warning
 
-### 3.6 6 维埋伏评分
+### 3.6 6 维低位吸筹评分（`accumulation_score`）
+
+> v2 起该分数是**特征/观察量**，不是路由或候选门槛：只写入 `indicators["accumulation_score"]`，
+> 并在 `lane_hint="ambush"` 时表达「dormant + 吸筹达标」。Node 6 埋伏通道仍独立执行 G1–G4 闸门；
+> 选股埋伏道（G-A1~G-A4）再消费 `lane_hint`。
 
 | 维度 | 权重 | 逻辑 |
 |------|------|------|
@@ -278,7 +314,7 @@ neutral → defensive_rotation → neutral
 - 冷启动惩罚: 轨迹<5 天→线性渐入 `len/5.0`
 - 方向惩罚: 近 3 日累计跌幅每 1%→总分×0.9（下限 0.3）
 - 斜率约束: 3+ 天单调递减→额外惩罚（0.8/0.6/0.4）
-- 门槛: Track2 填充需≥0.30; Track1 上限 16
+- 标注阈值: `ACCUMULATION_WATCH_FLOOR=0.30`（`lane_hint=ambush`）；近失 `0.21≤分<0.30` 落 `diagnostics.near_miss`；Top16 落 `accumulation_watch`。**均不截断候选**。
 
 ### 3.7 噪声过滤（222 条精确集合 + 语义模式）
 
@@ -300,21 +336,30 @@ AI 硬件/AI 软件/机器人/智能驾驶/新能源/医药/金融/周期资源/
 ### 3.10 主线分级（S/A/B）
 
 政策支持+3，家族成员≥3+2，换手扩张>0.6+2，连续强势+1  
-S≥5, A≥3, B<3
+S≥5, A≥3, B<3 → `SectorDetail.tier_hint`（只对主线风险状态有意义；Node 6 `_build_groups_from_features` 取家族内最高 tier 作 `MainlineGroup.tier`）。
 
 ### 3.11 LLM 使用
 
-1 次调用，temp=0.3，max_tokens=400，纯总结不影响信号
+**0 次**。2026-10-30 语义运行时收敛后 Node 2 不再调用 LLM；`reasoning` 由规则 `_fallback_reasoning` 生成。A6 语义粘合在 Node 6（§7.0）。
 
-### 3.12 DataQuality
+### 3.12 DataQuality 与诊断
 
-追踪板块获取成功率，>30% 失败→confidence_level="low"
+- `data_quality.board_fetch_stats`（total/success/failed）、`effective_dimensions`（如 breadth 缺数）、`degradation_summary`。
+- 板块获取失败 >30% → `confidence_level="low"`。
+- 数据不足/无法进入 `candidate_universe` 的板块逐条写入 `diagnostics.degradation_notes`（**只留痕，不静默消失**）。
+
+### 3.13 Node 6 消费契约（同 release）
+
+- `_pre_rank_features`：池 = `candidate_universe` ∩ `features`（未给 universe 时回退 `lifecycle.data_status=="ok"`，再回退全量）；因子 `strength_score`/`price_momentum`/`breadth_health`/`relative_strength` 做同日横截面**中点百分位** `(k+0.5)/n`，缺失因子不参与分母、按可用因子等权；`PRE_RANK_K=30`。`lane_hint` **不参与池过滤**。
+- `_build_groups_from_features`：候选 = `lane_hint in {mainline, launch}` + 贴高入口约束；分组键 `frame_group or _build_frame_group(name)`；`group_score=max(strength×time_weight)`；`tier=max(tier_hint)`；`mainline_quality=strong` 当 tier∈{S,A}；每家族最多 3 名成员；attack_power 五档裁剪 + 独立行情豁免（≥90 分且 ≥2 个 S/A，最多 2 组）。
+- 常规短名单车道：`mainline/launch/ambush/cooling`；`exhausted/defensive/neutral` 只经持仓或埋伏池补入。A6 prompt 候选硬上限 `MAX_GLUE_CANDIDATES=40`。
+- 选股直接消费 `features[].lane_hint` 作 `sector_type`（`mainline`/`launch`/`ambush`），并按 `candidate_universe` 与 Phase 2 `actionable_names` 过滤；v1 词表 `active_mainline` 已不再出现。
 
 ---
 
 ## 4. Node 3: 资金面分析
 
-**文件**: `src/got/nodes/capital_analysis.py` (859 行)
+**文件**: `src/got/nodes/capital_analysis.py` (710 行)
 
 **职责**: 3 维资金面评分 + 降级机制 + 多日时序扩展
 
@@ -360,14 +405,14 @@ S≥5, A≥3, B<3
 
 ## 5. Node 4: 消息面分析
 
-**文件**: `src/got/nodes/news_analysis.py` (1072 行)
+**文件**: `src/got/nodes/news_analysis.py` (2,110 行)
 
 **职责**: 7 源推送型采集 + 两段式粗筛（flat / cluster）+ 事件提取/概念/风险 + 事件生命周期追踪
 
 **输入**: 无（并行采集）  
 **输出**: `NewsContext`
 
-### 5.1 7 源推送型采集（news_feeds.py, 793 行）
+### 5.1 7 源推送型采集（news_feeds.py, 922 行）
 
 | 源 | 函数 | 覆盖 |
 |----|------|------|
@@ -446,7 +491,7 @@ emerging → fermenting → peak → fading → archived
 
 ## 6. Node 5: 情绪面分析
 
-**文件**: `src/got/nodes/sentiment_analysis.py` (1351 行)
+**文件**: `src/got/nodes/sentiment_analysis.py` (1,455 行)
 
 **职责**: 6 维置信度加权评分 + 反身性 5 阶段 + 情绪分歧度
 
@@ -509,7 +554,7 @@ emerging → fermenting → peak → fading → archived
 
 ## 7. Node 6: 聚合节点
 
-**文件**: `src/got/nodes/aggregator.py` (3438 行)
+**文件**: `src/got/nodes/aggregator.py` (6,889 行)
 
 **职责**: 三层 GOT 架构（L0 全局环境 + L1 板块 mini-GOT + L1' 埋伏通道）+ 矛盾检测 + 跨节点时序共振
 
@@ -549,7 +594,9 @@ emerging → fermenting → peak → fading → archived
 
 ### 7.2 L1: 板块 mini-GOT（4 维交叉验证）
 
-- tech_score（来自 Node 2 strength_score）
+> **node2.v2 接入**：Node 6 不再读 Node 2 的硬桶。`_build_groups_from_features` 从 `features` 重建主线组，`_pre_rank_features` 产出 `PRE_RANK_K=30` 短名单；A6 prompt 候选上限 `MAX_GLUE_CANDIDATES=40`。详见 §3.13。
+
+- tech_score（来自 Node 2 `strength_score`）
 - capital_check: aligned/divergent/neutral → ±10/-15
 - news_check: 分级（high/medium/low × source_count × global × fading × generic）→ ±20/-24
 - sentiment_check: high +5，low -5（埋伏除外）
@@ -632,7 +679,7 @@ emerging → fermenting → peak → fading → archived
 
 ## 8. 催化剂系统
 
-### 8.1 日历构建（catalyst_calendar.py, 1642 行）
+### 8.1 日历构建（catalyst_calendar.py, 1,803 行）
 
 **事件源**:
 - 结构化: 财报（akshare stock_yjyg_em）+ 宏观规则（PMI/CPI/社融/LPR）+ 全球映射（13 组）
@@ -672,7 +719,7 @@ FOMC/CPI/PCE/NVIDIA/OpenAI/Google/Meta/Apple/Tesla/TSMC+ASML/Eli Lilly+Novo/Oil(
 **宏观日历规则（4 月度事件）**:  
 PMI（月末），CPI/PPI（月中 10 日），社融/M2（月中 13 日），LPR（20 日）
 
-### 8.2 配置（catalyst_config.py, 230 行）
+### 8.2 配置（catalyst_config.py, 808 行）
 
 **关键常量**:
 
@@ -702,7 +749,7 @@ PMI（月末），CPI/PPI（月中 10 日），社融/M2（月中 13 日），LP
 | AMBUSH_NOMINATION_DISABLED | AMBUSH_NOMINATION_DISABLED | "" | 应急回退开关 |
 | DISABLE_REGIME_OSCILLATION_FIX | DISABLE_REGIME_OSCILLATION_FIX | "" | §7.1 应急回退：true 恢复旧行为（无迟滞豁免 + 输出 diff 计数）；开启期间不记事件，关闭后事件链从迁移种子重建 |
 
-### 8.3 兑现追踪（catalyst_realization.py, 772 行）
+### 8.3 兑现追踪（catalyst_realization.py, 784 行）
 
 **核心**: `CatalystRealizationTracker`
 - register_event: 日历构建时注册到归档表
@@ -731,7 +778,7 @@ PMI（月末），CPI/PPI（月中 10 日），社融/M2（月中 13 日），LP
 
 ## 9. Phase 2: 统一决策节点
 
-**文件**: `src/got/nodes/portfolio_decision.py` (2527 行)
+**文件**: `src/got/nodes/portfolio_decision.py` (6,215 行)
 
 **职责**: 风险评估 + 统一打分 + 组合优化 + 轮动检测 + 埋伏退出信号
 
@@ -817,12 +864,14 @@ Final = 0.6×lifecycle_priority + 0.4×composite_score
 
 ## 10. GOT 选股流水线
 
-**文件**: `src/services/stock_screener.py` (2912 行)
+**文件**: `src/services/stock_screener.py` (4,241 行)
 
 **入口**: `run_got_mode(got_date, top_n)`  
 **消费**: `data/got_daily/YYYYMMDD/` 下 6 个节点 JSON
 
 ### 10.1 问财初筛 DDE 策略
+
+**Universe 来源（v2）**：`sector_context.features` 中 `lane_hint∈{mainline,launch,ambush}` 且 ∈`candidate_universe`、并受 Phase 2 `actionable_names` 过滤；`sector_type` 直接取 `lane_hint`（不再有 `active_mainline` 词表）。
 
 - 主线板块: `dde 大单净量>=0.5%`（≤2 只时放松至 0.3%）
 - 埋伏板块: `近 5 日 DDE 累计>0`
@@ -834,7 +883,7 @@ Final = 0.6×lifecycle_priority + 0.4×composite_score
 |------|------|--------|
 | R0 | 去涨停（无法买入） | ~30-40 |
 | R0b | ≥8% 涨幅软过滤（保底 5 只） | ~25-35 |
-| R1 | 排除 exhausted 板块 + overheat_severity>0.5 排除（保底 5 只） | ~20-30 |
+| R1 | 排除 `lane_hint=exhausted` 板块 + overheat_severity>0.5 排除（保底 5 只） | ~20-30 |
 | R1.5 | 停滞过滤（4 死区: 3d 0-2%/5d -2~2%/12d 0-10%/15d 0-10%，≥2 窗口→排除） | ~15-25 |
 | R2 | 资金面 Top 20（DDE 百分位+板块资金流百分位） | 20 |
 | R3 | 波段技术 Top 15（8 维连续评分） | 15 |
@@ -874,7 +923,7 @@ Final = 0.6×lifecycle_priority + 0.4×composite_score
 
 | 表名 | 写入方 | 用途 | 状态 |
 |------|--------|------|------|
-| node2_sector_trends | Node 2 | 板块轨迹（6 态+RRG EMA+生命周期+强度轨迹 JSON） | 活跃 |
+| node2_sector_trends | Node 2 | 板块轨迹（`lane_hint` + 连续相位列 + RRG EMA + 强度/动量轨迹 JSON；`state` 停写、历史只读） | 活跃 |
 | sector_frames | Node 2 | 主线框 | **已废除（2026-08-31）**，保留审计 |
 | node4_events | Node 4 | 事件生命周期（emerging→archived，7 日自动归档） | 活跃 |
 | catalyst_events | CatalystCalendar | 催化剂事件（event_id UPSERT，14 日窗口） | 活跃 |

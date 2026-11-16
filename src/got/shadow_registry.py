@@ -56,8 +56,6 @@ MODE_KEYS = {
     "GOT_HOLDINGS_HISTORY_FEED",
     "GOT_NEWS_SHORTLIST_QUOTA",
     "GOT_THEME_LEDGER",
-    # Node 2 连续相位模式（legacy|enabled，P2 前置底座；无 shadow 态）
-    "GOT_NODE2_LIFECYCLE",
 }
 
 SHADOW_STATUSES = {"shadow", "retire_pending", "needs_artifact"}
@@ -112,28 +110,6 @@ SHADOW_REGISTRY: dict[str, ShadowRecord] = {
         note=(
             "P1 账本只写观察产物（off 缺省）；影子期零决策改动。"
             "P2 若把 observation/setup 接入路由，必须改登记为 gate 并补 min_samples/expiry。"
-        ),
-    ),
-    "GOT_NODE2_LIFECYCLE": ShadowRecord(
-        env="GOT_NODE2_LIFECYCLE",
-        default="legacy",
-        kind="gate",
-        data_basis="backtestable",
-        status="enabled",
-        artifact="node2 sector.json / node2_sector_trends.lifecycle_* / "
-                 "scripts/audit_node2_lifecycle_ab.py --json-out",
-        metric="相位/年龄/路由/unresolved 单列（收益仍由 P4 验收）；"
-               "launch=P1 回调兜底，走 active_mainline（entry_role=backstop），不占 ambush",
-        expiry="2026-12-05",
-        note=(
-            "P2 prerequisite / direct enabled / rollback legacy：本计划不设 Node2 shadow，"
-            "也不存在生产 `ab` 模式（`ab` 仅离线回测脚本标签）。"
-            "2026-11-05 离线 A/B 通过（33 个完整输入日、hard_break 一律 decline+exhausted）"
-            "→ 代码侧转 enabled；生产生效=`.env` 置 GOT_NODE2_LIFECYCLE=enabled`，"
-            "回滚=改回 legacy（缺省值即 legacy）。"
-            "2026-11-10 用户裁决：launch（P1 回调兜底）改走主线，`GOT_NODE2_LAUNCH_ROUTE` / "
-            "`GOT_NODE2_LAUNCH_TOPN` 退役；ambush 回归 6 维评分（`accumulation_score` 回落）。"
-            "P1 仍未过 BH-FDR，按结构相位/兜底使用，不作 alpha 声明。"
         ),
     ),
     "GOT_MARKET_THEME_SHADOW": ShadowRecord(
@@ -406,16 +382,6 @@ SHADOW_REGISTRY: dict[str, ShadowRecord] = {
         artifact="ambush_lane_validation",
         metric="rule-2 early 离开率 vs 对照组",
         note="三规则只产提案；回测已显示区分度仅 +4.1pp。",
-    ),
-    "GOT_AMBUSH_EXIT_GRACE_SHADOW": ShadowRecord(
-        env="GOT_AMBUSH_EXIT_GRACE_SHADOW",
-        default="1",
-        kind="trace",
-        data_basis="backtestable",
-        status="trace",
-        artifact="shadow_ambush_exit_grace.json",
-        metric="grace_would_hold 精度",
-        note="零决策改动；可离线回放。",
     ),
     "GOT_ATTENTION_SHADOW": ShadowRecord(
         env="GOT_ATTENTION_SHADOW",

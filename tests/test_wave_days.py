@@ -40,7 +40,7 @@ class TestWaveDaysCalculation:
             sector_code="880123",
             sector_name="种业",
             tracking_date=date.today() - timedelta(days=2),
-            state="active_mainline",
+            lane_hint="mainline",
             strength_score=80.0,
             wave_days=5,
             wave_start_date=date.today() - timedelta(days=7),
@@ -51,7 +51,7 @@ class TestWaveDaysCalculation:
             sector_code="880123",
             sector_name="种业",
             tracking_date=date.today() - timedelta(days=1),
-            state="exhausted_mainline",
+            lane_hint="exhausted",
             strength_score=78.0,
             wave_days=5,
             wave_start_date=date.today() - timedelta(days=7),
@@ -67,7 +67,7 @@ class TestWaveDaysCalculation:
         wave_days, wave_start, wave_peak = node._calc_wave_days(
             mock_session,
             "880123",
-            "active_mainline",
+            "mainline",
             81.0,
             date.today(),
         )
@@ -87,7 +87,7 @@ class TestWaveDaysCalculation:
             sector_code="880456",
             sector_name="复合铜箔",
             tracking_date=date.today() - timedelta(days=3),
-            state="active_mainline",
+            lane_hint="mainline",
             strength_score=80.0,
             wave_days=4,
             wave_start_date=date.today() - timedelta(days=7),
@@ -98,7 +98,7 @@ class TestWaveDaysCalculation:
             sector_code="880456",
             sector_name="复合铜箔",
             tracking_date=date.today() - timedelta(days=2),
-            state="exhausted_mainline",
+            lane_hint="exhausted",
             strength_score=70.0,  # 回撤 15 分
             wave_days=4,
             wave_start_date=date.today() - timedelta(days=7),
@@ -109,7 +109,7 @@ class TestWaveDaysCalculation:
             sector_code="880456",
             sector_name="复合铜箔",
             tracking_date=date.today() - timedelta(days=1),
-            state="exhausted_mainline",
+            lane_hint="exhausted",
             strength_score=68.0,
             wave_days=4,
             wave_start_date=date.today() - timedelta(days=7),
@@ -129,7 +129,7 @@ class TestWaveDaysCalculation:
         wave_days, wave_start, wave_peak = node._calc_wave_days(
             mock_session,
             "880456",
-            "active_mainline",
+            "mainline",
             75.0,
             date.today(),
         )
@@ -148,7 +148,7 @@ class TestWaveDaysCalculation:
             sector_code="880789",
             sector_name="测试板块",
             tracking_date=date.today() - timedelta(days=2),
-            state="active_mainline",
+            lane_hint="mainline",
             strength_score=75.0,
             wave_days=6,
             wave_start_date=date.today() - timedelta(days=8),
@@ -159,7 +159,7 @@ class TestWaveDaysCalculation:
             sector_code="880789",
             sector_name="测试板块",
             tracking_date=date.today() - timedelta(days=1),
-            state="neutral",
+            lane_hint="neutral",
             strength_score=60.0,
             wave_days=6,
             wave_start_date=date.today() - timedelta(days=8),
@@ -175,7 +175,7 @@ class TestWaveDaysCalculation:
         wave_days, wave_start, wave_peak = node._calc_wave_days(
             mock_session,
             "880789",
-            "active_mainline",
+            "mainline",
             70.0,
             date.today(),
         )
@@ -200,7 +200,7 @@ class TestWaveDaysCalculation:
             sector_code="880999",
             sector_name="深V测试",
             tracking_date=date.today() - timedelta(days=2),
-            state="active_mainline",
+            lane_hint="mainline",
             strength_score=75.0,
             wave_days=3,
             wave_start_date=date.today() - timedelta(days=5),
@@ -211,7 +211,7 @@ class TestWaveDaysCalculation:
             sector_code="880999",
             sector_name="深V测试",
             tracking_date=date.today() - timedelta(days=1),
-            state="exhausted_mainline",
+            lane_hint="exhausted",
             strength_score=60.0,  # 单日深 V 回撤（自峰值 80 回撤 20 分）
             wave_days=3,
             wave_start_date=date.today() - timedelta(days=5),
@@ -230,7 +230,7 @@ class TestWaveDaysCalculation:
         wave_days, wave_start, wave_peak = node._calc_wave_days(
             mock_session,
             "880999",
-            "active_mainline",
+            "mainline",
             70.0,
             date.today(),
         )
@@ -248,7 +248,7 @@ class TestWaveDaysCalculation:
             sector_code="880111",
             sector_name="滚动更新测试",
             tracking_date=date.today() - timedelta(days=1),
-            state="active_mainline",
+            lane_hint="mainline",
             strength_score=75.0,
             wave_days=2,
             wave_start_date=date.today() - timedelta(days=3),
@@ -264,7 +264,7 @@ class TestWaveDaysCalculation:
         wave_days, wave_start, wave_peak = node._calc_wave_days(
             mock_session,
             "880111",
-            "active_mainline",
+            "mainline",
             80.0,  # 新高
             date.today(),
         )
@@ -285,7 +285,7 @@ class TestWaveDaysCalculation:
         wave_days, wave_start, wave_peak = node._calc_wave_days(
             mock_session,
             "880222",
-            "active_mainline",
+            "mainline",
             70.0,
             date.today(),
         )

@@ -191,7 +191,7 @@ class TestPartialDegradation(unittest.IsolatedAsyncioTestCase):
 class TestCapitalFloor(unittest.TestCase):
 
     @staticmethod
-    def _cand(code, sector, sector_type="active_mainline", sector_score=95.0,
+    def _cand(code, sector, sector_type="mainline", sector_score=95.0,
               capital_score=0.0, capital_available=False, dde_net_pct=-1.0):
         return {
             "code": code, "sector": sector, "sector_type": sector_type,
@@ -294,8 +294,8 @@ class TestScoreCapital(unittest.TestCase):
     def test_ambush_uses_5d_sum_grouped(self):
         """ambush 候选用 dde_5d_sum 在组内排名，不与主线单日混排"""
         cands = [
-            {"code": "M1", "sector": "", "sector_type": "active_mainline", "dde_net_pct": 3.0},
-            {"code": "M2", "sector": "", "sector_type": "active_mainline", "dde_net_pct": 1.0},
+            {"code": "M1", "sector": "", "sector_type": "mainline", "dde_net_pct": 3.0},
+            {"code": "M2", "sector": "", "sector_type": "mainline", "dde_net_pct": 1.0},
             {"code": "A1", "sector": "", "sector_type": "ambush",
              "dde_net_pct": -9.0, "dde_5d_sum": 8.0},
             {"code": "A2", "sector": "", "sector_type": "ambush",
@@ -319,7 +319,7 @@ class TestScoreCapital(unittest.TestCase):
         cands = [
             {"code": "A1", "sector": "", "sector_type": "ambush",
              "dde_net_pct": 2.0, "dde_degraded": True},
-            {"code": "M1", "sector": "", "sector_type": "active_mainline", "dde_net_pct": 1.0},
+            {"code": "M1", "sector": "", "sector_type": "mainline", "dde_net_pct": 1.0},
         ]
         with self.assertLogs("src.services.stock_screener", level="WARNING") as cm:
             scores, _ = self.s._score_capital(cands, {})
@@ -388,11 +388,11 @@ class TestReplay0924(unittest.TestCase):
         ]
         # 构造轮次 2 现场：20 只强资金票占满 Top20，actionable 主线候选全部被截断
         top = [{"code": f"6000{i:02d}", "sector": "半导体",
-                "sector_type": "active_mainline", "sector_score": 80.0,
+                "sector_type": "mainline", "sector_score": 80.0,
                 "capital_score": 50 - i, "capital_available": True,
                 "dde_net_pct": 1.0} for i in range(20)]
         dropped = [{"code": f"6010{i:02d}", "sector": name,
-                    "sector_type": "active_mainline",
+                    "sector_type": "mainline",
                     "sector_score": 99.0 - 0.1 * i,
                     "capital_score": 0.0, "capital_available": False,
                     "dde_net_pct": -1.0}

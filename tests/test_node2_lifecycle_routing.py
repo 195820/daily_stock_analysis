@@ -1,5 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Node 2 相位路由（legacy / enabled）：状态映射、无容量截断、全宇宙分位、单次计权。"""
+"""Node 2 相位路由（node2.v2）：相位→标签、候选宇宙、观察清单、单次计权。
+
+v1 的桶路由/`state` 分支已随 cutover 删除，本文件锁定 v2 契约：
+`_apply_lifecycle_state_machine` 的相位映射语义不变，出口改为 `derive_labels` 的
+`(risk, lane_hint, tier_hint)`，桶/分组/截断归 Node 6（`_build_groups_from_features`）。
+"""
 
 from __future__ import annotations
 
@@ -10,12 +15,13 @@ from unittest import TestCase, mock
 
 import pandas as pd
 
+from src.got.node2.routing import derive_labels
 from src.got.nodes.sector_analysis import SectorAnalysisNode
 from src.got.schemas import (
     AmbushCandidate,
     DataQuality,
     LifecycleInfo,
-    MainlineGroup,
+    Node2Diagnostics,
     SectorContext,
     SectorDetail,
 )
@@ -61,19 +67,30 @@ def ev(**kw) -> LifecycleEvidence:
     return LifecycleEvidence(**base)
 
 
-def detail(code: str, name: str, state: str, strength: float = 80.0,
+def detail(code: str, name: str, strength: float = 80.0,
            lifecycle: LifecycleInfo | None = None, indicators: dict | None = None,
-           accumulation: float | None = None) -> SectorDetail:
+           accumulation: float | None = None, lane_hint: str | None = "mainline",
+           tier_hint: str | None = "A") -> SectorDetail:
+    ind = dict(indicators or {})
+    if accumulation is not None:
+        ind["accumulation_score"] = accumulation
     return SectorDetail(
-        code=code, name=name, state=state, strength_score=strength,
-        lifecycle=lifecycle, indicators=indicators or {},
-        accumulation_score=accumulation, tier="A",
+        code=code, name=name, strength_score=strength,
+        lifecycle=lifecycle, indicators=ind,
+        lane_hint=lane_hint, tier_hint=tier_hint,
     )
 
 
-def launch_info(score: float = 0.5, age: int = 2) -> LifecycleInfo:
+def launch_info(score: float = 0.5, age: int = 2, phase: str = PHASE_LAUNCH) -> LifecycleInfo:
+    adapted = {
+        PHASE_LAUNCH: "launch",
+        PHASE_EXPANSION: "acceleration",
+        PHASE_MATURE: "mature",
+        PHASE_DECLINE: "mature_exhausted",
+        PHASE_DORMANT: None,
+    }[phase]
     return LifecycleInfo(
-        phase="launch", days_since_launch=age, continuous_phase=PHASE_LAUNCH,
+        phase=adapted, days_since_launch=age, continuous_phase=phase,
         anchor_date=D0, phase_dwell=age, healthy_days=age, weak_days=0,
         transition_reason="launch_start", data_status="ok",
         time_weight=1.0, launch_score=score,
@@ -137,144 +154,199 @@ class TestStateMapping(TestCase):
         self.assertEqual(self.map(lc_state(PHASE_DORMANT)), "neutral")
 
 
-class TestAmbushRouting(TestCase):
+class TestDeriveLabels(TestCase):
+    """相位机结果 → (risk, lane_hint, tier_hint)；不产生列表/桶。"""
+
+    def derive(self, route: str, phase: str = PHASE_EXPANSION, **kw):
+        return derive_labels(
+            route_state=route,
+            lifecycle=lc_state(phase),
+            is_defensive=kw.get("is_defensive", False),
+            accumulation_score=kw.get("accumulation"),
+            tier=kw.get("tier", "A"),
+        )
+
+    def test_mainline_and_launch_split(self):
+        self.assertEqual(self.derive("active_mainline", PHASE_EXPANSION),
+                         ("normal", "mainline", "A"))
+        self.assertEqual(self.derive("active_mainline", PHASE_LAUNCH),
+                         ("normal", "launch", "A"))
+
+    def test_risk_labels(self):
+        self.assertEqual(self.derive("high_position_cooling", PHASE_MATURE)[:2],
+                         ("cooling", "cooling"))
+        self.assertEqual(self.derive("exhausted_mainline", PHASE_DECLINE)[:2],
+                         ("exhausted", "exhausted"))
+        self.assertEqual(self.derive("defensive_rotation", PHASE_DORMANT)[:2],
+                         ("defensive", "defensive"))
+
+    def test_neutral_branch_ambush_needs_floor(self):
+        self.assertEqual(self.derive("neutral", PHASE_DORMANT, accumulation=0.31)[1], "ambush")
+        self.assertEqual(self.derive("neutral", PHASE_DORMANT, accumulation=0.29)[1], "neutral")
+        # 非 dormant 不标 ambush
+        self.assertEqual(self.derive("neutral", PHASE_EXPANSION, accumulation=0.9)[1], "neutral")
+
+    def test_defensive_flag_wins_over_ambush(self):
+        self.assertEqual(
+            self.derive("neutral", PHASE_DORMANT, accumulation=0.9, is_defensive=True)[1],
+            "defensive",
+        )
+
+    def test_tier_hint_only_for_mainline_family(self):
+        self.assertIsNone(self.derive("neutral", PHASE_DORMANT)[2])
+        self.assertEqual(self.derive("high_position_cooling", PHASE_MATURE)[2], "A")
+
+
+class TestCandidateUniverse(TestCase):
     node = SectorAnalysisNode(use_mock=True)
 
-    def _backstop_board(self, code: str, name: str, dist: float = -0.06) -> SectorDetail:
-        return detail(
-            code, name, "active_mainline", strength=70.0,
-            lifecycle=launch_info(score=0.5),
-            indicators={"pos_close": 100.0 * (1 + dist), "pos_high20": 100.0},
-            accumulation=0.6,
-        )
-
-    def test_pullback_launch_enters_mainline_not_ambush(self):
-        board = self._backstop_board("880001", "回调兜底")
-        with mock.patch.dict(os.environ, {"GOT_NODE2_LIFECYCLE": "enabled"}):
-            out = self.node._build_mainline_output(SectorContext(), [board], attack_power=0.5)
-        self.assertEqual(
-            [m.code for g in out.active_mainline for m in g.members], ["880001"],
-        )
-        self.assertEqual(out.active_mainline[0].members[0].lane, "mainline")
-        self.assertEqual(out.ambush, [])
-
-    def test_ambush_pool_members_carry_lane_not_state(self):
-        """enabled 无 ambush state：埋伏池成员 state=neutral，角色证据落 lane。"""
-        scored = detail("880007", "低位吸筹", "neutral", strength=50.0, accumulation=0.6)
-        with mock.patch.dict(os.environ, {"GOT_NODE2_LIFECYCLE": "enabled"}):
-            out = self.node._build_mainline_output(SectorContext(), [scored], attack_power=0.5)
-        self.assertEqual(len(out.ambush), 1)
-        self.assertEqual(out.ambush[0].state, "neutral")
-        self.assertEqual(out.ambush[0].lane, "ambush")
-
-    def test_lane_for_supplementary_detail(self):
-        """持仓补拉板块不走输出桶：按同一口径补 lane。"""
-        self.assertEqual(
-            self.node._lane_for_detail(detail("880008", "吸筹", "neutral", accumulation=0.6)),
-            "ambush",
-        )
-        self.assertIsNone(
-            self.node._lane_for_detail(detail("880009", "低分", "neutral", accumulation=0.1)),
-        )
-        self.assertEqual(
-            self.node._lane_for_detail(detail("880010", "衰竭", "exhausted_mainline")),
-            "exhausted",
-        )
-
-    def test_ambush_uses_accumulation_score_when_v2_missing(self):
-        """enabled 只写 accumulation_score；ambush 排序必须回落，否则恒 0、Track2 永远空。"""
-        scored = detail("880002", "低位吸筹", "neutral", strength=50.0, accumulation=0.6)
-        with mock.patch.dict(os.environ, {"GOT_NODE2_LIFECYCLE": "enabled"}):
-            out = self.node._select_ambush_by_score([scored], set())
-        self.assertEqual([s.code for s in out], ["880002"])
-
-    def test_ambush_excludes_mainline_even_with_high_accumulation(self):
-        main = detail("880003", "主线", "active_mainline", strength=70.0, accumulation=0.9)
-        with mock.patch.dict(os.environ, {"GOT_NODE2_LIFECYCLE": "enabled"}):
-            out = self.node._select_ambush_by_score([main], set())
-        self.assertEqual(out, [])
-
-    def test_legacy_still_caps_track1_at_16(self):
+    def test_zero_threshold_universe(self):
+        """宇宙只卡数据有效性，不卡 strength/lane/accumulation。"""
         boards = [
-            detail(f"88{i:04d}", f"埋伏{i}", "ambush", strength=50.0 + i,
-                   indicators={"ambush_score_v2": 0.5})
-            for i in range(25)
+            detail("880001", "弱主线", strength=5.0, lifecycle=launch_info(phase=PHASE_EXPANSION)),
+            detail("880002", "低位吸筹", strength=50.0, accumulation=0.9,
+                   lifecycle=launch_info(phase=PHASE_DORMANT), lane_hint="ambush"),
+            detail("880003", "防守", strength=30.0,
+                   lifecycle=launch_info(phase=PHASE_DORMANT), lane_hint="defensive"),
         ]
-        with mock.patch.dict(os.environ, {"GOT_NODE2_LIFECYCLE": "legacy"}):
-            result = self.node._build_mainline_output(SectorContext(), boards, attack_power=0.5)
-        self.assertEqual(len(result.ambush), SectorAnalysisNode.AMBUSH_TRACK1_MAX)
-        self.assertEqual(len(result.ambush), 16)
-
-    def test_launch_watch_marks_mainline_output(self):
-        board = self._backstop_board("880004", "兜底")
-        board.entry_role = "backstop"
-        group = MainlineGroup(
-            group_name="兜底", group_score=70.0, tier="A",
-            mainline_quality="weak", members=[board],
+        bars = {b.code: 30 for b in boards}
+        self.assertEqual(
+            self.node._build_candidate_universe(boards, bars),
+            ["880001", "880002", "880003"],
         )
-        result = SectorContext(active_mainline=[group])
-        rows = self.node._build_launch_watch([board], result)
+
+    def test_universe_excludes_short_history_and_unknown_status(self):
+        short = detail("880010", "短史", lifecycle=launch_info(phase=PHASE_EXPANSION))
+        unknown = detail("880011", "缺相位", lifecycle=launch_info(phase=PHASE_DORMANT))
+        unknown.lifecycle.data_status = "unknown"
+        no_lifecycle = detail("880012", "无相位", lifecycle=None)
+        bars = {"880010": 12, "880011": 40, "880012": 40}
+        self.assertEqual(
+            self.node._build_candidate_universe([short, unknown, no_lifecycle], bars), [],
+        )
+
+    def test_universe_sorted_by_code(self):
+        boards = [
+            detail("880003", "c", lifecycle=launch_info(phase=PHASE_EXPANSION)),
+            detail("880001", "a", lifecycle=launch_info(phase=PHASE_EXPANSION)),
+            detail("880002", "b", lifecycle=launch_info(phase=PHASE_EXPANSION)),
+        ]
+        bars = {b.code: 25 for b in boards}
+        self.assertEqual(
+            self.node._build_candidate_universe(boards, bars),
+            ["880001", "880002", "880003"],
+        )
+
+
+class TestDiagnostics(TestCase):
+    node = SectorAnalysisNode(use_mock=True)
+
+    def test_launch_watch_marks_lane_output(self):
+        board = detail("880004", "兜底", lifecycle=launch_info(score=0.6),
+                       indicators={"pos_close": 94.0, "pos_high20": 100.0},
+                       lane_hint="launch")
+        rows = self.node._build_launch_watch([board])
         self.assertTrue(rows[0]["in_output"])
         self.assertIsNone(rows[0]["dropped_reason"])
-        self.assertEqual(rows[0]["entry_role"], "backstop")
+        self.assertEqual(rows[0]["lane_hint"], "launch")
 
-    def test_launch_watch_dropped_reason_capacity(self):
-        board = self._backstop_board("880005", "兜底未入组")
-        rows = self.node._build_launch_watch([board], SectorContext())
+    def test_launch_watch_dropped_reason_not_mainline(self):
+        board = detail("880005", "未入道", lifecycle=launch_info(),
+                       lane_hint="neutral")
+        rows = self.node._build_launch_watch([board])
         self.assertFalse(rows[0]["in_output"])
-        self.assertEqual(rows[0]["dropped_reason"], "mainline_capacity")
+        self.assertEqual(rows[0]["dropped_reason"], "not_mainline")
 
     def test_launch_watch_dropped_reason_entry_dist(self):
-        board = self._backstop_board("880006", "贴高兜底", dist=-0.01)
-        rows = self.node._build_launch_watch([board], SectorContext())
+        board = detail("880006", "贴高兜底", lifecycle=launch_info(), lane_hint="neutral",
+                       indicators={"pos_close": 99.5, "pos_high20": 100.0})
+        with mock.patch.dict(os.environ, {"GOT_MAINLINE_ENTRY_MAX_DIST": "-0.02"}):
+            rows = self.node._build_launch_watch([board])
         self.assertEqual(rows[0]["dropped_reason"], "mainline_entry_dist")
 
     def test_accumulation_watch_sorted_and_capped(self):
         boards = [
-            detail(f"88{i:04d}", f"吸筹{i}", "neutral", accumulation=0.1 + i * 0.01)
+            detail(f"88{i:04d}", f"吸筹{i}", accumulation=0.10 + i * 0.01)
             for i in range(20)
         ]
-        with mock.patch.dict(os.environ, {"GOT_NODE2_LIFECYCLE": "enabled"}):
-            rows = self.node._build_accumulation_watch(boards)
+        rows = self.node._build_accumulation_watch(boards)
         self.assertEqual(len(rows), 16)
-        self.assertGreater(rows[0]["ambush_score_v2"], rows[-1]["ambush_score_v2"])
+        self.assertGreater(rows[0]["accumulation_score"], rows[-1]["accumulation_score"])
         self.assertEqual(rows[0]["code"], "880019")
+
+    def test_near_miss_is_diagnostic_only(self):
+        boards = [
+            detail("880030", "差一点", accumulation=0.25),
+            detail("880031", "达标", accumulation=0.31),
+            detail("880032", "太弱", accumulation=0.20),
+        ]
+        rows = self.node._build_near_miss(boards)
+        self.assertEqual([r["code"] for r in rows], ["880030"])
+
+    def test_build_diagnostics_bundles_watchlists(self):
+        boards = [
+            detail("880040", "启动", lifecycle=launch_info(), lane_hint="launch"),
+            detail("880041", "吸筹", accumulation=0.4, lane_hint="ambush"),
+        ]
+        quality = DataQuality()
+        diagnostics = self.node._build_diagnostics(boards, {"mode": "enabled"}, quality)
+        self.assertIsInstance(diagnostics, Node2Diagnostics)
+        self.assertEqual(diagnostics.phase_data_quality["launch_started"], 1)
+        self.assertTrue(diagnostics.launch_watch)
+        self.assertTrue(diagnostics.accumulation_watch)
+        self.assertTrue(diagnostics.top_by_strength)
 
 
 class TestMainlineEntryConstraint(TestCase):
-    """主线入口位置约束：贴高板块不进新主线，字段缺失 fail-open。"""
+    """主线入口位置约束（v2：Node 6 `_build_groups_from_features`）：贴高不进新主线。"""
 
-    node = SectorAnalysisNode(use_mock=True)
+    @staticmethod
+    def _agg():
+        from src.got.nodes.aggregator import AggregatorNode
 
-    def _board(self, code: str, name: str, close: float, high20: float) -> SectorDetail:
-        return detail(code, name, "active_mainline", strength=90.0,
+        return AggregatorNode(use_mock=True)
+
+    def _board(self, code: str, name: str, close: float, high20: float,
+               lane: str = "mainline") -> SectorDetail:
+        return detail(code, name, strength=90.0, lane_hint=lane,
                       indicators={"pos_close": close, "pos_high20": high20})
 
     def test_at_high_excluded_pullback_kept(self):
         high = self._board("880001", "贴高", 99.5, 100.0)      # dist = -0.5%
         pull = self._board("880002", "回调", 94.0, 100.0)      # dist = -6.0%
         with mock.patch.dict(os.environ, {"GOT_MAINLINE_ENTRY_MAX_DIST": "-0.02"}):
-            out = self.node._build_mainline_output(SectorContext(), [high, pull], attack_power=0.5)
-        names = [m.name for g in out.active_mainline for m in g.members]
+            groups = self._agg()._build_groups_from_features([high, pull], attack_power=0.5)
+        names = [m.name for g in groups for m in g.members]
         self.assertEqual(names, ["回调"])
 
     def test_missing_position_fields_fail_open(self):
-        board = detail("880003", "缺字段", "active_mainline", strength=90.0, indicators={})
+        board = detail("880003", "缺字段", strength=90.0, indicators={})
         with mock.patch.dict(os.environ, {"GOT_MAINLINE_ENTRY_MAX_DIST": "-0.02"}):
-            out = self.node._build_mainline_output(SectorContext(), [board], attack_power=0.5)
-        self.assertEqual(len(out.active_mainline), 1)
+            groups = self._agg()._build_groups_from_features([board], attack_power=0.5)
+        self.assertEqual(len(groups), 1)
 
     def test_off_disables_constraint(self):
         high = self._board("880004", "贴高", 99.9, 100.0)
         with mock.patch.dict(os.environ, {"GOT_MAINLINE_ENTRY_MAX_DIST": "off"}):
-            out = self.node._build_mainline_output(SectorContext(), [high], attack_power=0.5)
-        self.assertEqual(len(out.active_mainline), 1)
+            groups = self._agg()._build_groups_from_features([high], attack_power=0.5)
+        self.assertEqual(len(groups), 1)
 
     def test_all_at_high_yields_empty_mainline(self):
         boards = [self._board(f"88001{i}", f"贴高{i}", 99.0, 100.0) for i in range(3)]
         with mock.patch.dict(os.environ, {"GOT_MAINLINE_ENTRY_MAX_DIST": "-0.02"}):
-            out = self.node._build_mainline_output(SectorContext(), boards, attack_power=0.5)
-        self.assertEqual(out.active_mainline, [])
+            groups = self._agg()._build_groups_from_features(boards, attack_power=0.5)
+        self.assertEqual(groups, [])
+
+    def test_launch_member_enters_mainline_group(self):
+        """launch 车道（P1 回调兜底）与 mainline 一起进主线组，不与 ambush 混。"""
+        launch_board = self._board("880020", "兜底", 94.0, 100.0, lane="launch")
+        ambush_board = detail("880021", "低位", strength=60.0, accumulation=0.6,
+                              lane_hint="ambush")
+        groups = self._agg()._build_groups_from_features(
+            [launch_board, ambush_board], attack_power=0.5,
+        )
+        codes = [m.code for g in groups for m in g.members]
+        self.assertEqual(codes, ["880020"])
 
 
 class TestUniversePercentile(TestCase):
@@ -349,26 +421,22 @@ class TestUniversePercentile(TestCase):
 
 
 class TestSingleTimeWeight(TestCase):
-    """时间权重只在 Node 6 composite 计一次；Node 7/个股 risk 不再另乘。"""
+    """时间权重只在 Node 6 composite 计一次；Node 2/Node 7 不再另乘或另加减分。"""
 
-    def test_compute_sector_scores_no_phase_bonus_when_enabled(self):
+    def test_compute_sector_scores_is_pure_strength(self):
         from src.got.nodes.aggregator import AggregatorNode
 
         agg = AggregatorNode.__new__(AggregatorNode)
-        d = detail("880001", "加速", "active_mainline", strength=70.0,
+        d = detail("880001", "加速", strength=70.0,
                    lifecycle=LifecycleInfo(phase="acceleration", days_since_launch=5,
                                            continuous_phase=PHASE_EXPANSION, time_weight=0.98))
-        with mock.patch.dict(os.environ, {"GOT_NODE2_LIFECYCLE": "enabled"}):
-            enabled_score, *_ = agg._compute_sector_scores("加速", d)
-        with mock.patch.dict(os.environ, {"GOT_NODE2_LIFECYCLE": "legacy"}):
-            legacy_score, *_ = agg._compute_sector_scores("加速", d)
-        self.assertAlmostEqual(enabled_score, 70.0, places=4)
-        self.assertAlmostEqual(legacy_score, 78.0, places=4)
+        score, *_ = agg._compute_sector_scores("加速", d)
+        self.assertAlmostEqual(score, 70.0, places=4)
 
     def test_time_weight_applied_once_after_glue(self):
         from src.got.nodes.aggregator import AggregatorNode
 
-        d = detail("880001", "成熟", "active_mainline", strength=80.0,
+        d = detail("880001", "成熟", strength=80.0,
                    lifecycle=LifecycleInfo(phase="mature", days_since_launch=15,
                                            continuous_phase=PHASE_MATURE, time_weight=0.73))
         row = ("成熟", 90.0, "neutral", "neutral", d, "mainline",
@@ -376,100 +444,36 @@ class TestSingleTimeWeight(TestCase):
         patched = AggregatorNode._apply_lifecycle_time_weight([row])
         self.assertAlmostEqual(patched[0][1], 90.0 * 0.73, places=4)
         self.assertEqual(patched[0][-1]["_lifecycle_time_weight"], 0.73)
-        # 整套 enabled 路径的最终分 = strength × time_weight（不含旧 phase ±分）
         agg = AggregatorNode.__new__(AggregatorNode)
-        with mock.patch.dict(os.environ, {"GOT_NODE2_LIFECYCLE": "enabled"}):
-            base, *_ = agg._compute_sector_scores("成熟", d)
+        base, *_ = agg._compute_sector_scores("成熟", d)
         self.assertAlmostEqual(base, 80.0, places=4)
         self.assertAlmostEqual(base * d.lifecycle.time_weight, 58.4, places=4)
 
-    def test_classify_ignores_wave_coeff_when_enabled(self):
+    def test_classify_orders_by_composite_only(self):
         from src.got.nodes.aggregator import AggregatorNode
 
         agg = AggregatorNode.__new__(AggregatorNode)
-        old = detail("880001", "老波", "active_mainline", strength=90.0)
-        old.wave_days = 10
-        new = detail("880002", "新波", "active_mainline", strength=85.0)
-        new.wave_days = 0
+        old = detail("880001", "老波", strength=90.0)
+        new = detail("880002", "新波", strength=85.0)
         cands = [
             ("老波", 90.0, "neutral", "neutral", old, "mainline"),
             ("新波", 85.0, "neutral", "neutral", new, "mainline"),
         ]
-        with mock.patch.dict(os.environ, {"GOT_NODE2_LIFECYCLE": "enabled"}):
-            enabled_map = agg._classify_all_sectors(list(cands), top_n=1)
-        with mock.patch.dict(os.environ, {"GOT_NODE2_LIFECYCLE": "legacy"}):
-            legacy_map = agg._classify_all_sectors(list(cands), top_n=1)
-        self.assertEqual(enabled_map.get("老波"), "actionable")
-        self.assertEqual(enabled_map.get("新波"), "caution")
-        self.assertEqual(legacy_map.get("新波"), "actionable")
-        self.assertEqual(legacy_map.get("老波"), "caution")
+        classification = agg._classify_all_sectors(list(cands), top_n=1)
+        self.assertEqual(classification.get("老波"), "actionable")
+        self.assertEqual(classification.get("新波"), "caution")
 
     def test_missing_lifecycle_weight_is_one(self):
         from src.got.nodes.aggregator import AggregatorNode
 
-        d = detail("880002", "中性", "neutral", strength=60.0)
+        d = detail("880002", "中性", strength=60.0, lane_hint="neutral")
         row = ("中性", 60.0, "neutral", "neutral", d, "mainline", {}, {})
         patched = AggregatorNode._apply_lifecycle_time_weight([row])
         self.assertAlmostEqual(patched[0][1], 60.0, places=4)
 
 
-class TestRecommendedAction(TestCase):
-    """action 文本纯函数：enabled launch/expansion 同给 buy，legacy 分支不变。"""
-
-    node = SectorAnalysisNode(use_mock=True)
-
-    def test_enabled_launch_and_expansion_are_buy(self):
-        for phase in (PHASE_LAUNCH, PHASE_EXPANSION):
-            self.assertEqual(
-                self.node._recommended_action(
-                    "enabled", "active_mainline", lc_state(phase), None, "",
-                ),
-                "buy",
-            )
-
-    def test_enabled_mature_is_reduce_or_hold(self):
-        self.assertEqual(
-            self.node._recommended_action(
-                "enabled", "active_mainline", lc_state(PHASE_MATURE), None, "leading",
-            ),
-            "reduce_or_hold",
-        )
-
-    def test_enabled_other_states(self):
-        cases = [
-            (("enabled", "ambush", None, None, ""), "buy"),
-            (("enabled", "high_position_cooling", lc_state(PHASE_MATURE), None, ""),
-             "reduce_or_hold"),
-            (("enabled", "exhausted_mainline", lc_state(PHASE_DECLINE), None, ""),
-             "exit"),
-            (("enabled", "neutral", None, None, ""), None),
-        ]
-        for args, expected in cases:
-            self.assertEqual(self.node._recommended_action(*args), expected, args)
-
-    def test_legacy_branch_preserved(self):
-        info = launch_info()
-        self.assertEqual(
-            self.node._recommended_action(
-                "legacy", "active_mainline", None, info, "leading",
-            ),
-            "aggressive_buy",
-        )
-        self.assertIsNone(
-            self.node._recommended_action(
-                "legacy", "active_mainline", None, info, "lagging",
-            )
-        )
-        self.assertEqual(
-            self.node._recommended_action(
-                "legacy", "high_position_cooling", None, None, "",
-            ),
-            "reduce_or_hold",
-        )
-
-
 class TestShortHistoryBreakSignals(TestCase):
-    """<20 根 K 线时 MA20/20 日高不可算 → None，enabled 不误判破位。"""
+    """<20 根 K 线时 MA20/20 日高不可算 → None，不误判破位。"""
 
     node = SectorAnalysisNode(use_mock=True)
 
@@ -507,7 +511,7 @@ class TestShortHistoryBreakSignals(TestCase):
         self.assertIsNone(is_trend_broken(chg, above, high20, level, 0.0))
 
     def test_short_history_evidence_is_unknown_not_broken(self):
-        ev = build_lifecycle_evidence(
+        evidence = build_lifecycle_evidence(
             D0, bar_complete=True,
             trend_window={"r5": 0.045, "r10": 0.09, "high20_dist": -0.02, "close": 115.0},
             break_signals={
@@ -515,7 +519,7 @@ class TestShortHistoryBreakSignals(TestCase):
                 "overheat_level": "normal", "score_drop": 0.0,
             },
         )
-        self.assertIsNone(ev.trend_broken)
+        self.assertIsNone(evidence.trend_broken)
 
 
 class TestPoolDetailBackfill(TestCase):
@@ -536,6 +540,7 @@ class TestPoolDetailBackfill(TestCase):
         self.assertIsNotNone(resolved.lifecycle)
         self.assertEqual(resolved.lifecycle.continuous_phase, PHASE_LAUNCH)
         self.assertEqual(resolved.lifecycle.days_since_launch, 3)
+        self.assertEqual(resolved.lane_hint, "ambush")
 
 
 if __name__ == "__main__":

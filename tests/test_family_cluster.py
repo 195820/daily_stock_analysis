@@ -88,20 +88,15 @@ def _prev_shadow(clusters, agree_rate=None):
 
 def _make_detail(name, code, score=60.0):
     from src.got.schemas import SectorDetail
-    return SectorDetail(code=code, name=name, state="active_mainline", strength_score=score)
+    return SectorDetail(code=code, name=name, lane_hint="mainline", strength_score=score)
 
 
 def _make_sector_ctx(details, theme_families=None, frame_group_lookup=None):
-    from src.got.schemas import MainlineGroup, SectorContext
-    group = MainlineGroup(
-        group_name="测试家族",
-        group_score=max((d.strength_score for d in details), default=0.0),
-        tier="S",
-        mainline_quality="strong",
-        members=list(details),
-    )
+    from src.got.schemas import SectorContext
+    details = list(details)
     return SectorContext(
-        active_mainline=[group],
+        features=details,
+        candidate_universe=sorted(d.code for d in details),
         theme_families=list(theme_families or []),
         frame_group_lookup=dict(frame_group_lookup or {}),
     )
@@ -572,7 +567,7 @@ class TestClusterBasis(unittest.TestCase):
         for i, (name, rets) in enumerate(specs.items()):
             # rets 已是日收益；补一条 0 让 kline 长度 = len(rets)+1
             analyzed.append(SectorDetail(
-                code=f"BK{i:04d}", name=name, state="active_mainline", strength_score=60.0,
+                code=f"BK{i:04d}", name=name, lane_hint="mainline", strength_score=60.0,
             ))
             raw.append({"code": f"BK{i:04d}", "klines": _klines([0.0] + list(rets))})
         return analyzed, raw

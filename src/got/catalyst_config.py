@@ -633,10 +633,8 @@ GOT_AMBUSH_VALIDATION_SHADOW = os.environ.get("GOT_AMBUSH_VALIDATION_SHADOW", "1
 
 # 埋伏出场催化宽限影子（2026-10-16 RCA）：E14 转出时若日历有该板块 N 交易日内
 # 合格催化事件，记 grace_would_hold 观测。零决策改动——状态机/池/蓄水池不变。
-GOT_AMBUSH_EXIT_GRACE_SHADOW = os.environ.get("GOT_AMBUSH_EXIT_GRACE_SHADOW", "1") == "1"
 # 宽限窗口（交易日，含首尾；复用 _count_trade_days 口径）。
 # 10 = 低空案例实算 8 交易日 + 余量；N=5 会把动机案例归 false 污染转正判据（advisory 修正）。
-AMBUSH_EXIT_GRACE_WINDOW_DAYS = 10
 
 # D3 分道预算（三问裁决 Phase D；2026-10-20 用户裁决跳过影子纪律，直接生效，缺省 1）。
 # =1 时 _allocate 的 per_stock_budget 改从 LANE_BUDGET_PARAMS 读分道加权全额投放：

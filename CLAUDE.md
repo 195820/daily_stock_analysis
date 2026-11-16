@@ -76,7 +76,8 @@ daily_stock_analysis/
 │   ├── got/                     # GOT 架构（市场分析）
 │   │   ├── nodes/               # 7 个 GOT 节点（Phase 1: 6 个 + Phase 2: 1 个）
 │   │   │   ├── market_analysis.py    # Node 1: 大盘（4维技术评分/多时间框架/跨指数一致性/波动率仓位）
-│   │   │   ├── sector_analysis.py    # Node 2: 板块（4维百分位/RRG状态机/主线家族/6维埋伏评分）
+│   │   │   ├── sector_analysis.py    # Node 2 re-export（实现已拆到 src/got/node2/）
+│   │   │   │   └── node2/            # engine/data/features/lifecycle/scoring/routing/output/diagnostics/theme/industry/persistence/constants + legacy_v1（v1 只读投影）
 │   │   │   ├── capital_analysis.py   # Node 3: 资金面（3维：板块流/DDE/北向永久豁免/降级机制）
 │   │   │   ├── news_analysis.py      # Node 4: 消息面（7源推送/两段式粗筛flat|cluster/事件持久化/原始新闻跨日检测）
 │   │   │   ├── sentiment_analysis.py # Node 5: 情绪面（6维置信度加权/反身性/恐贪指数/时序动量）
@@ -311,11 +312,11 @@ run(use_mock=False)
 | 节点 | 输入 | 输出 Schema | 关键输出字段 | 持久化 |
 |------|------|-------------|-------------|--------|
 | **Node 1** 大盘 | 无（直取 5 指数 250d K线 + breadth + T-0 行情） | `MarketContext` | `tech_growth.score/trend`, `market_state.attack_power/regime/crash_override`, `realized_volatility`, `vol_adjusted_position`, `regime_scale`, `position_limit`, `confidence` | — |
-| **Node 2** 板块 | `MarketContext`（`attack_power` → 主线数量限制, `today_change` → 弱市检测） | `SectorContext` | `active_mainline[]`, `ambush[]`, `near_miss_ambush[]`, `cooling_down[]`, `industry_top[]`, `theme_families[]`, `strength_lookup{}` | `node2_sector_trends`（RRG 状态机+6态Markov） |
+| **Node 2** 板块 | `MarketContext`（`today_change` → 弱市检测） | `SectorContext`（node2.v2） | `features[]`（特征行含 `lane_hint`/`risk`/`tier_hint`）, `candidate_universe[]`（高召回，零阈值）, `diagnostics`（launch/accumulation/near_miss/top_by_strength）, `industry_top[]`, `theme_families[]`, `strength_lookup{}` | `node2_sector_trends`（`lane_hint` + 连续相位列；`state` 停写、历史只读） |
 | **Node 3** 资金面 | `MarketContext`（trend）, `SectorContext`（主线名称 → 匹配 bonus） | `CapitalContext` | `institutional_score`, `evidence.sector_flow/dde/northbound(永久豁免)`, `status`, `single_dimension`（`confidence_multiplier` 已于 2026-10-14 删除，见 backlog §1.J 二） | — |
 | **Node 4** 消息面 | 无（7 源推送采集） | `NewsContext` | `major_events[]`（含 `lifecycle_state`）, `catalyst_calendar`, `impact_score` | `node4_events`（事件生命周期）, `catalyst_events`（日历 UPSERT）, `node4_raw_news`（原始新闻跨日检测） |
 | **Node 5** 情绪面 | 无（6 源并行采集） | `SentimentContext` | `sentiment_score`, `sentiment_stage`（5 阶段）, `stage_state`, `persistence_regime`, `fear_greed_index`, `sentiment_dispersion`, `sentiment_momentum` | — |
-| **Node 6** 聚合 | 全部 5 个 context + 催化剂日历 + 跨日记忆 | `UnifiedContext` | `market_regime`(dwell_days/pinned_days/transition_events/transition_count), `cross_node_signals[]`, `confirmed_sectors[]`（`SectorIntel`）, `ambush_pool[]`, `ambush_reservoir[]`, `contradictions[]`（含T3仲裁字段）, `glue_consumed`/`glue_status`（A6 接线归档）, `conflict_summary_shadow`/`decision_path_hint`（Phase 3b 分歧摘要）, `ambush_lane_validation`（埋伏道一致性校验影子，Phase F） | `persistence.py` → `ema_baseline.json` + `previous_context_*.json` + `timeseries/` + `monitoring.json`；`agent_glue.json`（glue 产物） |
+| **Node 6** 聚合 | 全部 5 个 context + 催化剂日历 + 跨日记忆 | `UnifiedContext` | `market_regime`(dwell_days/pinned_days/transition_events/transition_count), `cross_node_signals[]`, `confirmed_sectors[]`（`SectorIntel`）, `ambush_pool[]`, `ambush_reservoir[]`, `contradictions[]`（含T3仲裁字段）, `glue_consumed`/`glue_status`（A6 接线归档）, `conflict_summary_shadow`/`decision_path_hint`（Phase 3b 分歧摘要）, `ambush_lane_validation`（埋伏道一致性校验影子，Phase F）；**node2.v2 消费**：`_pre_rank_features`（`PRE_RANK_K=30`，pool=`candidate_universe`∩`features`）+ `_build_groups_from_features`（`lane_hint∈{mainline,launch}`，`group_score=max(strength×time_weight)`） | `persistence.py` → `ema_baseline.json` + `previous_context_*.json` + `timeseries/` + `monitoring.json`；`agent_glue.json`（glue 产物） |
 | **Node 7** Phase 2 | `UnifiedContext` + 全部 5 个 context | `PortfolioDecision` | `risk_assessment`（含 `raw_position_ratio` pre-clip 观测）, `unified_scoring[]`, `allocation[]`, `ambush_exit_signals[]`, `sell_source_shadow`/`risk_override_shadow`（批 4.1/3b 影子观测）, `holdings_verdict_shadow`/`holdings_history_shadow`（持仓裁决对拍/历史回查，2026-10-27 转正）, `ambush_lane_shadow`/`ambush_lane_trace`（埋伏道拆分产物）, `lane_budget_split_shadow`（分道预算观测，C4/D4）, `t3_routing_shadow`/`cross_node_signals_shadow`（三路路由影子，Phase E）；**埋伏道 Node 7 接线点**：action 判定抬 priority≥55（`GOT_AMBUSH_SPLIT_ACTIVE` 门控，缺省已翻 1·2026-10-20 转正）+ bear gate 豁免扩展（2026-10-13 转正·无条件，不随 ACTIVE） | `trade_plans`（计划装配+对账，decision_plan.py）+ `holding_thesis_snapshots`（四态状态机 lifecycle_state，B3）+ `ambush_position_snapshots`（买入/退出快照）；`shadow_t1.json` / `shadow_t1h.json`（审查影子产物） |
 
 ### 持久化层总览
@@ -324,7 +325,7 @@ run(use_mock=False)
 
 | 表名 | 写入方 | 用途 |
 |------|--------|------|
-| `node2_sector_trends` | Node 2 | 板块轨迹追踪（6 态状态机 + RRG EMA + 生命周期 + 强度轨迹 JSON） |
+| `node2_sector_trends` | Node 2 | 板块轨迹追踪（`lane_hint` + 连续相位列 + RRG EMA + 强度/动量轨迹 JSON；`state` 停写、历史只读） |
 | ~~`sector_frames`~~ | ~~Node 2~~ | **已废除(2026-08-31)**，职责收编到状态机 `exit_pressure_days` |
 | `node4_events` | Node 4 | 事件生命周期（emerging→fermenting→peak→fading→archived, 7 日自动归档） |
 | `node4_raw_news` | Node 4 | 原始新闻持久化（title 归一化 + Jaccard 去重 + 跨日发酵检测） |
@@ -353,8 +354,8 @@ run(use_mock=False)
 | 矛盾检测 | 规则决策树（Node 6） | 比 LLM 推断更稳定、可解释 |
 | 仓位计算 | 连续函数（波动率×状态缩放） | 比离散映射更平滑 |
 | 选股消息面 | 1次LLM评100板块 + 字典查找 | 比40次LLM评40只股快10倍 |
-| 状态机 | RRG四象限 + 6态Markov（exit_pressure_days替代主线框） | ~~主线框~~已废除(2026-08-31)，职责收编到状态机 |
-| 埋伏检测 | 6维加权评分（非AND闸门）+ 冷启动惩罚 + 方向惩罚 | 硬闸门候选池归零；Track1(状态机)与Track2(评分)真并集合并 |
+| 行情相位 | 连续相位机 dormant/launch/expansion/mature/decline（2026-11-16 起唯一路径；旧 6 态 Markov 已删除） | 行情年龄与交易状态解耦；`lane_hint` 只是描述标签，候选/分组由 Node 6 融合 |
+| 埋伏检测 | 6维吸筹评分（非AND闸门）+ 冷启动惩罚 + 方向惩罚 → `accumulation_score`/`lane_hint=ambush` | 硬闸门候选池归零；v2 不再用 Track1(状态机)/Track2 并集，候选由 Node 6 `_pre_rank_features` + 埋伏通道决定 |
 | 埋伏仓位 | 类型化系数（drift×1.0 / fade×0.7 / binary×0.4）| 二元事件限仓压缩（Yee 2025）；漂移型给最大仓位 |
 | 催化剂排序 | B 公式（影响权重×临近度×置信度 + 冗余加成封顶 40%）| 事件驱动前瞻维度注入选股，仅 ambush 板块参与重排 |
 | 兑现追踪 | PEAD多窗口验证 + 故事寿命统计（P6, 零 LLM）| 所有可配参数的 A 股本地化校准源（0.7 阈值/10 日衰竭/4 周除名） |

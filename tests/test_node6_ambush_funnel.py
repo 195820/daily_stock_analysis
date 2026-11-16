@@ -48,11 +48,17 @@ def _make_capital(flow_map, flow_3d_map=None):
 
 
 def _make_sector(names, hot_names=None, strength=60.0):
+    """v2：埋伏候选 = lane_hint="ambush" 的特征行。"""
+    features = [
+        SectorDetail(
+            code=f"BK_{i:03d}", name=n, lane_hint="ambush", strength_score=strength,
+            indicators={"accumulation_score": 0.0},
+        )
+        for i, n in enumerate(names)
+    ]
     return SectorContext(
-        ambush=[
-            SectorDetail(code=f"BK_{i:03d}", name=n, state="ambush", strength_score=strength)
-            for i, n in enumerate(names)
-        ],
+        features=features,
+        candidate_universe=[f.code for f in features],
         ths_hot_sectors={h: 1 for h in (hot_names or [])},
     )
 

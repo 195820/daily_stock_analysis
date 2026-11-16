@@ -128,7 +128,8 @@ class TestSupplement(_WiringTestBase):
         ev = _make_event("人形机器人", event_id="ev1")  # 桶键与查表键不同 → legacy miss
         sector = SectorContext(
             active_mainline=[],
-            ambush=[SectorDetail(code=code, name=name, state="ambush", strength_score=50.0)],
+            features=[SectorDetail(code=code, name=name, lane_hint="ambush", strength_score=50.0)],
+            candidate_universe=[code],
         )
         rel = [{"event_id": "ev1", "board_code": code, "strength": 0.75,
                 "direction": "positive", "confidence": 0.8}]
@@ -156,7 +157,8 @@ class TestSupplement(_WiringTestBase):
         ev = _make_event("人形机器人", confidence=0.5, event_id="ev2")
         sector = SectorContext(
             active_mainline=[],
-            ambush=[SectorDetail(code=code, name=name, state="ambush", strength_score=50.0)],
+            features=[SectorDetail(code=code, name=name, lane_hint="ambush", strength_score=50.0)],
+            candidate_universe=[code],
         )
         rel = [{"event_id": "ev2", "board_code": code, "direction": "positive"}]
         with patch.object(agg_mod, "GLUE_ARCHIVE_ROOT", self.tmp_archive_root), \
@@ -176,7 +178,8 @@ class TestSupplement(_WiringTestBase):
         ev = _make_event("人形机器人", direction="negative", event_id="ev3")
         sector = SectorContext(
             active_mainline=[],
-            ambush=[SectorDetail(code=code, name=name, state="ambush", strength_score=50.0)],
+            features=[SectorDetail(code=code, name=name, lane_hint="ambush", strength_score=50.0)],
+            candidate_universe=[code],
         )
         rel = [{"event_id": "ev3", "board_code": code, "direction": "negative"}]
         with patch.object(agg_mod, "GLUE_ARCHIVE_ROOT", self.tmp_archive_root), \
@@ -231,7 +234,8 @@ class TestSupplement(_WiringTestBase):
         ev = _make_event("人形机器人", event_id="ev1")
         sector = SectorContext(
             active_mainline=[],
-            ambush=[SectorDetail(code=code, name=name, state="ambush", strength_score=50.0)],
+            features=[SectorDetail(code=code, name=name, lane_hint="ambush", strength_score=50.0)],
+            candidate_universe=[code],
         )
         rel = [{"event_id": "ev1", "board_code": code, "direction": "positive"}]
         with patch.object(agg_mod, "GLUE_ARCHIVE_ROOT", self.tmp_archive_root), \
@@ -260,7 +264,8 @@ class TestSwitchRollback(_WiringTestBase):
         ev = _make_event("人形机器人", event_id="ev1")
         sector = SectorContext(
             active_mainline=[],
-            ambush=[SectorDetail(code=code, name=name, state="ambush", strength_score=50.0)],
+            features=[SectorDetail(code=code, name=name, lane_hint="ambush", strength_score=50.0)],
+            candidate_universe=[code],
         )
         rel = [{"event_id": "ev1", "board_code": code, "direction": "positive"}]
         with patch.object(agg_mod, "GLUE_ARCHIVE_ROOT", self.tmp_archive_root), \
@@ -311,7 +316,8 @@ class TestBuildRelationsIndex(unittest.TestCase):
         ev = _make_event("人形机器人", event_id="ev1")
         sector = SectorContext(
             active_mainline=[],
-            ambush=[SectorDetail(code=code, name=name, state="ambush", strength_score=50.0)],
+            features=[SectorDetail(code=code, name=name, lane_hint="ambush", strength_score=50.0)],
+            candidate_universe=[code],
         )
         node = AggregatorNode.__new__(AggregatorNode)
         node._replay_mode = False
@@ -396,7 +402,7 @@ class TestPromotionGateAligned(unittest.TestCase):
             entered_date=date.today() - timedelta(days=3),
             days_in_reservoir=3, entered_strength=45.0,
         )
-        sector = SectorContext(active_mainline=[], strength_lookup={name: 55.0})
+        sector = SectorContext(strength_lookup={name: 55.0})
 
         with patch("src.got.persistence.load_capital_flow_series",
                    return_value=({}, [])), \
@@ -417,7 +423,7 @@ class TestPromotionGateAligned(unittest.TestCase):
             entered_date=date.today() - timedelta(days=3),
             days_in_reservoir=3, entered_strength=45.0,
         )
-        sector = SectorContext(active_mainline=[], strength_lookup={name: 55.0})
+        sector = SectorContext(strength_lookup={name: 55.0})
 
         with patch("src.got.persistence.load_capital_flow_series",
                    return_value=({}, [])), \

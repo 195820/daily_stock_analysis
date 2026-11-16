@@ -42,6 +42,7 @@ from src.got.schemas import (
     CatalystEvent,
     CrossNodeTemporalSignal,
     MainlineEndurance,
+    MainlineGroup,
     SemanticGlueResult,
     GlueRelation,
     GlueStrength,
@@ -49,7 +50,6 @@ from src.got.schemas import (
     CONTROLLED_FAMILIES,
 )
 from src.got import family_cluster
-from src.got.sector_lifecycle import get_lifecycle_mode
 from src.got.catalyst_config import (
     IMPACT_WEIGHT,
     EVIDENCE_TIER_MULTIPLIER,
@@ -79,8 +79,6 @@ from src.got.catalyst_config import (
     GLUE_PIPELINE_ENABLED,
     GOT_A6_ENABLED,
     GOT_AMBUSH_VALIDATION_SHADOW,
-    GOT_AMBUSH_EXIT_GRACE_SHADOW,
-    AMBUSH_EXIT_GRACE_WINDOW_DAYS,
     GOT_REGIME_JUMP_SHADOW,
     GOT_REGIME_JUMP_PENALTY,
     REGIME_JUMP_LAMBDA,
@@ -103,6 +101,12 @@ from src.got.persistence import (
     EMA_WARMUP_SAMPLES,
 )
 from src.got.indicators import clip
+from src.got.node2.constants import (
+    PRE_RANK_FACTORS,
+    _build_frame_group,
+    _entry_distance,
+    get_mainline_entry_max_dist,
+)
 from src.got.family_keywords import PROMPT_EXPOSED_FAMILIES
 
 logger = logging.getLogger(__name__)
@@ -143,6 +147,18 @@ WAVE_LIFECYCLE_COEFF = {
     "late_start": 8,       # wave_days 8 进入晚期
     "late_coeff": 0.85,    # wave_days ≥8 → ×0.85
 }
+
+
+# ── node2.v2 特征消费参数（Node 6 自持；禁止从 Node 2 传入，避免契约回流）──
+PRE_RANK_K = 30            # 特征短名单容量（同日横截面多因子等权百分位）
+MAX_GLUE_CANDIDATES = 40   # A6 prompt / mini GOT 候选硬上限
+# 独立行情豁免（原 Node 2 输出层常量，原值搬移）
+_INDEPENDENT_MARKET_SCORE = 90.0
+_INDEPENDENT_MARKET_MIN_STRONG = 2
+_INDEPENDENT_MARKET_EXEMPT_MAX = 2
+_MAINLINE_FAMILY_MAX_MEMBERS = 3
+# 主线分组候选车道
+_LANE_GROUPED = ("mainline", "launch")
 
 
 def _wave_coeff(wave_days: Optional[int]) -> float:
@@ -276,9 +292,12 @@ class AggregatorNode:
         # 时序前置到 _build_ambush_channel 之前（2026-09-30 全流程实测修正）：
         # 埋伏名单日间轮换几乎不相交，前日归档 relations 对当日名单覆盖实测为 0，
         # 补挂须消费当日 in-memory glue。环险排除：_collect_sector_candidates 的
-        # 埋伏支路直接消费 sector.ambush（Node 2 输入，不依赖池产出），环仅来自
-        # 池外补入支路——此处以 ambush_pool=None 收集，通道后用完整池重收集补齐。
-        candidates_for_glue, member_to_group_glue = self._collect_sector_candidates(sector, None)
+        # 埋伏支路直接消费 Node 2 的 lane_hint="ambush" 特征行（Node 2 输入，不依赖池产出），
+        # 环仅来自池外补入支路——此处以 ambush_pool=None 收集，通道后用完整池重收集补齐。
+        _attack_power = self._attack_power_of(market)
+        candidates_for_glue, member_to_group_glue = self._collect_sector_candidates(
+            sector, None, attack_power=_attack_power,
+        )
         glue = await self._agent_semantic_glue(
             candidates_for_glue, news, capital, sentiment,
         )
@@ -327,7 +346,9 @@ class AggregatorNode:
         # ── Level 1: 板块 mini GOT（主线/降温走 TOP-N，埋伏按通道结果拆分消费）──
         # 重收集（含池外补入）：蓄水池升格/近失入池的板块可能不在 Node 2 名单，
         # 须补入候选才能拿 SectorIntel（与前置收集同一规则函数，幂等）
-        candidates_for_glue, member_to_group_glue = self._collect_sector_candidates(sector, ambush_pool)
+        candidates_for_glue, member_to_group_glue = self._collect_sector_candidates(
+            sector, ambush_pool, attack_power=_attack_power,
+        )
         sector_intels = self._build_sector_intel(
             sector, capital, news, sentiment,
             ambush_pool=ambush_pool, ambush_reservoir=ambush_reservoir,
@@ -582,13 +603,9 @@ class AggregatorNode:
             ambush_pool, ambush_reservoir, sector
         )
 
-        # 埋伏出场催化宽限影子（2026-10-16 RCA，GOT_AMBUSH_EXIT_GRACE_SHADOW=1 缺省）：
-        # E14-only、只算只落盘、零决策改动。replay_mode 跳过（0903 A1 契约：回放不产生持久化副作用）。
-        if GOT_AMBUSH_EXIT_GRACE_SHADOW and not replay_mode:
-            try:
-                self._compute_ambush_exit_grace_shadow(sector, news)
-            except Exception as exc:  # noqa: BLE001 — 影子旁路：降级不阻塞主链路
-                logger.warning("[Node 6] 出场宽限影子计算失败（已忽略）: %s", exc)
+        # 埋伏出场催化宽限影子（GOT_AMBUSH_EXIT_GRACE_SHADOW）已随 legacy 状态机退役：
+        # 它观测的 E14「ambush→neutral」边在 node2.v2 相位机下不再存在，继续运行只会
+        # 恒落 not_applicable 产物（历史归档的 shadow_ambush_exit_grace.json 仍可渲染）。
 
         unified = UnifiedContext(
             status="manual_review_required" if self._has_critical(temporal) else "normal",
@@ -689,7 +706,14 @@ class AggregatorNode:
 
         # Node 2: 板块
         market_direction = sector.market_direction
-        mainline_count = len(sector.active_mainline)
+        # 主线组数口径与 `_build_groups_from_features` 一致（族级），但本函数是 staticmethod
+        # → 用纯函数计数，不实例化 Node 6。
+        _mainline_families = {
+            (f.frame_group or _build_frame_group(f.name))
+            for f in (getattr(sector, "features", None) or [])
+            if f.lane_hint in _LANE_GROUPED
+        }
+        mainline_count = len(_mainline_families)
 
         # Node 3: 资金面
         institutional_score = capital.institutional_score
@@ -1191,20 +1215,209 @@ class AggregatorNode:
             s_t, regime.regime, "agree" if record["agree"] else "DIVERGE",
         )
 
+    # =========================================================================
+    # node2.v2 特征消费：短名单预排 + 主线分组（Node 2 不再给桶）
+    # =========================================================================
+
+    @staticmethod
+    def _lane_details(sector: SectorContext, *lanes: str) -> list[SectorDetail]:
+        """按 lane_hint 取特征行（确定性顺序：strength 降序，同分按 code）。"""
+        rows = getattr(sector, "features", None) or []
+        if not lanes:
+            pool = list(rows)
+        else:
+            wanted = set(lanes)
+            pool = [f for f in rows if f.lane_hint in wanted]
+        return sorted(pool, key=lambda f: (-float(f.strength_score), f.code))
+
+    @staticmethod
+    def _pct_rank(values: dict[str, float]) -> dict[str, float]:
+        """同日横截面百分位（0-1，缺失值不参与分母）。
+
+        排名采用中点口径 `(k+0.5)/n`，避免极小样本时出现 0/1 极值。
+        """
+        ordered = sorted(values.items(), key=lambda kv: kv[1])
+        n = len(ordered)
+        if n == 0:
+            return {}
+        return {key: (k + 0.5) / n for k, (key, _) in enumerate(ordered)}
+
+    @classmethod
+    def _pre_rank_features(
+        cls,
+        features: list[SectorDetail],
+        k: int = PRE_RANK_K,
+        universe: Optional[list[str]] = None,
+    ) -> list[SectorDetail]:
+        """特征短名单：多因子同日横截面百分位等权融合，降序取前 k。
+
+        v2 契约：池 = `candidate_universe`（高召回，**不施加** strength / lane 阈值门）
+        与 `features` 的交集；`lane_hint` 只用于下游角色标注，不参与池过滤。
+        未提供 universe 时回退 `lifecycle.data_status == "ok"` 的特征行，再回退全量。
+
+        因子：`strength_score` + `PRE_RANK_FACTORS`（`node2.constants` 消费契约，改因子零逻辑改动）。
+        缺失因子排除（按可用因子等权平均）；全缺失退回 `strength_score`，最后按 `code`
+        兜底排序（确定性）。`k` 由本模块 `PRE_RANK_K` 决定。
+        """
+        feats = list(features or [])
+        if universe:
+            allowed = set(universe)
+            pool = [f for f in feats if f.code in allowed]
+        else:
+            pool = [
+                f for f in feats
+                if f.lifecycle is not None and f.lifecycle.data_status == "ok"
+            ]
+        if not pool:
+            pool = feats
+        if not pool:
+            return []
+
+        factor_values: dict[str, dict[str, float]] = {
+            "strength_score": {f.code: float(f.strength_score) for f in pool},
+        }
+        for key in PRE_RANK_FACTORS:
+            values: dict[str, float] = {}
+            for f in pool:
+                raw = (f.indicators or {}).get(key)
+                if raw is None:
+                    continue
+                try:
+                    values[f.code] = float(raw)
+                except (TypeError, ValueError):
+                    continue
+            factor_values[key] = values
+
+        ranks = {name: cls._pct_rank(values) for name, values in factor_values.items()}
+        blended: list[tuple[float, str, SectorDetail]] = []
+        for f in pool:
+            scores = [r[f.code] for r in ranks.values() if f.code in r]
+            score = sum(scores) / len(scores) if scores else 0.0
+            blended.append((score, f.code, f))
+        blended.sort(key=lambda row: (-row[0], row[1]))
+        return [row[2] for row in blended[:k]]
+
+    @staticmethod
+    def _rank_score_of(detail: SectorDetail) -> float:
+        """分组排序分：`strength_score × lifecycle.time_weight`（缺生命周期 → 1.0）。"""
+        weight = 1.0
+        if detail.lifecycle is not None:
+            try:
+                weight = float(detail.lifecycle.time_weight or 1.0)
+            except (TypeError, ValueError):
+                weight = 1.0
+        return float(detail.strength_score) * weight
+
+    def _build_groups_from_features(
+        self,
+        features: list[SectorDetail],
+        attack_power: float = 0.5,
+    ) -> list[MainlineGroup]:
+        """从特征行重建主线组（v1 `_build_mainline_output` 的分组语义搬到 Node 6）。
+
+        - 候选成员：`lane_hint in {"mainline","launch"}`（launch = P1 回调兜底，等价旧
+          `entry_role=backstop`），并复用贴高入口约束 `get_mainline_entry_max_dist()`。
+        - 分组键：`frame_group or _build_frame_group(name)`；`group_score = max(strength×time_weight)`；
+          `tier = max(tier_hint)`（S>A>B）；`mainline_quality = strong if tier in {S,A} else weak`。
+        - 家族成员按 `strength×time_weight` 降序保留前 `_MAINLINE_FAMILY_MAX_MEMBERS` 个。
+        - attack_power 5 档裁剪 + 独立行情豁免（常量与判据原值搬移）。
+        """
+        max_dist = get_mainline_entry_max_dist()
+        family_boards: dict[str, list[SectorDetail]] = {}
+        excluded_at_high = 0
+
+        for detail in features or []:
+            if detail.lane_hint not in _LANE_GROUPED:
+                continue
+            if max_dist is not None:
+                dist = _entry_distance(detail)
+                if dist is not None and dist > max_dist:
+                    excluded_at_high += 1
+                    continue
+            group_name = detail.frame_group or _build_frame_group(detail.name)
+            family_boards.setdefault(group_name, []).append(detail)
+
+        groups: list[MainlineGroup] = []
+        for boards in family_boards.values():
+            sorted_boards = sorted(boards, key=self._rank_score_of, reverse=True)
+            best_tier = "B"
+            for member in sorted_boards:
+                if member.tier_hint == "S":
+                    best_tier = "S"
+                    break
+                if member.tier_hint == "A" and best_tier != "S":
+                    best_tier = "A"
+            pruned = sorted_boards[:_MAINLINE_FAMILY_MAX_MEMBERS]
+            groups.append(MainlineGroup(
+                group_name=pruned[0].name,
+                group_score=self._rank_score_of(pruned[0]),
+                tier=best_tier,
+                mainline_quality="strong" if best_tier in ("S", "A") else "weak",
+                members=pruned,
+            ))
+        groups.sort(key=lambda g: g.group_score, reverse=True)
+        if excluded_at_high:
+            logger.info(
+                "[Node 6] 主线入口约束: 剔除贴高 %d 个（dist20 > %.1f%%），保留 %d 个主线板块",
+                excluded_at_high, (max_dist or 0.0) * 100,
+                sum(len(g.members) for g in groups),
+            )
+
+        # attack_power 5 档阶梯裁剪
+        if attack_power < 0.15:
+            max_mainline = 1
+        elif attack_power < 0.30:
+            max_mainline = 2
+        elif attack_power < 0.50:
+            max_mainline = 3
+        elif attack_power < 0.70:
+            max_mainline = 4
+        else:
+            max_mainline = 5
+
+        exempt_groups = [
+            g for g in groups
+            if g.group_score >= _INDEPENDENT_MARKET_SCORE
+            and sum(1 for m in g.members if m.tier_hint in ("S", "A"))
+            >= _INDEPENDENT_MARKET_MIN_STRONG
+        ][:_INDEPENDENT_MARKET_EXEMPT_MAX]
+        exempt_names = {g.group_name for g in exempt_groups}
+        if exempt_groups:
+            logger.info(
+                "[Node 6] 独立行情豁免: %s (attack_power=%.2f)",
+                [g.group_name for g in exempt_groups], attack_power,
+            )
+        regular = [g for g in groups if g.group_name not in exempt_names]
+        if len(regular) > max_mainline:
+            logger.info(
+                "[Node 6] 主线裁剪: %d→%d (attack_power=%.2f, 豁免%d个)",
+                len(regular), max_mainline, attack_power, len(exempt_groups),
+            )
+            regular = regular[:max_mainline]
+        return sorted(exempt_groups + regular, key=lambda g: g.group_score, reverse=True)
+
+    @staticmethod
+    def _attack_power_of(market_context) -> float:
+        """Node 1 进攻强度（attack_power，0~1；缺失降级 0.5）。"""
+        try:
+            market_state = getattr(market_context, "market_state", None)
+            if market_state is not None:
+                ap = getattr(market_state, "attack_power", None)
+                if ap is not None:
+                    return float(ap)
+        except Exception:  # noqa: BLE001 — 缺失/异常一律中性
+            pass
+        return 0.5
+
     # ── H1 持仓专属情报（2026-10-27，原则②供数）───────────────
 
     @staticmethod
-    def _iter_sector_bucket_details(sector: SectorContext):
-        """遍历 Node 2 所有输出桶里的 SectorDetail（主线组展开 members）。"""
-        for group in getattr(sector, "active_mainline", None) or []:
-            for member in getattr(group, "members", None) or []:
-                yield member
-        for field in (
-            "exhausted_mainline", "ambush", "near_miss_ambush",
-            "defensive_rotation", "cooling_down", "top_by_score",
-        ):
-            for item in getattr(sector, field, None) or []:
-                yield item
+    def _iter_sector_feature_details(sector: SectorContext):
+        """遍历 Node 2 特征行 + 持仓兜底行（v2 无输出桶）。"""
+        for detail in (getattr(sector, "features", None) or []):
+            yield detail
+        for detail in (getattr(sector, "holdings_sectors", None) or []):
+            yield detail
 
     def _build_holdings_intel(
         self,
@@ -1241,7 +1454,7 @@ class AggregatorNode:
                 detail_by_name[detail.name] = detail
         # 2026-11-12：诉求板块若在 Node 2 任一输出桶（未 confirmed 但有 role），
         # 用真实 detail 覆盖“仅强度”分支，保留 lane/entry_role 供 H1 守卫判断。
-        for detail in self._iter_sector_bucket_details(sector):
+        for detail in self._iter_sector_feature_details(sector):
             if detail and detail.name and detail.name not in detail_by_name:
                 detail_by_name[detail.name] = detail
 
@@ -1264,7 +1477,7 @@ class AggregatorNode:
                 results.append(SectorIntel(
                     sector_name=wish,
                     sector_type="concept",
-                    board_state=None,   # 无 detail：Node 2 未判定该板块状态
+                    phase=None,   # 无 detail：Node 2 未给出该板块相位
                     sector_role="holding",
                     tech_score=round(float(strength), 1),
                     tech_detail=f"strength_lookup={float(strength):.1f}（无 detail，仅强度）",
@@ -1278,14 +1491,14 @@ class AggregatorNode:
                 sector_name=detail.name,
                 sector_code=getattr(detail, "code", "") or "",
                 sector_type="concept",
-                board_state=getattr(detail, "state", None),
+                phase=detail.lifecycle.continuous_phase if detail.lifecycle else None,
                 sector_role="holding",
-                lane=getattr(detail, "lane", None),
-                entry_role=getattr(detail, "entry_role", None),
+                lane_hint=getattr(detail, "lane_hint", None),
+                entry_role="backstop" if getattr(detail, "lane_hint", None) == "launch" else None,
                 tech_score=round(float(detail.strength_score), 1),
                 tech_detail=(
-                    f"state={getattr(detail, 'state', '')}, "
-                    f"lifecycle={detail.lifecycle.phase if detail.lifecycle else 'none'}"
+                    f"lane={getattr(detail, 'lane_hint', '')}, "
+                    f"phase={detail.lifecycle.continuous_phase if detail.lifecycle else 'none'}"
                 ),
                 lifecycle=detail.lifecycle if detail.lifecycle else None,
                 composite_score=round(float(detail.strength_score), 1),
@@ -1310,14 +1523,18 @@ class AggregatorNode:
         self,
         sector: SectorContext,
         ambush_pool: Optional[list[AmbushCandidate]] = None,
+        attack_power: Optional[float] = None,
     ) -> tuple[list[tuple[str, Optional[SectorDetail], dict]], dict[str, str]]:
-        """Segment A: 候选板块收集（纯规则，供 _build_sector_intel 与 glue 复用）
+        """Segment A: 候选板块收集（node2.v2：从特征行 + 车道自组装，纯规则）。
 
-        4 路来源，按优先级去重：
-        1. 主线板块 — 组名 + 成员展开（组粒度分类用 member_to_group）
-        2. 埋伏板块 — Node 2 状态机 ambush 列表
-        3. 高位降温 — 前主线回调未破位
-        4. 池外补入 — 埋伏正式池中不在 Node 2 名单的板块（蓄水池升格/近失来源）
+        来源（按优先级去重）：
+        1. 主线组锚点与成员 — `_build_groups_from_features`（mainline/launch 车道）
+        2. 持仓诉求板块 — `sector.holdings_sectors`（role=holding，只补事实）
+        3. 埋伏正式池补入 — 蓄水池升格/近失来源（role=ambush）
+        4. `_pre_rank_features` 短名单 Top-K — 按车道映射角色
+
+        硬上限 `MAX_GLUE_CANDIDATES`：必保留组锚点 + 持仓 + 埋伏池，再按短名单顺序补足；
+        超出部分留在 `candidate_universe`（不进 A6 prompt）。
 
         Returns:
             (candidates, member_to_group)
@@ -1328,69 +1545,98 @@ class AggregatorNode:
         seen_names: set[str] = set()
         member_to_group: dict[str, str] = {}
 
-        # 主线板块（组名 + 成员展开，确保反向查询能匹配到任意成员）
-        for group in sector.active_mainline:
-            best_member = max(group.members, key=lambda m: m.strength_score) if group.members else None
-            role_info = {
-                "role": "mainline",
-                "tier": group.tier,
-                "quality": group.mainline_quality,
-                "mainline_days": best_member.mainline_days if best_member else None,
+        def _role_info(detail: Optional[SectorDetail], role: str, *, tier: Optional[str] = None,
+                       quality: Optional[str] = None) -> dict:
+            phase_age = None
+            if detail is not None and detail.lifecycle is not None:
+                phase_age = detail.lifecycle.days_since_launch
+            return {
+                "role": role,
+                "tier": tier if tier is not None else getattr(detail, "tier_hint", None),
+                "quality": quality,
+                "mainline_days": phase_age,
+                "entry_role": "backstop" if role == "mainline" and getattr(detail, "lane_hint", None) == "launch" else None,
             }
-            # 组名（最强成员代表）
-            candidates.append((group.group_name, best_member, role_info))
+
+        mandatory: list[tuple[str, Optional[SectorDetail], dict]] = []
+
+        # 1) 主线组（组锚点 + 成员展开）：组级属性继承，Phase 2 反向查询可命中
+        if attack_power is None:
+            attack_power = 0.5
+        groups = self._build_groups_from_features(
+            list(getattr(sector, "features", None) or []), attack_power=attack_power,
+        )
+        for group in groups:
+            best_member = max(group.members, key=self._rank_score_of) if group.members else None
+            role_info = _role_info(
+                best_member, "mainline", tier=group.tier, quality=group.mainline_quality,
+            )
+            mandatory.append((group.group_name, best_member, role_info))
             seen_names.add(group.group_name)
-            # 展开其他成员（继承组级属性，Phase 2 反向查询可命中）
             for member in group.members:
-                if member.name not in seen_names:
-                    candidates.append((member.name, member, role_info))
-                    seen_names.add(member.name)
-                    member_to_group[member.name] = group.group_name
+                if member.name in seen_names:
+                    continue
+                # 每个成员各自一份 role_info：launch 成员要带 entry_role=backstop
+                mandatory.append((
+                    member.name,
+                    member,
+                    _role_info(member, "mainline", tier=group.tier, quality=group.mainline_quality),
+                ))
+                seen_names.add(member.name)
+                member_to_group[member.name] = group.group_name
 
-        # 埋伏板块
-        for detail in sector.ambush:
-            if detail.name not in seen_names:
-                role_info = {
-                    "role": "ambush",
-                    "tier": None,
-                    "quality": None,
-                    "mainline_days": None,
-                }
-                candidates.append((detail.name, detail, role_info))
+        # 2) 持仓诉求板块（role=holding：只给 lifecycle/强度事实，不进选股通道）
+        for detail in (getattr(sector, "holdings_sectors", None) or []):
+            if detail and detail.name and detail.name not in seen_names:
+                mandatory.append((detail.name, detail, _role_info(detail, "holding")))
                 seen_names.add(detail.name)
 
-        # 高位降温板块（前主线回调未破位，2026-08-17 状态机新增）：
-        # 纳入候选做 mini GOT，但独立角色，走 hold/reduce（防被误当埋伏选股）
-        for detail in sector.cooling_down:
-            if detail.name not in seen_names:
-                role_info = {
-                    "role": "cooling",
-                    "tier": detail.tier,
-                    "quality": "weak",
-                    "mainline_days": detail.mainline_days,
-                }
-                candidates.append((detail.name, detail, role_info))
-                seen_names.add(detail.name)
-
-        # 埋伏正式池中不在 Node 2 名单的板块（蓄水池升格 / 近失来源）：
-        # 升格成功时板块可能已移出 sector.ambush，但已获得入池资格，
-        # 必须补入候选才能拿到 SectorIntel 和 actionable 分类（否则 Phase 2 选股不可见）
+        # 3) 埋伏正式池中不在候选集的板块（蓄水池升格 / 近失入池来源）
         for candidate in (ambush_pool or []):
-            if candidate.sector_name not in seen_names:
-                detail = self._resolve_pool_sector_detail(sector, candidate)
-                role_info = {
-                    "role": "ambush",
-                    "tier": None,
-                    "quality": None,
-                    "mainline_days": None,
-                }
-                candidates.append((candidate.sector_name, detail, role_info))
-                seen_names.add(candidate.sector_name)
-                logger.info(
-                    f"[Node 6] 池外板块补入 mini GOT 候选: {candidate.sector_name} "
-                    f"({'命中 Node 2 detail' if detail else '无 Node 2 detail，技术分取 strength_lookup'})"
-                )
+            if candidate.sector_name in seen_names:
+                continue
+            detail = self._resolve_pool_sector_detail(sector, candidate)
+            mandatory.append((
+                candidate.sector_name, detail, _role_info(detail, "ambush", quality=None),
+            ))
+            seen_names.add(candidate.sector_name)
+            logger.info(
+                "[Node 6] 池外板块补入 mini GOT 候选: %s (%s)",
+                candidate.sector_name,
+                "命中 Node 2 detail" if detail else "无 detail，技术分取 strength_lookup",
+            )
 
+        candidates.extend(mandatory)
+
+        # 4) 短名单补足（v2：候选池 = candidate_universe 多因子融合，lane 不参与过滤）
+        shortlist = self._pre_rank_features(
+            list(getattr(sector, "features", None) or []),
+            universe=list(getattr(sector, "candidate_universe", None) or []),
+        )
+        for detail in shortlist:
+            if len(candidates) >= MAX_GLUE_CANDIDATES:
+                break
+            if detail.name in seen_names:
+                continue
+            lane = detail.lane_hint
+            if lane in _LANE_GROUPED:
+                role, quality = "mainline", None
+            elif lane == "ambush":
+                role, quality = "ambush", None
+            elif lane == "cooling":
+                # 降温车道：独立角色，走 hold/reduce（v1 口径 quality=weak）
+                role, quality = "cooling", "weak"
+            else:
+                # exhausted / defensive / neutral：只进 A6 语义聚合，不参与 actionable 竞争
+                role, quality = "watch", "weak"
+            candidates.append((detail.name, detail, _role_info(detail, role, quality=quality)))
+            seen_names.add(detail.name)
+
+        if len(candidates) > MAX_GLUE_CANDIDATES:
+            logger.warning(
+                "[Node 6] A6 候选超出硬上限: %d > %d（组锚点/持仓/埋伏池优先保留）",
+                len(candidates), MAX_GLUE_CANDIDATES,
+            )
         return candidates, member_to_group
 
     # =========================================================================
@@ -2328,8 +2574,7 @@ class AggregatorNode:
         # ── Pass 1.6 (P2 前置底座, 2026-11-05): 统一时间权重 ──
         # 必须位于 glue 覆写之后（否则 glue 输出会把折价覆盖掉），且只在此处计权一次；
         # 下游 Node 7 的 lifecycle_day 不再另乘 time_weight。
-        if get_lifecycle_mode() == "enabled":
-            raw_data = self._apply_lifecycle_time_weight(raw_data)
+        raw_data = self._apply_lifecycle_time_weight(raw_data)
 
         # ── Pass 2: 批量分类（主线/降温走 TOP-N，埋伏按通道结果拆分）──
         # 埋伏板块不走 composite TOP-N：其准入由埋伏通道的闸门+B公式排序决定，
@@ -2526,30 +2771,25 @@ class AggregatorNode:
         sector: SectorContext,
         candidate: AmbushCandidate,
     ) -> Optional[SectorDetail]:
-        """为埋伏池板块查找 Node 2 detail（升格后可能已不在 ambush 列表）。
+        """为埋伏池板块查找 Node 2 特征行（升格后可能已不在 ambush 车道）。
 
-        查找顺序：near_miss → ambush → cooling_down → top_by_score → exhausted；
-        均未命中时用 strength_lookup 合成最小 detail（缺数据时返回 None，
-        由 _compute_sector_scores 走默认技术分降级）。
+        查找顺序：`sector.features`（按名称精确）→ `strength_lookup` 合成最小 detail；
+        合成时从 `phase_lookup` 回填 LifecycleInfo（否则 Node 7 与选股侧的
+        lifecycle_day 会静默丢失），仍缺数据返回 None（技术分走默认降级）。
         """
-        for detail_list in (
-            sector.near_miss_ambush,
-            sector.ambush,
-            sector.cooling_down,
-            sector.top_by_score,
-            sector.exhausted_mainline,
-        ):
-            for d in detail_list or []:
-                if d.name == candidate.sector_name:
-                    return d
+        target = candidate.sector_name
+        for detail in (getattr(sector, "features", None) or []):
+            if detail.name == target:
+                return detail
+        for detail in (getattr(sector, "holdings_sectors", None) or []):
+            if detail.name == target:
+                return detail
 
-        strength = sector.strength_lookup.get(candidate.sector_name)
+        strength = sector.strength_lookup.get(target)
         if strength is None:
             return None
-        # 池外板块（升格/蓄水池）也要有年龄：从 phase_lookup 回填 LifecycleInfo，
-        # 否则 Node 7 与选股侧的 lifecycle_day 会静默丢失（P2 前置底座，2026-11-05）
         lifecycle: Optional[LifecycleInfo] = None
-        raw_phase = (getattr(sector, "phase_lookup", None) or {}).get(candidate.sector_name)
+        raw_phase = (getattr(sector, "phase_lookup", None) or {}).get(target)
         if raw_phase:
             try:
                 lifecycle = LifecycleInfo.model_validate(raw_phase)
@@ -2557,9 +2797,9 @@ class AggregatorNode:
                 lifecycle = None
         return SectorDetail(
             code=candidate.sector_code,
-            name=candidate.sector_name,
-            state="ambush",
-            lane="ambush",
+            name=target,
+            risk="normal",
+            lane_hint="ambush",
             strength_score=strength,
             lifecycle=lifecycle,
         )
@@ -2588,7 +2828,7 @@ class AggregatorNode:
             tech_score = detail.strength_score
             lifecycle = detail.lifecycle
             trajectory = detail.strength_trajectory
-            tier = detail.tier
+            tier = detail.tier_hint
 
             # 构建技术面详情
             tech_parts = []
@@ -2598,8 +2838,10 @@ class AggregatorNode:
                     tech_parts.append(f"day{lifecycle.days_since_launch}")
             if tier:
                 tech_parts.append(f"tier={tier}")
-            if detail.mainline_quality:
-                tech_parts.append(f"quality={detail.mainline_quality}")
+            if detail.tier_hint:
+                tech_parts.append(
+                    f"quality={'strong' if detail.tier_hint in ('S', 'A') else 'weak'}"
+                )
 
             # trajectory 趋势
             if trajectory and len(trajectory) >= 2:
@@ -2620,14 +2862,7 @@ class AggregatorNode:
         #     本函数值仅对 glue 漏命中/降级板块生效。
         # P2 前置底座（2026-11-05）：enabled 下删除 launch/acceleration +8、late_stage -15，
         #      时间折价统一由 `composite *= lifecycle.time_weight` 在 glue 覆写后执行一次。
-        composite = tech_score
-        if detail and detail.lifecycle and get_lifecycle_mode() != "enabled":
-            phase = detail.lifecycle.phase
-            if phase in ("launch", "acceleration"):
-                composite += 8  # 早期阶段加分
-            elif phase in ("late_stage", "mature_exhausted"):
-                composite -= 15  # 晚期阶段减分
-        composite = clip(composite, 0, 100)
+        composite = clip(tech_score, 0, 100)
 
         # 置信度：仅基于 Node 2 数据完整度（跨维信号加成随规则模式退役移除，
         # glue 命中板块的 confidence 由 Pass 1.5 覆写）
@@ -2708,10 +2943,13 @@ class AggregatorNode:
             sector_name=name,
             sector_code=detail.code if detail else "",
             sector_type="concept",
-            board_state=getattr(detail, "state", None) if detail else None,
+            phase=(
+                detail.lifecycle.continuous_phase
+                if detail is not None and detail.lifecycle is not None else None
+            ),
             sector_role=sector_role,
-            lane=getattr(detail, "lane", None) if detail else None,
-            entry_role=getattr(detail, "entry_role", None) if detail else None,
+            lane_hint=getattr(detail, "lane_hint", None) if detail else None,
+            entry_role=role_info.get("entry_role"),
             mainline_tier=role_info.get("tier"),
             mainline_quality=role_info.get("quality"),
             mainline_days=role_info.get("mainline_days"),
@@ -2774,17 +3012,11 @@ class AggregatorNode:
         # ── Pass 2: 按综合分排名，TOP-N → actionable（组粒度竞争名额）──
         # 主线组成员展开仅为反向查询服务，不参与名额竞争：
         # 同族多成员若各自占名额会挤压其他家族的 actionable 配额（2026-09-01）
-        # ── 波次生命周期折扣（v3.5 S3：纠正动量偏见）──
-        # legacy：排序键 adjusted = composite × wave_coeff(wave_days)
-        # enabled：删除该 wave 计权（时间权重已在 composite 内计过一次），直接按 composite 排序
-        _enabled_lifecycle = get_lifecycle_mode() == "enabled"
+        # 排序键：composite（lifecycle.time_weight 已在 composite 内计过一次，不重复计权）
         eligible = sorted(
             [(name, score, detail) for name, score, *_rest, detail, _role in candidates
              if name not in result and name not in member_to_group],
-            key=lambda x: (
-                x[1] if _enabled_lifecycle
-                else x[1] * _wave_coeff(getattr(x[2], "wave_days", None) if x[2] else None)
-            ),
+            key=lambda x: x[1],
             reverse=True,
         )
 
@@ -3323,154 +3555,6 @@ class AggregatorNode:
             logger.info(f"[Node 6] 升格支路 relations 补挂快照: {_DISCARD_STATS}")
 
         return promoted_pool, remaining
-    def _compute_ambush_exit_grace_shadow(
-        self, sector: SectorContext, news: NewsContext
-    ) -> None:
-        """埋伏出场催化宽限影子（2026-10-16 RCA，零决策改动观测线）
-
-        E14 动量转负/低分出场是纯技术判据，催化剂日历从不参与。本影子只观测：
-        当日发生「前日 ambush → 今日 neutral」的 E14 转出时，日历若存在该板块
-        N 交易日内合格催化事件，记 grace_would_hold（假使宽限转正，该板块当日本会
-        保留在 ambush）。零决策改动——状态机/埋伏池/蓄水池全部不变。
-
-        谓词源（计划 §2.2b）：前日 state 用 DB node2_sector_trends（状态机写入真相源）；
-        当日 E14 判据用当日 DB 行（rrg_momentum_ema / strength_score，0-100 口径，
-        与 _apply_state_machine 同源落库）。落 shadow_ambush_exit_grace.json。
-        """
-        if get_lifecycle_mode() == "enabled":
-            # E14（ambush→neutral）是 legacy 状态机边；enabled 相位机不产出 ambush state，
-            # 继续按 state 过滤只会得到恒空样本，落 N/A 标记避免误读为“无出场”。
-            record = {
-                "date": self._run_date.strftime("%Y%m%d"),
-                "switch": True,
-                "mode": "enabled",
-                "status": "not_applicable",
-                "reason": "enabled 相位机不产出 ambush state；E14 是 legacy 状态机边",
-                "grace_candidates_count": 0,
-                "records": [],
-            }
-            day_dir = Path("data/got_daily") / self._run_date.strftime("%Y%m%d")
-            day_dir.mkdir(parents=True, exist_ok=True)
-            out = day_dir / "shadow_ambush_exit_grace.json"
-            tmp = out.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-            tmp.replace(out)
-            logger.info("[Node 6] 出场宽限影子: enabled 模式不产出 ambush state，跳过（not_applicable）")
-            return
-
-        from src.storage import DatabaseManager, Node2SectorTrendRecord
-
-        today = self._run_date
-        prev_rows: list = []
-        today_rows: list = []
-        try:
-            db = DatabaseManager()
-            with db.get_session() as session:
-                # 前日行：limit(200) 覆盖近 2-3 日（单日约 80-90 板块），按 code 去重取最新
-                prev_rows = (
-                    session.query(Node2SectorTrendRecord)
-                    .filter(Node2SectorTrendRecord.tracking_date < today)
-                    .order_by(Node2SectorTrendRecord.tracking_date.desc())
-                    .limit(200)
-                    .all()
-                )
-                today_rows = (
-                    session.query(Node2SectorTrendRecord)
-                    .filter(Node2SectorTrendRecord.tracking_date == today)
-                    .all()
-                )
-        except Exception as exc:  # noqa: BLE001 — DB 缺表/空库：warning + 空样本落盘（漏记不误记）
-            logger.warning("[Node 6] 出场宽限影子 DB 读取失败（按空样本落盘）: %s", exc)
-
-        prev_states: dict[str, tuple] = {}
-        for row in prev_rows:
-            if row.sector_code not in prev_states:
-                prev_states[row.sector_code] = (
-                    row.tracking_date, row.state, int(row.dwell_days or 0),
-                )
-        today_by_code = {row.sector_code: row for row in today_rows}
-
-        calendar = getattr(news, "catalyst_calendar", None)
-        # 影子观测路径：刻意不排除 macro_rule（保持影子读数与历史可比，2026-10-21）
-        events_by_sector = self._group_events_by_sector(calendar.events if calendar else [])
-
-        candidates: list[dict] = []
-        # E14 当日转出识别：前日 ambush + 今日 neutral + E14 判据复验 + 排 E12b 飞刀。
-        # 前日 dwell>=2 不复验——「前日 ambush→今日 neutral」且非飞刀已唯一指向 E14
-        # （E16 起点 defensive_rotation 非 ambush；E13 结果是 active_mainline 非 neutral）。
-        for code, row in today_by_code.items():
-            prev = prev_states.get(code)
-            if not prev or prev[1] != "ambush":
-                continue
-            if row.state != "neutral":
-                continue
-            mom = float(row.rrg_momentum_ema or 0.0)
-            strength = float(row.strength_score or 0.0)
-            if mom < 0.2 and strength < 25:
-                continue  # E12b 飞刀硬退出，不属宽限对象（D7）
-            if not (mom < 0.5 or strength < 50):
-                continue  # E14 判据不复匹配（防御：当日行被其他路径改写时）
-
-            sector_name = (row.sector_name or "").strip()
-            sector_events = (
-                self._lookup_sector_events(sector_name, events_by_sector)
-                if sector_name else []
-            )
-            # 与埋伏池路径同款 0.7 预滤 + 负面排除
-            qualified = [
-                e for e in sector_events
-                if e.confidence >= CATALYST_CONFIDENCE_GATE and e.direction != "negative"
-            ]
-            nearest = None
-            grace_would_hold = False
-            for e in qualified:
-                td = _count_trade_days(today, e.event_date)
-                if not 1 <= td <= AMBUSH_EXIT_GRACE_WINDOW_DAYS:
-                    continue  # past 事件（≤0）与超窗（>10）自然排除
-                grace_would_hold = True
-                if nearest is None or td < nearest["trade_days_away"]:
-                    nearest = {
-                        "event_id": e.event_id,
-                        "title": e.title,
-                        "event_date": e.event_date.isoformat(),
-                        "confidence": float(e.confidence),
-                        "direction": e.direction,
-                        "trade_days_away": td,
-                    }
-            candidates.append({
-                "sector_code": code,
-                "sector_name": sector_name,
-                "prev_state": prev[1],
-                "prev_dwell": prev[2],
-                "today_state": row.state,
-                "rrg_momentum_ema": mom,
-                "strength_score": strength,
-                "e14_only": True,
-                "qualified_event_count": len(qualified),
-                "nearest_event": nearest,
-                "grace_would_hold": grace_would_hold,
-            })
-
-        record = {
-            "date": today.strftime("%Y%m%d"),
-            "switch": True,
-            "window_days": AMBUSH_EXIT_GRACE_WINDOW_DAYS,
-            "grace_candidates_count": len(candidates),
-            "records": candidates,
-            "note": "影子观测：E14 出场催化宽限，零决策改动（状态机/池/蓄水池不变，"
-                    "≥10 交易日转正判据见 docs/got/verification.md 补登 #6）",
-        }
-        day_dir = Path("data/got_daily") / today.strftime("%Y%m%d")
-        day_dir.mkdir(parents=True, exist_ok=True)
-        out = day_dir / "shadow_ambush_exit_grace.json"
-        tmp = out.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(out)
-        logger.info(
-            "[Node 6] 出场宽限影子: %d 候选, %d grace_would_hold",
-            len(candidates),
-            sum(1 for c in candidates if c["grace_would_hold"]),
-        )
 
     @staticmethod
     def _build_ambush_lane_validation(
@@ -3481,7 +3565,7 @@ class AggregatorNode:
         """F1 埋伏道一致性校验（2026-10-15，影子观测）
 
         三规则交叉验证，只产提案不改 ambush_pool/ambush_reservoir 本体：
-        1. stagnation_ambush: ambush_pool 候选板块同时出现在 cooling_down 或 industry_top
+        1. stagnation_ambush: ambush_pool 候选板块同时出现在 cooling 车道或 industry_top
         2. catalyst_expiry_watch: ambush_reservoir 条目 days_in_reservoir >= 7 (0.7×10)
         3. family_divergence: reservoir 条目家族与主线 strength 榜前 3 家族分歧
 
@@ -3493,10 +3577,13 @@ class AggregatorNode:
 
         proposals = []
 
-        # 规则 1: stagnation_ambush — ambush_pool 候选板块同时出现在 cooling_down 或 industry_top
-        # 注意：cooling_down/industry_top 元素是 SectorDetail，字段名是 name（不是 sector_name）；
+        # 规则 1: stagnation_ambush — ambush_pool 候选板块同时出现在 cooling 车道或 industry_top
+        # 注意：features/industry_top 元素是 SectorDetail，字段名是 name（不是 sector_name）；
         # ambush_pool（AmbushCandidate）/ambush_reservoir（AmbushReservoirEntry）才有 sector_name
-        cooling_names = {s.name for s in getattr(sector, "cooling_down", [])}
+        cooling_names = {
+            s.name for s in (getattr(sector, "features", None) or [])
+            if s.lane_hint == "cooling"
+        }
         industry_names = {s.name for s in getattr(sector, "industry_top", [])}
         stagnant_names = cooling_names | industry_names
 
@@ -3668,31 +3755,15 @@ class AggregatorNode:
         if hot_sectors:
             logger.info(f"[Node 6] G2/G3 闸门启用: {len(hot_sectors)} 个 THS 热度板块")
 
-        # ── 近失板块直接入蓄水池（差 1 条闸门，观察）──
-        near_miss_list = getattr(sector, "near_miss_ambush", []) or []
+        # ── 今日 ambush 车道候选 → 闸门 → 正式池/蓄水池 ──
+        # v2：Node 2 不再给近失列表（吸筹近失只进 diagnostics.near_miss，纯观察），
+        # 因此蓄水池只由闸门结果驱动，无「近失自动入池」通道。
         strength_lookup = getattr(sector, "strength_lookup", {})
-        for detail in near_miss_list:
-            fail_list = detail.near_miss_conditions or ["unknown"]
-            reservoir.append(AmbushReservoirEntry(
-                sector_name=detail.name,
-                sector_code=detail.code,
-                reason=f"near_miss:{','.join(fail_list)}",
-                entered_date=today,
-                weeks_without_catalyst=0,
-                days_in_reservoir=0,
-                entered_strength=strength_lookup.get(detail.name, detail.strength_score),
-            ))
-        if near_miss_list:
-            logger.info(
-                f"[Node 6] 近失入蓄水池: {len(near_miss_list)} 个 "
-                f"({', '.join(d.name for d in near_miss_list[:5])})"
-            )
+        ambush_features = self._lane_details(sector, "ambush")
+        if ambush_features:
+            gate_funnel["initial_candidates"] = len(ambush_features)
 
-        # ── 今日 ambush 候选 → 闸门 → 正式池/蓄水池 ──
-        if sector.ambush:
-            gate_funnel["initial_candidates"] = len(sector.ambush)
-
-            for detail in sector.ambush:
+            for detail in ambush_features:
                 name = detail.name
                 sector_events = self._lookup_sector_events(name, events_by_sector)
                 # relations 补挂：仅在名称查表落空时触发（纯增量，不动已命中关系）
@@ -3945,7 +4016,9 @@ class AggregatorNode:
 
         # ── P1-2: 蓄水池跨日合并 ──
         prev_reservoir_map = self._load_previous_reservoir()
-        today_near_miss_names = {d.name for d in near_miss_list} if near_miss_list else None
+        # v2：Node 2 的「吸筹近失」只进 diagnostics（纯观察），不再回灌蓄水池，
+        # 因此当日没有「近失刷新」来源 → 传 None（保留前日留存的原因为准）。
+        today_near_miss_names = None
         if prev_reservoir_map:
             reservoir, overflow_info = self._merge_reservoir(reservoir, prev_reservoir_map, today, today_near_miss_names)
             # D-P2: 保存蓄水池溢出信息
@@ -3986,16 +4059,16 @@ class AggregatorNode:
         # 而非个别板块盲区，显式告警避免静默空池。
         # 工作流 A：冻结态下 missing 被①接管、不再递增 missing_count，熔断条件恒 False自然退役；
         # 改为观测 frozen_released/initial 占比（过半打 INFO）；WARN 告警保留给开关关闭态。
-        if AMBUSH_G4_FREEZE and sector.ambush:
+        if AMBUSH_G4_FREEZE and ambush_features:
             _frozen_n = gate_funnel["G4_吸筹"]["frozen_released"]
-            if _frozen_n > len(sector.ambush) / 2:
+            if _frozen_n > len(ambush_features) / 2:
                 logger.info(
-                    f"[Node 6] 冻结放行占比观测: {_frozen_n}/{len(sector.ambush)} "
+                    f"[Node 6] 冻结放行占比观测: {_frozen_n}/{len(ambush_features)} "
                     f"埋伏候选因无资金流数据被 G4 冻结放行（>50%，数据源修复后应移除开关）"
                 )
-        elif sector.ambush and missing_count > len(sector.ambush) / 2:
+        elif ambush_features and missing_count > len(ambush_features) / 2:
             logger.warning(
-                f"[Node 6] ⚠️ 资金流数据源覆盖异常: {missing_count}/{len(sector.ambush)} "
+                f"[Node 6] ⚠️ 资金流数据源覆盖异常: {missing_count}/{len(ambush_features)} "
                 f"埋伏候选无资金流数据（>50%），疑似数据源故障，请检查 Node 3"
             )
 
@@ -4009,7 +4082,7 @@ class AggregatorNode:
         self._ambush_gate_funnel = gate_funnel
 
         logger.info(
-            f"[Node 6] 埋伏通道: {len(sector.ambush)} 候选 → "
+            f"[Node 6] 埋伏通道: {len(ambush_features)} 候选 → "
             f"正式池={len(pool)}, 蓄水池={len(reservoir)}(含数据缺失{missing_count}), "
             f"否决={veto_n} 观察={observe_n}"
         )
@@ -5340,12 +5413,10 @@ class AggregatorNode:
         # SectorIntel 不携带 detail/wave_days/RRG 等字段，续航合成所需的波次/趋势/RRG
         # 原始数据在 Node 2 的 SectorDetail 上，从 SectorContext 各桶建立查表。
         detail_lookup: dict[str, SectorDetail] = {}
-        for _group in getattr(sector, "active_mainline", None) or []:
-            for _member in getattr(_group, "members", None) or []:
-                detail_lookup.setdefault(_member.name, _member)
-        for _bucket in ("cooling_down", "exhausted_mainline", "top_by_score"):
-            for _d in getattr(sector, _bucket, None) or []:
-                detail_lookup.setdefault(_d.name, _d)
+        for _d in (getattr(sector, "features", None) or []):
+            detail_lookup.setdefault(_d.name, _d)
+        for _d in (getattr(sector, "holdings_sectors", None) or []):
+            detail_lookup.setdefault(_d.name, _d)
 
         # ── A6: glue.families 以 board_code 为键，构建 code → family 索引 ──
         glue_family_by_code: dict[str, str] = {}
@@ -5404,17 +5475,12 @@ class AggregatorNode:
 
         endurance_list = []
         crowded_families = set(getattr(sector, "crowded_families", []) or [])
-        # P2 前置底座（2026-11-05）：enabled 的「行龄」改读连续相位 phase_age，
-        # legacy 仍读 wave_days（不回填、不混用两套时钟）
-        enabled_lifecycle = get_lifecycle_mode() == "enabled"
-
         def _age_of(detail) -> int:
+            """行龄：连续相位 phase_age（v2 唯一时钟，不回填 wave_days）。"""
             if detail is None:
                 return 0
-            if enabled_lifecycle:
-                lc = getattr(detail, "lifecycle", None)
-                return int(getattr(lc, "days_since_launch", 0) or 0) if lc else 0
-            return int(getattr(detail, "wave_days", 0) or 0)
+            lc = getattr(detail, "lifecycle", None)
+            return int(getattr(lc, "days_since_launch", 0) or 0) if lc else 0
 
         for family_name, members in families.items():
             # ── 基础指标 ──
@@ -5467,22 +5533,13 @@ class AggregatorNode:
                 )
             for m, d in zip(members, member_details):
                 w = _age_of(d)
-                if enabled_lifecycle:
-                    # 连续相位：new=1–3 / mid=4–10 / veteran≥11
-                    if w >= 11:
-                        tiers["veteran"].append(m.sector_name)
-                    elif w >= 4:
-                        tiers["mid"].append(m.sector_name)
-                    else:
-                        tiers["new"].append(m.sector_name)
+                # 连续相位：new=1–3 / mid=4–10 / veteran≥11
+                if w >= 11:
+                    tiers["veteran"].append(m.sector_name)
+                elif w >= 4:
+                    tiers["mid"].append(m.sector_name)
                 else:
-                    # 波次口径：wave_days ≥6 veteran / 3-5 mid / ≤2 new
-                    if w >= 6:
-                        tiers["veteran"].append(m.sector_name)
-                    elif w >= 3:
-                        tiers["mid"].append(m.sector_name)
-                    else:
-                        tiers["new"].append(m.sector_name)
+                    tiers["new"].append(m.sector_name)
 
             # ── 跨节点信号 ──
             max_overheat = max(
@@ -5550,13 +5607,9 @@ class AggregatorNode:
                 warning_signals.append("破位信号（跌幅>3%或趋势下行）")
                 warning_score += 2
 
-            # 老波警示：legacy wave_days≥6（+1）；enabled phase_age≥11（+1）
-            if enabled_lifecycle:
-                if max_wave_days >= 11:
-                    warning_signals.append(f"老波（phase_age={max_wave_days}）")
-                    warning_score += 1
-            elif max_wave_days >= 6:
-                warning_signals.append(f"老波（wave_days={max_wave_days}）")
+            # 老波警示：phase_age≥11（+1）
+            if max_wave_days >= 11:
+                warning_signals.append(f"老波（phase_age={max_wave_days}）")
                 warning_score += 1
 
             # ── 支撑信号 ──
@@ -5623,14 +5676,12 @@ class AggregatorNode:
 
     @staticmethod
     def _detail_code_lookup(sector: SectorContext) -> dict[str, str]:
-        """板块名 → 板块代码（覆盖主线/降温/出局/评分/埋伏桶，先到先得）。"""
+        """板块名 → 板块代码（v2：全量特征行 + 持仓兜底行，先到先得）。"""
         lookup: dict[str, str] = {}
-        for _group in getattr(sector, "active_mainline", None) or []:
-            for _member in getattr(_group, "members", None) or []:
-                lookup.setdefault(_member.name, _member.code)
-        for _bucket in ("cooling_down", "exhausted_mainline", "top_by_score", "ambush"):
-            for _detail in getattr(sector, _bucket, None) or []:
-                lookup.setdefault(_detail.name, _detail.code)
+        for _detail in (getattr(sector, "features", None) or []):
+            lookup.setdefault(_detail.name, _detail.code)
+        for _detail in (getattr(sector, "holdings_sectors", None) or []):
+            lookup.setdefault(_detail.name, _detail.code)
         return lookup
 
     @classmethod
@@ -5661,11 +5712,8 @@ class AggregatorNode:
     def _family_board_metrics(cls, sector: SectorContext) -> dict[str, dict]:
         """板块名 → {change, strength}（只喂 A6 复核 prompt，不进任何判定）。"""
         metrics: dict[str, dict] = {}
-        details = []
-        for _group in getattr(sector, "active_mainline", None) or []:
-            details.extend(getattr(_group, "members", None) or [])
-        for _bucket in ("cooling_down", "exhausted_mainline", "top_by_score", "ambush"):
-            details.extend(getattr(sector, _bucket, None) or [])
+        details = list(getattr(sector, "features", None) or [])
+        details.extend(getattr(sector, "holdings_sectors", None) or [])
         for _detail in details:
             metrics.setdefault(_detail.name, {
                 "change": getattr(_detail, "today_change", None),
@@ -6020,11 +6068,10 @@ class AggregatorNode:
 
         # ── 字段级完整性自检（docs/got/archive/agent_glue_plan_0903.md §9 OPEN-5）──
         # lifecycle 全部为 null → _is_hard_exclude 的 late_stage 分支空转
-        all_members = []
-        for group in (sector.active_mainline or []):
-            all_members.extend(group.members or [])
-        for detail in (sector.cooling_down or []):
-            all_members.append(detail)
+        all_members = [
+            detail for detail in (getattr(sector, "features", None) or [])
+            if getattr(detail, "lane_hint", None) in ("mainline", "launch", "cooling")
+        ]
         if all_members:
             lifecycle_null_count = sum(
                 1 for m in all_members
@@ -6147,7 +6194,12 @@ JSON: {{"verdict": "upgrade/downgrade/keep", "confidence": 0.0-1.0, "reasoning":
         # 构建证据摘要
         evidence_parts = []
         if sector:
-            mainline = [s.group_name for s in (sector.active_mainline or [])[:3]]
+            mainline = [
+                f.name for f in sorted(
+                    (getattr(sector, "features", None) or []),
+                    key=lambda f: -float(f.strength_score),
+                ) if f.lane_hint in ("mainline", "launch")
+            ][:3]
             evidence_parts.append(f"主线板块: {', '.join(mainline) if mainline else '无'}")
         if capital:
             evidence_parts.append(f"资金面评分: {getattr(capital, 'institutional_score', 'N/A')}")

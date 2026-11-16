@@ -98,20 +98,21 @@ def _is_placeholder(entry: Mapping[str, Any]) -> bool:
     return not str(entry.get("symbol") or "").strip() and not str(entry.get("name") or "").strip()
 
 
+# node2.v2：`candidate_pool.sector_type` 直接是 Node 2 `lane_hint`。
 LANE_FROM_TYPE = {
-    "active_mainline": "mainline",
+    "mainline": "mainline",
+    "launch": "mainline",
     "ambush": "ambush",
-    "near_miss_ambush": "near_miss",
-    "top_by_score": "top_only",
 }
 
 
 def _lane(entry: Mapping[str, Any], obs: Any = None) -> Tuple[str, str, str]:
     """返回 (lane, lane_raw, lane_source)。
 
-    `sector_type` 是 2026-10-20 起才写入的字段（10-16 等早期归档为空）；缺失时按当日
-    输出桶成员推断（ambush→ambush、active→mainline、near_miss→near_miss、top→top_only），
+    `sector_type` 是 2026-10-20 起才写入的字段（早期归档为空）；缺失时按当日
+    观测标志推断（ambush→ambush、active→mainline、near_miss→near_miss、top→top_only），
     并标记 `lane_source=bucket_fallback`，禁止把「字段缺失」记成 unknown 道别。
+    v2 观测标志来自 `lane_hint`（mainline/launch → in_active_output）。
     """
     raw = str(entry.get("sector_type") or "").strip().lower()
     if raw in LANE_FROM_TYPE:

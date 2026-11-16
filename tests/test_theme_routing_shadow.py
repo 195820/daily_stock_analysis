@@ -106,7 +106,7 @@ class TestE16Parity(unittest.TestCase):
 class TestClassification(unittest.TestCase):
     def _facts(self, **over) -> GateFacts:
         base = dict(
-            code="880692", name="短剧游戏", buckets=(), det_present=True, state="ambush",
+            code="880692", name="短剧游戏", buckets=(), det_present=True, lane_hint="ambush",
             strength=84.4, broken=False, entry_ok=True, quadrant="leading",
             ambush_score=0.31, overheat_level="normal", overheat_severity=0.0,
             regime="bull", frame_group="AI软件", crowded=False,
@@ -142,7 +142,7 @@ class TestClassification(unittest.TestCase):
         self.assertEqual(gate_verdicts(budget_facts)["budget"]["state"], "fail")
         self.assertEqual(classify_blocking_layer(self._facts())[0], "capacity")
         self.assertEqual(
-            classify_blocking_layer(self._facts(state="neutral", strength=60.0))[0], "score_rank"
+            classify_blocking_layer(self._facts(lane_hint="neutral", strength=60.0))[0], "score_rank"
         )
 
     def test_all_layers_are_declared(self):
@@ -156,7 +156,7 @@ class TestClassification(unittest.TestCase):
             classify_blocking_layer(self._facts(crowded=True))[0],
             classify_blocking_layer(self._facts(position_ratio=0.9, position_limit=0.8))[0],
             classify_blocking_layer(self._facts())[0],
-            classify_blocking_layer(self._facts(state="neutral", strength=60.0))[0],
+            classify_blocking_layer(self._facts(lane_hint="neutral", strength=60.0))[0],
         }
         self.assertTrue(produced <= set(BLOCKING_LAYERS), produced - set(BLOCKING_LAYERS))
 
@@ -174,7 +174,7 @@ class TestClassification(unittest.TestCase):
             self._facts(regime="bear"),
             self._facts(crowded=True),
             self._facts(),
-            self._facts(state="neutral", strength=60.0),
+            self._facts(lane_hint="neutral", strength=60.0),
             self._facts(buckets=("ambush",)),
         ]
         for facts in cases:

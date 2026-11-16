@@ -27,7 +27,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.config import Config
-from src.got.sector_lifecycle import get_lifecycle_mode
 from src.storage import DatabaseManager, ScreenerResultRecord
 
 logger = logging.getLogger(__name__)
@@ -87,7 +86,7 @@ class ScreenerStock:
     news_available: bool = False           # 消息面是否有真实数据
     tech_wave_score: float = 0.0           # 波段技术评分 0-100
     risk_score_safe: float = 100.0         # 风险评分 0-100（越高越安全，与 risk_score 相反）
-    sector_type: str = ""                  # 板块类型: active_mainline / ambush
+    sector_type: str = ""                  # 板块车道: mainline / launch / ambush / ...（= Node 2 lane_hint）
     sector_query_board: str = ""           # 问财实际查询的板块名（resolve_with_kind 产物，可能与 Node6 标签不同）
     identity_theme: str = ""               # P0-5：narrative identity 主题（缺失=空）
     identity_layer: str = ""               # software_model / hardware / supply_chain / other
@@ -180,6 +179,16 @@ def weighted_score_with_redistribution(
 # ============================================================
 # 选股流水线
 # ============================================================
+
+# Node 2 `lane_hint` 词表：主线道 = mainline/launch（launch 是 P1 回调兜底，同属主线）
+MAINLINE_LANES = frozenset({"mainline", "launch"})
+AMBUSH_LANE = "ambush"
+
+
+def is_mainline_lane(sector_type: str) -> bool:
+    """screener `sector_type`（= Node 2 lane_hint）是否属主线道。"""
+    return (sector_type or "") in MAINLINE_LANES
+
 
 class StockScreenerPipeline:
     """
@@ -982,10 +991,7 @@ class StockScreenerPipeline:
             for member in item.get("members") or []:
                 _collect(member)
 
-        for key in (
-            "active_mainline", "exhausted_mainline", "ambush", "near_miss_ambush",
-            "defensive_rotation", "industry_top", "top_by_score", "cooling_down",
-        ):
+        for key in ("features", "holdings_sectors", "industry_top"):
             for item in sector_ctx.get(key) or []:
                 _collect(item)
 
@@ -1038,7 +1044,14 @@ class StockScreenerPipeline:
                 filepath = archive_dir / filename
                 if filepath.exists():
                     with open(filepath, "r", encoding="utf-8") as f:
-                        context[key] = json.load(f)
+                        payload = json.load(f)
+                    if key == "sector_context":
+                        from src.got.node2.legacy_v1 import is_v1_payload, sector_context_from_v1
+
+                        if is_v1_payload(payload):
+                            payload = sector_context_from_v1(payload).model_dump(mode="json")
+                            logger.info("[GOT选股] sector.json 为 v1 结构，已按 v1 reader 投影")
+                    context[key] = payload
 
             # A6 relations 是消息面语义的唯一来源（2026-10-30）：
             # 从同日 agent_glue.json 读取 relation，映射 board_code→板块名后
@@ -1091,81 +1104,52 @@ class StockScreenerPipeline:
         return out
 
     def _extract_got_universe(self, got_context: dict) -> List[Dict]:
-        """从 GOT 上下文提取选股池（先用问财快速筛选）
+        """从 GOT 上下文提取选股池（先用问财快速筛选）。
+
+        v2：读 `sector_context.features` + `candidate_universe`，按
+        `got_context["actionable_names"]`（Phase 2 传入的可操作板块名单）过滤名称；
+        `sector_type` 直接取 `lane_hint`，`sector_score` 取 `strength_score`。
 
         Returns:
             [{"code": "600519", "name": "贵州茅台", "sector": "白酒",
-              "sector_type": "active_mainline", "sector_score": 80}, ...]
+              "sector_type": "mainline", "sector_score": 80}, ...]
         """
         sector_ctx = got_context.get("sector_context", {})
+        features = sector_ctx.get("features") or []
+        actionable = got_context.get("actionable_names")
+        universe_codes = set(sector_ctx.get("candidate_universe") or [])
 
-        # 检查 notes 字段，识别"兜底填充"的板块
-        notes = sector_ctx.get("notes", [])
-        fallback_sectors = set()
-        for note in notes:
-            # 解析格式："⚠️ 活跃主线: 无板块满足标准，**兜底填充** 多元金融（80分, neutral）— 非真正达标"
-            if "兜底填充" in note and "非真正达标" in note:
-                # 提取板块名称（在"兜底填充"和"（"之间）
-                import re
-                match = re.search(r"兜底填充\*\*?\s*([^（(]+)[（(]", note)
-                if match:
-                    sector_name = match.group(1).strip()
-                    fallback_sectors.add(sector_name)
-                    logger.warning(f"识别到兜底填充板块: {sector_name}")
+        selected: List[Dict] = []
+        for item in features:
+            name = item.get("name") or ""
+            lane = item.get("lane_hint") or "neutral"
+            # 只有主线道（mainline/launch）与埋伏道进选股池；其余车道仅作描述
+            if lane not in MAINLINE_LANES and lane != AMBUSH_LANE:
+                continue
+            if actionable is not None and name not in actionable:
+                continue
+            if universe_codes and item.get("code") not in universe_codes:
+                # 候选宇宙未覆盖（数据不足/相位未知）→ 不造候选
+                logger.info(f"[选股池] {name}({lane}) 不在候选宇宙，跳过")
+                continue
+            selected.append(item)
 
-        # 提取主线板块（active_mainline），展开 MainlineGroup → 成员板块
-        active_mainline_groups = sector_ctx.get("active_mainline", [])
-        # 兼容新旧格式：如果元素有 members 字段则是新格式（MainlineGroup）
-        active_mainlines = []
-        for item in active_mainline_groups:
-            if "members" in item:
-                # 新格式：MainlineGroup，展开成员
-                for m in item["members"]:
-                    m["_group_name"] = item.get("group_name", "")
-                    m["_group_score"] = item.get("group_score", 0)
-                    active_mainlines.append(m)
-            else:
-                # 旧格式兼容：直接是 SectorDetail
-                active_mainlines.append(item)
-
-        qualified_mainlines = [
-            s for s in active_mainlines
-            if s.get("name") not in fallback_sectors
-        ]
-
-        if len(qualified_mainlines) < len(active_mainlines):
-            logger.info(
-                f"主线板块: {len(active_mainlines)} 个中 "
-                f"{len(qualified_mainlines)} 个达标，"
-                f"{len(active_mainlines) - len(qualified_mainlines)} 个为兜底填充已排除"
-            )
-
-        # 提取埋伏板块（ambush），也排除兜底填充的
-        ambush_sectors = sector_ctx.get("ambush", [])
-        qualified_ambush = [
-            s for s in ambush_sectors
-            if s.get("name") not in fallback_sectors
-        ]
-
-        universe = []
+        universe: List[Dict] = []
         identity_index = self._identity_index(got_context)
 
-        # 从达标的主线/埋伏板块获取成分股（用问财快速筛选）
-        for sector_info in qualified_mainlines + qualified_ambush:
+        for sector_info in selected:
             # L3 清洗：TDX 板块名可能带 \u0000 填充/首尾空白
             from src.services.board_name_resolver import clean_board_name
             sector_name = clean_board_name(sector_info.get("name") or "")
             sector_score = sector_info.get("strength_score", 0)
-            sector_type = "active_mainline" if sector_info in qualified_mainlines else "ambush"
+            sector_type = sector_info.get("lane_hint") or "neutral"
 
-            # 用问财快速筛选板块成分股
             constituents = self._get_sector_constituents_filtered(sector_name, sector_type)
 
             if not constituents:
                 logger.warning(f"[选股池] {sector_name}({sector_type}) 问财返回 0 只，该板块无候选股")
 
             for stock_info in constituents:
-                # 提取过热与生命周期信息（v2 过热检测升级，Phase 3 联动）
                 overheat_sev = sector_info.get("overheat_severity", 0) or 0
                 lifecycle_info = sector_info.get("lifecycle") or {}
                 lifecycle_phase = lifecycle_info.get("phase", "") if isinstance(lifecycle_info, dict) else ""
@@ -1204,8 +1188,8 @@ class StockScreenerPipeline:
                 deduped.append(stock)
 
         msg = (
-            f"选股池: {len(qualified_mainlines)} 个主线 + "
-            f"{len(qualified_ambush)} 个埋伏 → {len(deduped)} 只股票（问财初筛后）"
+            f"选股池: {len(selected)} 个车道板块（mainline/launch/ambush）"
+            f" → {len(deduped)} 只股票（问财初筛后）"
         )
         if not deduped:
             logger.error(f"{msg} ⚠️ 全部板块问财返回 0 只，Phase 2 将无候选股！")
@@ -1214,10 +1198,10 @@ class StockScreenerPipeline:
 
         return deduped
 
-    def _get_sector_constituents_filtered(self, sector_name: str, sector_type: str = "active_mainline") -> List[Dict]:
+    def _get_sector_constituents_filtered(self, sector_name: str, sector_type: str = "mainline") -> List[Dict]:
         """用问财快速筛选板块成分股（DDE 策略）
 
-        主线板块（active_mainline）：要求当天 DDE 强势（>=0.8%）
+        主线道（mainline/launch）：要求当天 DDE 强势（>=0.8%）
         埋伏板块（ambush）：要求 DDE 连续 3 天为正（确认主力持续吸筹，不要求当天爆发）
 
         Returns:
@@ -1240,8 +1224,8 @@ class StockScreenerPipeline:
 
             board_name, kind = resolver.resolve_with_kind(sector_name)
 
-            # DDE 筛选条件
-            if sector_type == "active_mainline":
+            # DDE 筛选条件（主线道 mainline/launch 走当日强势，其余按埋伏口径）
+            if is_mainline_lane(sector_type):
                 # 主线：当天 DDE 强势（单条件，降低阈值避免交集归零）
                 dde_condition = "1个交易日前的dde大单净量>=0.5%，"
             else:
@@ -1337,7 +1321,7 @@ class StockScreenerPipeline:
                 board_clauses = [concept_clause, industry_clause]
 
             common_suffix = "上市天数>365天，非ST，所属同花顺行业，"
-            if sector_type != "active_mainline":
+            if not is_mainline_lane(sector_type):
                 # 审核修复 2.2：ambush 候选追加请求 5 日累计 DDE 列，
                 # 与初筛口径（近5日合计>0）对齐，供 _score_capital 同口径打分
                 common_suffix += "近5个交易日的dde大单净量合计，"
@@ -1421,7 +1405,7 @@ class StockScreenerPipeline:
                 # ── 第 1.5 轮（v2.1）：返回量不足时放松 DDE 阈值 ──
                 # 与第 2 轮互补：第 2 轮处理 _try_query 返回 None（查询本身空），
                 # 第 1.5 轮处理 len(result) <= 2（含行业过滤清零的 []）
-                if len(result) <= 2 and sector_type == "active_mainline":
+                if len(result) <= 2 and is_mainline_lane(sector_type):
                     relaxed_condition = "1个交易日前的dde大单净量>=0.3%，"
                     relaxed_result = _try_query(
                         "{board_clause}" + f"{relaxed_condition}{common_suffix}按dde大单净量降序",
@@ -2494,8 +2478,7 @@ class StockScreenerPipeline:
         sector_ctx = got_context.get("sector_context", {})
         kline_cache: Dict[str, tuple] = {}
 
-        ambush_sectors = sector_ctx.get("ambush", [])
-        for s in ambush_sectors:
+        for s in (sector_ctx.get("features") or []):
             name = s.get("name", "")
             ind = s.get("indicators", {})
             close = ind.get("pos_close")
@@ -2670,7 +2653,10 @@ class StockScreenerPipeline:
             logger.info(f"轮次 0b: {len(candidates)} 只（过滤 {len(hot_pool)} 只涨≥8%过热票）")
 
         # 轮次 1: 信号过滤（排除衰竭板块 + 过热 exhausted 板块）
-        exhausted = [s.get("name") for s in got_context.get("sector_context", {}).get("exhausted_mainline", [])]
+        exhausted = [
+            s.get("name") for s in (got_context.get("sector_context", {}).get("features") or [])
+            if s.get("lane_hint") == "exhausted"
+        ]
         candidates = [c for c in candidates if c["sector"] not in exhausted]
 
         # v2: 过热 exhausted 过滤（overheat_severity > 0.5 → 排除，带保底防归零）
@@ -3276,7 +3262,7 @@ verdict 含义：
         tier_a_by_sector: Dict[str, float] = {}
         for c in candidates:
             if (
-                c.get("sector_type") == "active_mainline"
+                is_mainline_lane(c.get("sector_type", ""))
                 and c.get("sector")
                 and (c.get("sector_score") or 0) >= TIER_A_STRENGTH
             ):
@@ -3351,18 +3337,13 @@ verdict 含义：
         # 基础：TDX 注册表（~85 个硬编码板块）
         names = {info["name"] for info in TDX_BOARD_REGISTRY.values()}
 
-        # 兜底：从当天 sector.json 提取所有板块名（覆盖动态发现的板块）
-        for key in ("active_mainline", "ambush", "top_by_score"):
-            items = sector_context.get(key, [])
-            for item in items:
-                # active_mainline 是 MainlineGroup 格式，需展开 members
-                members = item.get("members", [])
-                if members:
-                    for m in members:
-                        if m.get("name"):
-                            names.add(m["name"])
-                elif item.get("name"):
-                    names.add(item["name"])
+        # 兜底：从当天 sector.json 特征行提取所有板块名（覆盖动态发现的板块）
+        for item in (sector_context.get("features") or []):
+            if item.get("name"):
+                names.add(item["name"])
+        for item in (sector_context.get("holdings_sectors") or []):
+            if item.get("name"):
+                names.add(item["name"])
 
         return names
 
@@ -3633,17 +3614,13 @@ verdict 含义：
         selected = main_candidates[:R4_MAIN_TOP_K]
         selected_sectors = {c["sector"] for c in selected}
 
-        # 保底通道：派生 actionable_sectors（双格式兼容 + 清洗）
+        # 保底通道：派生 actionable_sectors（v2：features 中主线道 + 埋伏道）
         sector_ctx = got_context.get("sector_context", {})
         actionable_sectors = set()
-        for g in sector_ctx.get("active_mainline", []):
-            if "members" in g:
-                for m in g.get("members", []):
-                    actionable_sectors.add(clean_board_name(m.get("name", "")))
-            else:
-                actionable_sectors.add(clean_board_name(g.get("name", "")))
-        for a in sector_ctx.get("ambush", []):
-            actionable_sectors.add(clean_board_name(a.get("name", "")))
+        for feat in sector_ctx.get("features", []) or []:
+            lane = feat.get("lane_hint")
+            if lane in MAINLINE_LANES or lane == AMBUSH_LANE:
+                actionable_sectors.add(clean_board_name(feat.get("name", "")))
 
         # 保底池：主通道落选(>50) + 40~50 区间，板块未代表
         guarantee_pool = [
@@ -3773,15 +3750,8 @@ verdict 含义：
                     score -= 15      # 过热警告：板块高潮风险
                     logger.debug(f"[过热警告] {c['code']} {c.get('name','')} ({c['sector']}) severity={overheat_sev:.2f}")
 
-                # 8. 板块生命周期 mature 惩罚（软过滤，防追高成熟期板块）
-                # P2 前置底座（2026-11-05）：enabled 下删除该项——时间折价已在
-                # Node 6 composite 计过一次，个股 risk 不再对同一板块年龄重复降权。
-                if get_lifecycle_mode() != "enabled":
-                    lifecycle_phase = c.get("sector_lifecycle_phase", "")
-                    if lifecycle_phase == "mature":
-                        score -= 10      # 成熟期板块：上涨空间有限
-                    elif lifecycle_phase == "late_stage":
-                        score -= 20      # 晚期板块：即将衰竭
+                # 8. 板块生命周期 mature 惩罚：已删除（P2 前置底座 2026-11-05）——
+                # 时间折价由 Node 6 composite 计过一次，个股 risk 不重复对同一板块年龄降权。
 
                 scores[c["code"]] = max(0, score)
             except Exception as e:

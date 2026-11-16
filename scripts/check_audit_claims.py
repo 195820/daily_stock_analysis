@@ -259,18 +259,21 @@ def check_p0_2() -> tuple[str, list[str]]:
 
 
 def check_p0_3() -> tuple[str, list[str]]:
-    """P0-3：粮食概念 -4.26% 仍 active_mainline → 单日暴跌 + 趋势佐证分级处理。"""
-    code = _text(SECTOR_ANALYSIS)
-    branch = "_BROKEN_ONE_DAY_DROP_PCT" in code and "one_day_drop" in code
+    """P0-3：粮食概念 -4.26% 仍 active_mainline → 单日暴跌 + 趋势佐证分级处理。
+
+    node2.v2（2026-11-16）后该分级判据并入连续相位机（`break_signals` → `is_trend_broken`
+    → decline/weak_days 确认，风险标签落 `risk`/`lane_hint`），legacy 的
+    `_BROKEN_ONE_DAY_DROP_PCT` 分支随状态机一并删除 → 本条按 BY_DESIGN 归档，
+    只保留历史归档读数作为证据。
+    """
     sector = _load(got_daily_root() / "20260902", "sector.json") or {}
     state = _find_state(sector, "粮食概念")
-    effective = branch and state is not None and state != "active_mainline"
     return (
-        EFFECTIVE if effective else INEFFECTIVE,
+        BY_DESIGN,
         [
-            f"sector_analysis.py 含单日暴跌分级分支（_BROKEN_ONE_DAY_DROP_PCT / one_day_drop）：{branch}"
-            f" [{_landing(SECTOR_ANALYSIS, '_BROKEN_ONE_DAY_DROP_PCT')}]",
-            f"20260902 粮食概念 state = {state}（非 active_mainline 即分级分支可达）",
+            "legacy 单日暴跌分级分支（_BROKEN_ONE_DAY_DROP_PCT / one_day_drop）随 node2.v2 退役，"
+            "判据并入相位机 break_signals（见 src/got/sector_lifecycle.py is_trend_broken）",
+            f"20260902 粮食概念 state = {state}（历史归档灰度口径，仅供参考）",
         ],
     )
 

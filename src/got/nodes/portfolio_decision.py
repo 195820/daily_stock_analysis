@@ -66,20 +66,20 @@ class SectorVerifyUnavailable(RuntimeError):
 
 
 def _stype_to_role(_t: str) -> str:
-    """screener 词表 sector_type → 预算道词表 sector_role（C4 shadow 与 D3 分道预算共用）。
+    """screener `sector_type`（= Node 2 `lane_hint`）→ 预算道词表 sector_role。
 
-    - ``active_mainline`` → ``mainline``
+    - ``mainline`` / ``launch`` → ``mainline``
     - ``ambush`` → ``ambush``
-    - 其余（缺失 / 未登记词表 / 裸 ``mainline``）→ ``unknown``（保守档，与 D4-a would_be_split 同口径）
+    - 其余（缺失 / 未登记词表）→ ``unknown``（保守档，与 D4-a would_be_split 同口径）
 
     2026-10-20 从 _allocate 内 C4 shadow 块提升为模块级：D3 分道预算与 C4 假想预算比必须
     用同一映射，否则归档 trace 的分道归属与 allocation 实际金额不可复算。
-    **裸 ``mainline`` 归 unknown（不设别名）**：screener 真实词表只有 ``active_mainline``/
-    ``ambush``，字面 ``mainline`` 只出现在 `UnifiedScoringResult.sector_type` 的 schema
-    缺省值（即 sector_type 未被 passthrough 填充 = 道身份缺失），按 miss 处理拿保守档；
-    否则身份未确认的票会白拿主线 1.0 权重，与「验证失败不享主线预算」的既有口径冲突。
+    **道身份缺失归 unknown（不设兜底别名）**：`sector_type` 未被 passthrough 填充时按 miss
+    处理拿保守档，否则身份未确认的票会白拿主线 1.0 权重，与「验证失败不享主线预算」冲突。
     """
-    return {"active_mainline": "mainline", "ambush": "ambush"}.get(_t or "", "unknown")
+    return {"mainline": "mainline", "launch": "mainline", "ambush": "ambush"}.get(
+        _t or "", "unknown",
+    )
 
 
 class PortfolioDecisionNode:
@@ -818,7 +818,7 @@ class PortfolioDecisionNode:
         # 构建板块情报映射（从 Node 6 v3 的 confirmed_sectors）
         sector_intel_map = self._build_sector_intel_map(unified)
 
-        # 构建扩展生命周期映射（覆盖 exhausted_mainline/cooling_down 等持仓板块）
+        # 构建扩展生命周期映射（覆盖全部特征行，含未进 confirmed 的持仓板块）
         # 确保持仓板块即使不在 confirmed_sectors 中，也能获取生命周期用于止损判定
         extended_lifecycle_map = self._build_extended_lifecycle_map(sector_context)
 
@@ -1056,7 +1056,7 @@ class PortfolioDecisionNode:
             # 「板块仍被确认」的两种证据（都在 intel 行里，无需新 IO）：
             # ① 选股通道已确认（actionable + mainline/ambush）；
             # ② H1 持仓补入通道：Node 2 仍判该板块为 mainline/ambush/降温态
-            #    （role=holding；enabled 无 ambush state，读 lane，board_state 仅回退）。
+            #    （role=holding；读 lane_hint / phase，无旧 state 回退）。
             # 二者皆无 → 视为「无信息」，仍走 40/60 降温档（不做无条件庇护）。
             sector_confirmed = self._is_sector_confirmed(_intel_row)
 
@@ -1103,7 +1103,7 @@ class PortfolioDecisionNode:
                 sector_strength=sector_strength,
                 sector_role=sector_role,
                 sector_confirmed=sector_confirmed,
-                board_state=(_intel_row or {}).get("board_state"),
+                phase=(_intel_row or {}).get("phase"),
                 lifecycle_phase=lifecycle_phase,
                 lifecycle_day=lifecycle_day,
                 overheat_severity=overheat_severity,
@@ -1222,7 +1222,8 @@ class PortfolioDecisionNode:
             if len(all_sectors) > 1:
                 # 多个板块：显示加权平均和所有板块
                 sectors_str = ", ".join(
-                    f"{s['sector_name']}({s['strength']:.0f}分{'✓主线' if s['sector_type']=='active_mainline' else ''})"
+                    f"{s['sector_name']}({s['strength']:.0f}分"
+                    f"{'✓主线' if s['sector_type'] in ('mainline', 'launch') else ''})"
                     for s in all_sectors[:3]  # 最多显示3个
                 )
                 sector_display = f"板块加权{sector_score:.0f}分[{sectors_str}]"
@@ -1451,9 +1452,9 @@ class PortfolioDecisionNode:
             'sentiment_check': sector_intel.sentiment_check,
             'tech_score': sector_intel.tech_score,
             'sector_role': getattr(sector_intel, 'sector_role', 'mainline'),
-            'lane': getattr(sector_intel, 'lane', None),
+            'lane_hint': getattr(sector_intel, 'lane_hint', None),
             'entry_role': getattr(sector_intel, 'entry_role', None),
-            'board_state': getattr(sector_intel, 'board_state', None),
+            'phase': getattr(sector_intel, 'phase', None),
             'lifecycle_phase': lifecycle_phase,
             'lifecycle_day': lifecycle_day,
             'overheat_severity': getattr(sector_intel, 'overheat_severity', None),
@@ -1466,8 +1467,7 @@ class PortfolioDecisionNode:
     def _is_sector_confirmed(intel_row: Optional[Dict[str, Any]]) -> bool:
         """板块仍被确认：选股通道 actionable，或 H1 持仓补入通道仍有角色证据。
 
-        enabled 相位机不产出 ambush state，角色判断优先读 lane；
-        board_state 保留给 legacy 与旧归档回退。
+        v2：角色判断读 `lane_hint`（Node 2 车道提示）与 `phase`（连续相位），无旧 state 回退。
         """
         if not intel_row:
             return False
@@ -1478,11 +1478,9 @@ class PortfolioDecisionNode:
             return True
         if intel_row.get("sector_role") != "holding":
             return False
-        if intel_row.get("lane") in ("mainline", "ambush", "cooling"):
+        if intel_row.get("lane_hint") in ("mainline", "launch", "ambush", "cooling"):
             return True
-        return intel_row.get("board_state") in (
-            "active_mainline", "ambush", "high_position_cooling",
-        )
+        return intel_row.get("phase") in ("launch", "expansion", "mature")
 
     @staticmethod
     def _match_holdings_flow_row(
@@ -1584,46 +1582,23 @@ class PortfolioDecisionNode:
     def _build_extended_lifecycle_map(
         self, sector_context: SectorContext
     ) -> Dict[str, Dict[str, Any]]:
-        """从 Node 2 全量板块列表构建扩展生命周期映射
+        """从 Node 2 特征行构建扩展生命周期映射（v2：不依赖输出桶）。
 
-        覆盖 confirmed_sectors 之外的板块（如 exhausted_mainline, cooling_down），
-        确保持仓板块即使不在主线/埋伏列表中，也能获取生命周期信息用于止损判定。
+        覆盖 `confirmed_sectors` 之外的板块，确保持仓板块即使不在主线/埋伏短名单，
+        也能拿到生命周期信息用于止损判定。
 
         Returns:
-            {sector_name: {
-                'lifecycle_phase': 'mature'/'acceleration'/...,
-                'lifecycle_day': 9,
-                'overheat_severity': 0.03,
-                'state': 'exhausted_mainline'/'high_position_cooling'/...,
-                'strength_score': 61.4,
-                'recommended_action': 'exit'/'hold'/...,
-            }}
+            {sector_name: {lifecycle_phase, lifecycle_day, overheat_severity,
+                           risk, lane_hint, strength_score, frame_group}}
         """
-        lifecycle_map = {}
-
-        # 遍历所有板块列表，提取生命周期信息
-        # 优先级：active_mainline > cooling_down > exhausted_mainline > ambush > defensive_rotation
-        for group in (sector_context.active_mainline or []):
-            for member in (group.members or []):
-                if member.name and member.name not in lifecycle_map:
-                    lifecycle_map[member.name] = self._extract_lifecycle_from_detail(member)
-            # 组名也记录（最强成员代表）
-            if group.group_name and group.group_name not in lifecycle_map:
-                best = max(group.members, key=lambda m: m.strength_score) if group.members else None
-                if best:
-                    lifecycle_map[group.group_name] = self._extract_lifecycle_from_detail(best)
-
-        for detail_list_attr in (
-            'cooling_down', 'exhausted_mainline', 'ambush', 'defensive_rotation',
-            'top_by_score',
-            # H1（2026-10-27）：Node 2 持仓板块兜底追踪结果——Node 6 holdings_intel 缺失时
-            # （如 Node 6 侧异常）仍能从 Node 2 取到 lifecycle，避免落 40/60 降温档。
-            'holdings_sectors',
-        ):
-            for detail in (getattr(sector_context, detail_list_attr, None) or []):
-                if detail.name and detail.name not in lifecycle_map:
-                    lifecycle_map[detail.name] = self._extract_lifecycle_from_detail(detail)
-
+        lifecycle_map: Dict[str, Dict[str, Any]] = {}
+        details = list(getattr(sector_context, "features", None) or [])
+        # H1（2026-10-27）：持仓板块兜底追踪结果——Node 6 holdings_intel 缺失时
+        # （如 Node 6 侧异常）仍能从 Node 2 取到 lifecycle，避免落 40/60 降温档。
+        details.extend(getattr(sector_context, "holdings_sectors", None) or [])
+        for detail in details:
+            if detail.name and detail.name not in lifecycle_map:
+                lifecycle_map[detail.name] = self._extract_lifecycle_from_detail(detail)
         return lifecycle_map
 
     @staticmethod
@@ -1639,9 +1614,9 @@ class PortfolioDecisionNode:
             'lifecycle_phase': lifecycle_phase,
             'lifecycle_day': lifecycle_day,
             'overheat_severity': getattr(detail, 'overheat_severity', None),
-            'state': getattr(detail, 'state', None),
+            'risk': getattr(detail, 'risk', None),
+            'lane_hint': getattr(detail, 'lane_hint', None),
             'strength_score': getattr(detail, 'strength_score', None),
-            'recommended_action': getattr(detail, 'recommended_action', None),
             'frame_group': getattr(detail, 'frame_group', None),
         }
 
@@ -1758,21 +1733,14 @@ class PortfolioDecisionNode:
     def _build_sector_strength_map(
         self, sector_context: SectorContext
     ) -> Dict[str, float]:
-        """构建板块名称 → 强度评分映射"""
-        strength_map = {}
-        # active_mainline 是 MainlineGroup，含 members
-        for group in sector_context.active_mainline:
-            for member in group.members:
-                strength_map[member.name] = member.strength_score
-        # ambush / exhausted / defensive / cooling 是 SectorDetail 列表
-        for sd in sector_context.ambush:
-            strength_map[sd.name] = sd.strength_score
-        for sd in sector_context.exhausted_mainline:
-            strength_map[sd.name] = sd.strength_score
-        for sd in sector_context.defensive_rotation:
-            strength_map[sd.name] = sd.strength_score
-        for sd in sector_context.cooling_down:
-            strength_map[sd.name] = sd.strength_score
+        """板块名 → 强度评分（v2：全量特征行 + 持仓兜底行）。"""
+        strength_map: Dict[str, float] = {}
+        for detail in (getattr(sector_context, "features", None) or []):
+            if detail.name:
+                strength_map[detail.name] = detail.strength_score
+        for detail in (getattr(sector_context, "holdings_sectors", None) or []):
+            if detail.name and detail.name not in strength_map:
+                strength_map[detail.name] = detail.strength_score
         return strength_map
 
     def _extract_capital_overall(self, capital_context: CapitalContext) -> float:
@@ -1793,7 +1761,7 @@ class PortfolioDecisionNode:
 
         screener `_generate_got_reasoning` 生成的段落格式：
             3. **板块强度** (xx/25):
-               - 属于active_mainline板块「存储芯片」
+               - 属于mainline板块「存储芯片」
                - 板块强度 94 分
             4. **技术面** ...
 
@@ -2425,11 +2393,11 @@ class PortfolioDecisionNode:
         }
 
     def _build_stock_sector_map(self, sector_context: SectorContext) -> None:
-        """从 sector_context 构建 stock → sectors 映射
+        """从 sector_context 构建 stock → sectors 映射（node2.v2 车道口径）。
 
-        遍历主线/埋伏板块，查询成分股并建立映射。
-        使用多成员关系加权（multiple membership scoring）：
-        一只股票可能属于多个板块，记录所有匹配的板块信息。
+        遍历主线道（mainline/launch）与埋伏道（ambush）的特征行，查询成分股并建立映射。
+        使用多成员关系加权（multiple membership scoring）：一只股票可能属于多个板块，
+        记录所有匹配的板块信息。
 
         学术参考：
         - "A framework for stock selection via concept-oriented attention
@@ -2444,59 +2412,27 @@ class PortfolioDecisionNode:
             ths_service = THSScreenerService(config)
             resolver = get_board_name_resolver()
 
-            # 遍历主线板块
-            for group in sector_context.active_mainline:
-                for member in group.members:
-                    sector_name = member.name
-                    sector_strength = member.strength_score
+            # 车道 → 权重（主线道权重更高；埋伏道较低）
+            lane_weight = {"mainline": 1.5, "launch": 1.5, "ambush": 1.0}
+            boards = [
+                (detail, lane_weight[detail.lane_hint])
+                for detail in (getattr(sector_context, "features", None) or [])
+                if detail.lane_hint in lane_weight
+            ]
 
-                    # 查询成分股（简化版，不带 DDE 过滤；双语法多轮）
-                    try:
-                        board_name, kind = resolver.resolve_with_kind(sector_name)
-                        # 按 kind 决定语法顺序
-                        concept_q = f"所属同花顺概念板块是{board_name}，上市天数>365天，非ST"
-                        industry_q = f"所属同花顺板块是{board_name}，上市天数>365天，非ST"
-                        queries = [industry_q, concept_q] if kind == "industry" else [concept_q, industry_q]
-
-                        ths_result = None
-                        for q in queries:
-                            logger.debug(f"[板块映射] 查询 {sector_name} (kind={kind}): {q[:60]}...")
-                            ths_result = ths_service.query(q)
-                            if ths_result and ths_result.stocks:
-                                resolver.confirm(sector_name, board_name, kind=kind)
-                                break
-
-                        if ths_result and ths_result.stocks:
-                            for stock in ths_result.stocks:
-                                clean_code = stock.code.replace("SH", "").replace("SZ", "").replace("BJ", "")
-                                # 初始化该股票的板块列表
-                                if clean_code not in self._stock_sector_map:
-                                    self._stock_sector_map[clean_code] = []
-                                # 添加该板块信息（允许一只股票属于多个板块）
-                                self._stock_sector_map[clean_code].append({
-                                    "sector_name": sector_name,
-                                    "sector_type": "active_mainline",
-                                    "strength": sector_strength,
-                                    "weight": 1.5,  # 主线板块权重更高
-                                })
-                            logger.debug(f"[板块映射] {sector_name}: {len(ths_result.stocks)} 只成分股")
-                    except Exception as e:
-                        logger.warning(f"[板块映射] 查询 {sector_name} 失败: {e}")
-
-            # 遍历埋伏板块
-            for ambush_sector in sector_context.ambush:
-                sector_name = ambush_sector.name
-                sector_strength = ambush_sector.strength_score
+            for detail, weight in boards:
+                sector_name = detail.name
+                sector_strength = detail.strength_score
 
                 try:
                     board_name, kind = resolver.resolve_with_kind(sector_name)
-                    # 双语法多轮查询
                     concept_q = f"所属同花顺概念板块是{board_name}，上市天数>365天，非ST"
                     industry_q = f"所属同花顺板块是{board_name}，上市天数>365天，非ST"
                     queries = [industry_q, concept_q] if kind == "industry" else [concept_q, industry_q]
 
                     ths_result = None
                     for q in queries:
+                        logger.debug(f"[板块映射] 查询 {sector_name} (kind={kind}): {q[:60]}...")
                         ths_result = ths_service.query(q)
                         if ths_result and ths_result.stocks:
                             resolver.confirm(sector_name, board_name, kind=kind)
@@ -2509,12 +2445,13 @@ class PortfolioDecisionNode:
                                 self._stock_sector_map[clean_code] = []
                             self._stock_sector_map[clean_code].append({
                                 "sector_name": sector_name,
-                                "sector_type": "ambush",
+                                "sector_type": detail.lane_hint,
                                 "strength": sector_strength,
-                                "weight": 1.0,  # 埋伏板块权重较低
+                                "weight": weight,
                             })
+                        logger.debug(f"[板块映射] {sector_name}: {len(ths_result.stocks)} 只成分股")
                 except Exception as e:
-                    logger.warning(f"[板块映射] 查询埋伏板块 {sector_name} 失败: {e}")
+                    logger.warning(f"[板块映射] 查询 {sector_name} 失败: {e}")
 
             logger.info(f"[板块映射] 构建完成，共映射 {len(self._stock_sector_map)} 只股票")
 
@@ -4137,7 +4074,7 @@ class PortfolioDecisionNode:
                 "symbol": s.get("code", ""),
                 "name": s.get("name", ""),
                 "sector_name": sector,
-                # 道标签（screener 词表 active_mainline/ambush 原样透传，2026-10-20 D4）
+                # 道标签（screener 词表 = Node 2 lane_hint，原样透传，2026-10-20 D4）
                 # 供 scripts/backtest_lane_budget.py D1 事后验证直接读 lane，免走 sector.json 名单匹配
                 "sector_type": s.get("sector_type", ""),
                 "family": intel.get("frame_group"),
@@ -4538,46 +4475,11 @@ verdict 含义：
                         len(excluded_sectors), sorted(excluded_sectors),
                     )
 
-        filtered_mainline = []
-        for g in sector_ctx_dict.get("active_mainline", []):
-            members = g.get("members")
-            if members:
-                # 裁剪 members：只保留 actionable 板块
-                actionable_members = [
-                    m for m in members if m.get("name") in actionable_names
-                ]
-                if actionable_members:
-                    g = dict(g)
-                    g["members"] = actionable_members
-                    filtered_mainline.append(g)
-            elif g.get("name") in actionable_names:
-                filtered_mainline.append(g)
-        sector_ctx_dict["active_mainline"] = filtered_mainline
-        sector_ctx_dict["ambush"] = [
-            s for s in sector_ctx_dict.get("ambush", [])
-            if s.get("name") in actionable_names
-        ]
-        # 补入埋伏池中不在 Node 2 ambush 名单的板块（蓄水池升格路径）：
-        # _extract_got_universe 只读 sector_context.ambush，不补入则升格板块无法选股；
-        # strength_score 从 Node 2 的 strength_lookup 查表（升格消费专用字段）
-        strength_lookup = getattr(sector_context, "strength_lookup", {}) or {}
-        existing_ambush_names = {s.get("name") for s in sector_ctx_dict["ambush"]}
-        self._bypass_ambush_sectors = set()
-        for candidate in unified_context.ambush_pool:
-            if _fxg_veto and candidate.sector_name in excluded_sectors:
-                continue  # FXG veto：被剔家族板块不得经蓄水池升格旁路重新灌回选股池
-            if candidate.sector_name not in existing_ambush_names:
-                sector_ctx_dict["ambush"].append({
-                    "name": candidate.sector_name,
-                    "strength_score": strength_lookup.get(candidate.sector_name, 0.0),
-                })
-                existing_ambush_names.add(candidate.sector_name)
-                # 审核修复 S2：旁路注入打标，供下游按来源分层回测
-                self._bypass_ambush_sectors.add(candidate.sector_name)
-                logger.info(
-                    f"[Phase 2] 埋伏池板块补入选股池: {candidate.sector_name} "
-                    f"(不在 Node 2 当日 ambush 名单，catalyst_score={candidate.catalyst_score})"
-                )
+        # v2：不重写 Node 2 上下文（无桶可裁），只把「可操作板块名单」单列传给 screener
+        self._bypass_ambush_sectors = {
+            candidate.sector_name for candidate in unified_context.ambush_pool
+            if not (_fxg_veto and candidate.sector_name in excluded_sectors)
+        }
         logger.info(
             f"[Phase 2] 选股池限定：{len(actionable_names)} 个 actionable 板块参与，"
             f"共 {len(unified_context.confirmed_sectors)} 个 confirmed_sectors"
@@ -4585,6 +4487,8 @@ verdict 含义：
 
         got_context = {
             "sector_context": sector_ctx_dict,
+            # v2：可操作板块名单（screener 用它过滤 features/候选宇宙）
+            "actionable_names": sorted(actionable_names),
             "capital_context": capital_context.model_dump(mode="json"),
             "market_context": market_context.model_dump(mode="json"),
             "news_context": news_context.model_dump(mode="json"),
@@ -5925,7 +5829,7 @@ verdict 含义：
         )
         if GOT_LANE_BUDGET_SHADOW:
             # lane 词表 = sector_role（mainline/ambush/cooling/unknown）；
-            # buy_candidates.sector_type 是 screener 词表（active_mainline/ambush），
+            # buy_candidates.sector_type 是 screener 词表（Node 2 lane_hint），
             # 由模块级 _stype_to_role 映射后归道（D3 分道预算与 D4-a 假想预算比共用同一映射）。
             _lane_trace: Dict[str, Dict[str, Any]] = {}
             for _a in allocations:

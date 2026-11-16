@@ -569,18 +569,19 @@ class TestRuntimeIntegration(unittest.TestCase):
 
 
 class TestRuntimeAdapters(unittest.TestCase):
-    """回归：归档 SectorContext 的字段名是 code/name/state，不是 sector_code/board_state。
+    """回归：真实归档（v1 → node2.v2 投影）上观察层不得静默归零。
 
-    该错配曾让观察层在真实归档上静默归零；此处直接吃真实归档 JSON 防止漂移。
+    v1 `sector.json` 只保留桶 + lookup，由 `legacy_v1.sector_context_from_v1` 投影为
+    特征行；观察层成员标志按 `lane_hint` + `diagnostics` 取值。
     """
 
     SECTOR_JSON = Path("data/got_daily/20261029/sector.json")
 
     @unittest.skipUnless(SECTOR_JSON.exists(), "缺 20261029 归档，跳过真实上下文回归")
-    def test_archived_context_maps_codes_states_and_buckets(self):
-        from src.got.schemas import SectorContext
+    def test_archived_context_maps_codes_lane_and_buckets(self):
+        from src.got.node2.legacy_v1 import sector_context_from_v1
 
-        ctx = SectorContext.model_validate(
+        ctx = sector_context_from_v1(
             json.loads(self.SECTOR_JSON.read_text(encoding="utf-8"))
         )
         rows = state_rows_from_sector_ctx(ctx)
@@ -588,7 +589,10 @@ class TestRuntimeAdapters(unittest.TestCase):
         self.assertGreater(len(rows), 20)
         self.assertGreater(len(membership), 20)
         by_code = {r["sector_code"]: r for r in rows}
-        self.assertEqual(by_code["880692"]["state"], "ambush")
+        # 880692 在 v1 只进 top_by_score 描述桶（state=ambush 但未进 ambush 输出）
+        # → v2 车道事实是 neutral，且出现在 top_by_strength 诊断清单
+        self.assertEqual(by_code["880692"]["lane_hint"], "neutral")
+        self.assertEqual(by_code["880692"]["state"], "")
         self.assertTrue(membership["880692"]["top"])
         self.assertFalse(membership["880692"].get("ambush"))
 
@@ -596,7 +600,8 @@ class TestRuntimeAdapters(unittest.TestCase):
             "2026-10-29", state_rows=rows, membership=membership
         )
         case = next(o for o in observations if o.board_code == "880692")
-        self.assertEqual(case.state, "ambush")
+        self.assertEqual(case.lane_hint, "neutral")
+        self.assertEqual(case.state, "")
         self.assertTrue(case.in_top_output)
         self.assertFalse(case.in_ambush_output)
         self.assertAlmostEqual(case.strength, 84.4)

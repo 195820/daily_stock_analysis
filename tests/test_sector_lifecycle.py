@@ -22,7 +22,6 @@ from src.got.sector_lifecycle import (
     can_start,
     compute_launch_score,
     dormant_state,
-    get_lifecycle_mode,
     is_trend_broken,
     lifecycle_state_from_prev_trend,
     lifecycle_weight,
@@ -510,23 +509,6 @@ class TestTrendBrokenAndMapping(TestCase):
         self.assertEqual(map_lifecycle_phase(PHASE_MATURE), "mature")
         self.assertEqual(map_lifecycle_phase(PHASE_DECLINE), "mature_exhausted")
         self.assertIsNone(map_lifecycle_phase(PHASE_DORMANT))
-
-
-class TestModeSwitch(TestCase):
-    def test_invalid_mode_falls_back_to_legacy(self):
-        import os
-        from unittest import mock
-
-        for value, expected in (
-            (None, "legacy"), ("legacy", "legacy"), ("enabled", "enabled"),
-            ("ENABLED", "enabled"), ("ab", "legacy"), ("shadow", "legacy"), ("", "legacy"),
-        ):
-            with self.subTest(value=value):
-                env = {} if value is None else {"GOT_NODE2_LIFECYCLE": value}
-                with mock.patch.dict(os.environ, env, clear=False):
-                    if value is None:
-                        os.environ.pop("GOT_NODE2_LIFECYCLE", None)
-                    self.assertEqual(get_lifecycle_mode(), expected)
 
 
 if __name__ == "__main__":

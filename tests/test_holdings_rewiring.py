@@ -451,9 +451,12 @@ def _sector_detail(name: str, strength: float = 66.0, phase: str = "acceleration
     return SectorDetail(
         code="880999",
         name=name,
-        state="neutral",
+        lane_hint="neutral",
         strength_score=strength,
-        lifecycle=LifecycleInfo(phase=phase, days_since_launch=9),
+        lifecycle=LifecycleInfo(
+            phase=phase, days_since_launch=9,
+            continuous_phase="expansion", data_status="ok",
+        ),
     )
 
 
@@ -479,27 +482,28 @@ def test_build_holdings_intel_isolated_from_confirmed():
         assert item.classification == "watch"
     by_name = {i.sector_name: i for i in intel}
     assert by_name["白酒"].lifecycle.phase == "acceleration"
-    assert by_name["白酒"].board_state == "neutral"
+    assert by_name["白酒"].phase == "expansion"
+    assert by_name["白酒"].lane_hint == "neutral"
     assert by_name["银行"].lifecycle is None
     assert by_name["银行"].confidence == 0.3
 
 
-def test_build_holdings_intel_reads_detail_from_bucket():
-    """持仓诉求板块在 Node 2 输出桶里（未 confirmed）时，用真实 detail 带出 lane。"""
+def test_build_holdings_intel_reads_detail_from_features():
+    """持仓诉求板块在 Node 2 特征行里（未 confirmed）时，用真实 detail 带出车道。"""
     from src.got.nodes.aggregator import AggregatorNode
 
     node = AggregatorNode(use_mock=True)
     amb = SectorDetail(
-        code="880777", name="埋伏道", state="neutral",
-        strength_score=52.0, lane="ambush",
+        code="880777", name="埋伏道",
+        strength_score=52.0, lane_hint="ambush",
     )
-    sector = SectorContext(ambush=[amb])
+    sector = SectorContext(features=[amb])
     holdings = HoldingsContext(sector_wishes=["埋伏道"])
 
     intel = node._build_holdings_intel(sector, [], holdings)
     assert len(intel) == 1
-    assert intel[0].lane == "ambush"
-    assert intel[0].board_state == "neutral"
+    assert intel[0].lane_hint == "ambush"
+    assert intel[0].phase is None
 
 
 def test_sector_intel_row_carries_lane_and_entry_role():
@@ -509,10 +513,11 @@ def test_sector_intel_row_carries_lane_and_entry_role():
     node = PortfolioDecisionNode(use_mock=True)
     intel = SectorIntel(
         sector_name="半导体", sector_role="holding",
-        lane="ambush", entry_role="backstop",
+        lane_hint="ambush", phase="launch", entry_role="backstop",
     )
     row = node._sector_intel_row(intel)
-    assert row["lane"] == "ambush"
+    assert row["lane_hint"] == "ambush"
+    assert row["phase"] == "launch"
     assert row["entry_role"] == "backstop"
 
 
@@ -520,14 +525,17 @@ def test_is_sector_confirmed_prefers_lane():
     from src.got.nodes.portfolio_decision import PortfolioDecisionNode
 
     assert PortfolioDecisionNode._is_sector_confirmed(
-        {"sector_role": "holding", "lane": "ambush", "board_state": "neutral"},
+        {"sector_role": "holding", "lane_hint": "ambush"},
     )
     assert not PortfolioDecisionNode._is_sector_confirmed(
-        {"sector_role": "holding", "lane": None, "board_state": "neutral"},
+        {"sector_role": "holding", "lane_hint": None},
     )
-    # legacy / 旧归档回退：无 lane 时仍认 board_state
+    # 无车道时按连续相位回退（launch/expansion/mature 视为可持有）
     assert PortfolioDecisionNode._is_sector_confirmed(
-        {"sector_role": "holding", "board_state": "ambush"},
+        {"sector_role": "holding", "lane_hint": None, "phase": "mature"},
+    )
+    assert not PortfolioDecisionNode._is_sector_confirmed(
+        {"sector_role": "holding", "lane_hint": None, "phase": "decline"},
     )
     assert PortfolioDecisionNode._is_sector_confirmed(
         {"classification": "actionable", "sector_role": "mainline"},

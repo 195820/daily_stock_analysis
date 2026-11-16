@@ -533,7 +533,14 @@ class GOTOrchestrator:
                 f"[GOT] Node 2 板块分析失败（status={sector_ctx.status}），"
                 "无法进行后续聚合与决策，中止执行"
             )
-        logger.info(f"[GOT]   Node 2 完成 — 活跃主线: {len(sector_ctx.active_mainline)}")
+        _lane_counts: dict[str, int] = {}
+        for _f in (sector_ctx.features or []):
+            _key = _f.lane_hint or "neutral"
+            _lane_counts[_key] = _lane_counts.get(_key, 0) + 1
+        logger.info(
+            f"[GOT]   Node 2 完成 — 特征 {len(sector_ctx.features or [])} 个"
+            f"（候选宇宙 {len(sector_ctx.candidate_universe or [])}），车道: {_lane_counts}"
+        )
 
         capital_ctx = await self.capital_node.run(
             market_context=market_ctx,

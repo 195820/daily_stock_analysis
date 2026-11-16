@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from src.got.schemas import (
     AmbushCandidate,
     MainlineGroup,
+    Node2Diagnostics,
     SectorContext,
     SectorDetail,
 )
@@ -35,20 +36,40 @@ def _make_sector(
     exhausted=None,
     strength_lookup=None,
 ):
-    """构造最小 SectorContext 用于测试。"""
+    """构造最小 v2 SectorContext：mainline 组展开为 features，其余按车道标注。
+
+    观察清单（near_miss / top_by_score）落 diagnostics，不再参与候选。
+    """
+    features = []
+    for group in mainline or []:
+        for member in group.members or []:
+            features.append(member)
+    features.extend(ambush or [])
+    features.extend(cooling or [])
+    features.extend(exhausted or [])
     return SectorContext(
-        active_mainline=mainline or [],
-        ambush=ambush or [],
-        cooling_down=cooling or [],
-        near_miss_ambush=near_miss or [],
-        top_by_score=top_by_score or [],
-        exhausted_mainline=exhausted or [],
+        features=features,
+        candidate_universe=sorted(f.code for f in features),
+        diagnostics=Node2Diagnostics(
+            near_miss=[
+                {"code": d.code, "name": d.name, "accumulation_score": 0.25}
+                for d in (near_miss or [])
+            ],
+            top_by_strength=[
+                {"code": d.code, "name": d.name, "strength": d.strength_score}
+                for d in (top_by_score or [])
+            ],
+        ),
         strength_lookup=strength_lookup or {},
     )
 
 
-def _make_detail(name, score=50.0, state="active_mainline"):
-    return SectorDetail(code=f"TEST_{name}", name=name, state=state, strength_score=score)
+def _make_detail(name, score=50.0, lane_hint="mainline", tier_hint="S", frame_group=None):
+    return SectorDetail(
+        code=f"TEST_{name}", name=name, strength_score=score,
+        lane_hint=lane_hint, tier_hint=tier_hint, frame_group=frame_group,
+        indicators={"pos_close": 1.0, "pos_high20": 1.1, "pos_ma20": 1.0},
+    )
 
 
 class TestCollectSectorCandidates(unittest.TestCase):
@@ -61,8 +82,8 @@ class TestCollectSectorCandidates(unittest.TestCase):
 
     def test_mainline_group_and_members(self):
         """主线组名 + 成员展开，member_to_group 正确。"""
-        member_a = _make_detail("AI软件", 90.0)
-        member_b = _make_detail("AIGC", 80.0)
+        member_a = _make_detail("AI软件", 90.0, tier_hint="A", frame_group="AI产业链")
+        member_b = _make_detail("AIGC", 80.0, tier_hint="B", frame_group="AI产业链")
         group = MainlineGroup(
             group_name="AI软件",
             group_score=90.0,
@@ -75,7 +96,7 @@ class TestCollectSectorCandidates(unittest.TestCase):
         candidates, member_to_group = self.node._collect_sector_candidates(sector)
 
         names = [c[0] for c in candidates]
-        # 组名 + AIGC 成员（AI软件 已作为组名入候选，成员展开时去重）
+        # 组锚点（最强成员 "AI软件"）+ AIGC 成员
         self.assertIn("AI软件", names)
         self.assertIn("AIGC", names)
         self.assertEqual(len(candidates), 2)
@@ -88,8 +109,8 @@ class TestCollectSectorCandidates(unittest.TestCase):
 
     def test_mainline_best_member_as_group_representative(self):
         """组名候选的 detail 是最强成员。"""
-        member_weak = _make_detail("消费A", 40.0)
-        member_strong = _make_detail("消费B", 85.0)
+        member_weak = _make_detail("消费A", 40.0, tier_hint="B", frame_group="消费")
+        member_strong = _make_detail("消费B", 85.0, tier_hint="B", frame_group="消费")
         group = MainlineGroup(
             group_name="消费A",
             group_score=85.0,
@@ -101,8 +122,8 @@ class TestCollectSectorCandidates(unittest.TestCase):
 
         candidates, _ = self.node._collect_sector_candidates(sector)
 
-        # 组名 "消费A" 的 detail 应该是最强成员（消费B）
-        group_candidate = [c for c in candidates if c[0] == "消费A"][0]
+        # v2 组锚点 = 最强成员本身（v1 的独立组名已取消）
+        group_candidate = [c for c in candidates if c[0] == "消费B"][0]
         self.assertEqual(group_candidate[1].name, "消费B")
         self.assertEqual(group_candidate[1].strength_score, 85.0)
 
@@ -110,7 +131,7 @@ class TestCollectSectorCandidates(unittest.TestCase):
 
     def test_ambush_sectors(self):
         """埋伏板块独立收集。"""
-        ambush_detail = _make_detail("量子计算", 35.0, state="ambush")
+        ambush_detail = _make_detail("量子计算", 35.0, lane_hint="ambush")
         sector = _make_sector(ambush=[ambush_detail])
 
         candidates, member_to_group = self.node._collect_sector_candidates(sector)
@@ -124,7 +145,7 @@ class TestCollectSectorCandidates(unittest.TestCase):
 
     def test_cooling_down_sectors(self):
         """降温板块独立收集。"""
-        cooling_detail = _make_detail("旅游", 70.0, state="high_position_cooling")
+        cooling_detail = _make_detail("旅游", 70.0, lane_hint="cooling")
         sector = _make_sector(cooling=[cooling_detail])
 
         candidates, _ = self.node._collect_sector_candidates(sector)
@@ -137,9 +158,9 @@ class TestCollectSectorCandidates(unittest.TestCase):
     # ── 4. 池外补入 ──
 
     def test_pool_fallback_sector_with_node2_detail(self):
-        """池外补入板块命中 Node 2 的 near_miss_ambush。"""
-        near_miss_detail = _make_detail("储能", 45.0, state="ambush")
-        sector = _make_sector(near_miss=[near_miss_detail])
+        """池外补入板块命中 Node 2 特征行（ambush 车道）。"""
+        near_miss_detail = _make_detail("储能", 45.0, lane_hint="ambush")
+        sector = _make_sector(ambush=[near_miss_detail])
         pool = [AmbushCandidate(sector_name="储能", sector_code="T_储能", catalyst_score=1.2, category_tag="drift")]
 
         candidates, _ = self.node._collect_sector_candidates(sector, ambush_pool=pool)
@@ -147,7 +168,7 @@ class TestCollectSectorCandidates(unittest.TestCase):
         self.assertEqual(len(candidates), 1)
         self.assertEqual(candidates[0][0], "储能")
         self.assertEqual(candidates[0][2]["role"], "ambush")
-        # detail 来自 near_miss_ambush
+        # detail 来自 Node 2 特征行
         self.assertIsNotNone(candidates[0][1])
 
     def test_pool_fallback_sector_with_strength_lookup(self):
@@ -186,7 +207,7 @@ class TestCollectSectorCandidates(unittest.TestCase):
             mainline_quality="strong",
             members=[mainline_detail],
         )
-        ambush_detail = _make_detail("机器人", 55.0, state="ambush")
+        ambush_detail = _make_detail("机器人", 55.0, lane_hint="ambush")
         sector = _make_sector(mainline=[group], ambush=[ambush_detail])
 
         candidates, _ = self.node._collect_sector_candidates(sector)
@@ -199,7 +220,7 @@ class TestCollectSectorCandidates(unittest.TestCase):
 
     def test_dedup_pool_vs_node2(self):
         """池外补入板块已在 Node 2 ambush 名单时不重复。"""
-        ambush_detail = _make_detail("光伏", 40.0, state="ambush")
+        ambush_detail = _make_detail("光伏", 40.0, lane_hint="ambush")
         sector = _make_sector(ambush=[ambush_detail])
         pool = [AmbushCandidate(sector_name="光伏", sector_code="T_光伏", catalyst_score=1.0, category_tag="drift")]
 
@@ -221,7 +242,7 @@ class TestCollectSectorCandidates(unittest.TestCase):
 
     def test_empty_pool_ignored(self):
         """ambush_pool=None 与 ambush_pool=[] 等价。"""
-        ambush_detail = _make_detail("风电", 38.0, state="ambush")
+        ambush_detail = _make_detail("风电", 38.0, lane_hint="ambush")
         sector = _make_sector(ambush=[ambush_detail])
 
         c1, _ = self.node._collect_sector_candidates(sector, ambush_pool=None)
@@ -244,9 +265,9 @@ class TestCollectSectorCandidates(unittest.TestCase):
             members=[ml_member],
         )
         # 埋伏
-        ambush_d = _make_detail("光刻机", 42.0, state="ambush")
+        ambush_d = _make_detail("光刻机", 42.0, lane_hint="ambush")
         # 降温
-        cool_d = _make_detail("旅游", 70.0, state="high_position_cooling")
+        cool_d = _make_detail("旅游", 70.0, lane_hint="cooling")
         # 池外
         sector = _make_sector(
             mainline=[group],

@@ -51,7 +51,8 @@ def _regime_inputs(
 
     sector = MagicMock()
     sector.market_direction = market_direction
-    sector.active_mainline = []
+    sector.features = []
+    sector.candidate_universe = []
 
     capital = MagicMock()
     capital.institutional_score = institutional
@@ -185,12 +186,7 @@ def _make_sentiment():
 
 def _make_sector_ctx():
     from src.got.schemas import SectorContext
-    return SectorContext(
-        active_mainline=[],
-        ambush=[],
-        near_miss_ambush=[],
-        strength_lookup={},
-    )
+    return SectorContext(strength_lookup={})
 
 
 def _make_unified():

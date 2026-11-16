@@ -1,6 +1,6 @@
 # GOT 全链路流程图（代码实证版）
 
-> **口径**：2026-10-28 直读 `src/got/` + `src/services/` 代码；`docs/got/architecture.md` 正文为 0831 快照，本文以**代码**为准，二者冲突处在 §13 单列。
+> **口径**：2026-11-16 复核 `src/got/` + `src/services/` 代码（Node 2 node2.v2 / 连续相位 / 选股 lane_hint 已同步）；`docs/got/architecture.md` 正文为 0831 快照，本文以**代码**为准，二者冲突处在 §13 单列。
 > **入口**：`python main.py --got`（生产）；`--got-replay` 只跑回放变体，不产生持久化副作用。
 > **读图**：实线=数据流；虚线=旁挂/持仓供数；方框=节点；圆柱=持久化。
 
@@ -144,17 +144,19 @@ flowchart TD
 
 ## 4. Node 2 板块
 
-**输入**：`MarketContext`（`attack_power` 约束主线数量、`today_change` 弱市判断）；板块 K 线、注册表、THS 热榜。
-**输出**：`SectorContext`。
+**输入**：`MarketContext`（`today_change` 弱市判断）；板块 K 线、注册表、THS 热榜；可选 `HoldingsContext`。
+**输出**：`SectorContext`（`schema_version="node2.v2"`；实现 `src/got/node2/`，`nodes/sector_analysis.py` 仅 re-export）。
 
 ### 4.1 数据结构
 
 | 模型 | 关键字段 |
 |---|---|
-| `SectorContext` | `active_mainline[]`, `exhausted_mainline[]`, `ambush[]`, `near_miss_ambush[]`, `defensive_rotation[]`, `cooling_down[]`, `top_by_score[]`, `industry_top[]`, `theme_families[]`, `market_direction`, `strength_lookup{}`, `overheat_lookup{}`, `crowded_families[]`, `frame_group_lookup{}`, `ths_hot_sectors{}`, `holdings_sectors[]`, `holdings_coverage`, `confidence_level`, `status` |
-| `SectorDetail` | `code`, `name`, `state`, `strength_score(0..100)`, `indicators{}`, `lifecycle{phase,days_since_launch}`, `tier`, `mainline_quality`, `mainline_days`, `wave_days`, `strength_trajectory[]`, `rrg{rs_ratio,rs_momentum,quadrant}`, `overheat_severity`, `momentum_state`, `rs_mom_decay_2d`, `exit_pressure_days`, `near_miss_conditions[]`, `break_signals{}` |
-| `MainlineGroup` | `group_name`, `group_score`, `tier`, `mainline_quality`, `members[]` |
+| `SectorContext` | `schema_version`="node2.v2", `features[]`, `candidate_universe[]`, `diagnostics{launch_watch,accumulation_watch,near_miss,top_by_strength,phase_data_quality,degradation_notes}`, `phase_lookup{}`, `industry_top[]`, `theme_families[]`, `market_direction`, `strength_lookup{}`, `holdings_sectors[]`, `holdings_coverage`, `confidence_level`, `status`, `data_quality` |
+| `SectorDetail` | `code`, `name`, `strength_score(0..100)`, `indicators{}`, `lifecycle{phase,continuous_phase,anchor_date,phase_age,time_weight,data_status,...}`, `risk(normal/cooling/exhausted/defensive)`, `lane_hint(mainline/launch/ambush/cooling/exhausted/defensive/neutral)`, `tier_hint(S/A/B)`, `is_defensive`, `today_change`, `strength_trajectory[]`, `rrg{rs_ratio,rs_momentum,quadrant}`, `overheat_severity`, `momentum_state`, `rs_mom_decay_2d`, `break_signals{}` |
+| `MainlineGroup` | Node 6 产物：`group_name`, `group_score`, `tier`, `mainline_quality`, `members[]` |
 | `ThemeFamily` | `family_name`, `family_score`, `family_resonance`, `theme_status`, `member_boards[]`, `mixed_driver` |
+
+> v1 十个硬桶（`active_mainline`/`ambush`/`cooling_down`/…）与 `SectorDetail.state/lane/tier` 已删除；历史 `sector.json` 由 `node2/legacy_v1.py` 只读投影。
 
 ### 4.2 强度评分（4 维截面百分位）
 
@@ -165,40 +167,36 @@ flowchart TD
 | 相对强度 | .25 | 20 日涨幅 |
 | 宽度健康 | .20 | 上涨家数 / 总家数 |
 
-`strength = Σ(百分位 × 权重) × 100`。THS 热度加成：热度 ≥100k +5；≥60k +3；>0 +1；上限 100（`sector_analysis.py:1538`）。
+`strength = Σ(百分位 × 权重) × 100`（`node2/features.py::_calc_strength_score`）。THS 热度加成：热度 ≥100k +5；≥60k +3；>0 +1；上限 100（`node2/engine.py`）。**未过前向收益闸门**：全宇宙回测 5/10/20 日方向为负（见 `verification.md` 2026-11-16 条）。
 
-RRG：`rs_ratio` / `rs_momentum` 各做 3 日 EMA（α=.5）；象限阈值 .5/.5（`sector_analysis.py:1861`）。
+RRG：`rs_ratio` / `rs_momentum` 各做 3 日 EMA（α=.5）；象限阈值 .5/.5（`node2/features.py::_compute_rrg`）。
 
-### 4.3 状态机（RRG 驱动，Markov 规则版）
+### 4.3 连续行情相位状态机（`sector_lifecycle.py`）
 
-| 场景 | 规则 | 出处 |
+| 相位 | 年龄 | 时间权重 |
 |---|---|---|
-| 冷启动/neutral 入主线 | S/A：`score>60`；B：`score≥80`；且未破位、quadrant=leading | `sector_analysis.py:2500` |
-| 破位 | 5日涨幅≤0 或 跌破 MA20 或（过热 exhausted 且 20 日高位<.60）或 单日分跌≥20 | 同上 |
-| HI2 硬触发 | 单日 >8% + leading + score>70 → 当日进主线 | 同上 |
-| 单日暴跌 | < -4% 且趋势破坏 → 当日 exhausted；仅暴跌 → cooling | 同上 |
-| 退出压力 | score<50 +1/日；T-0 < -3% +2；< -1.5% +1 | `sector_analysis.py:2654` |
-| 驱逐容忍 | S/A 3 日；B 1 日 | `sector_analysis.py:2530` |
-| 降温修复 | leading/improving + score>55 + 5日涨幅>0 + dwell≥2 | 同上 |
-| 降温熄灭 | score<45 → neutral | 同上 |
-| 衰竭修复 | leading + score>60 + 当日涨 + dwell≥2 | 同上 |
-| 衰竭熄灭 | 崩≥20 / score<50 / 破位，且 dwell≥3 → neutral | 同上 |
-| 埋伏飞刀驱逐 | `rs_momentum<.2` 且 `score<25` → neutral | 同上 |
-| 埋伏上位 | 不再满足埋伏 + leading + score>60 + dwell≥1 | 同上 |
+| `dormant` | 未开段 | 1.00 |
+| `launch` | 1–3 日 | 1.00 |
+| `expansion` | 4–10 日 | `1.00−.02×(age−4)` |
+| `mature` | ≥11 日 | `max(.50, .85−.03×(age−11))` |
+| `decline` | 硬破位或连续 3 弱观测 | .50 |
 
-生命周期：`leading→acceleration`，`improving→launch`，`weakening→mature`，`lagging→late_stage`（`sector_analysis.py:3290`）。
+- 启动 **P1**：`above_ma20 ∧ high20_dist∈[−10%,−5%] ∧ r5∈[2%,5%] ∧ vol20_pct≥.70`；BH-FDR 未存活，只作结构供给/回调兜底。
+- 锚点跨旧 state 继承；RRG 单日变化只改风险状态；decline 后 ≥2 观测日才可重启。
+- `phase` 适配：`expansion→acceleration`、`decline→mature_exhausted`、`dormant→None`。
+- `derive_labels` 把 route_state 映射成 `risk`/`lane_hint`/`tier_hint`；**不产列表/桶**。`GOT_NODE2_LIFECYCLE` 已退役（2026-11-16）。
 
-### 4.4 主线分级与数量
+### 4.4 主线分级与数量（标注；分组在 Node 6）
 
 | 项 | 规则 |
 |---|---|
 | tier 加分 | 国家级政策链 +3；非“其他”家族 +1；换手百分位 >.6 +2、>.4 +1；动量&相对强度均 >.6 +1 |
-| tier | S≥5，A≥3，B<3 |
-| 主线数量 | attack_power：<.15→1；<.30→2；<.50→3；<.70→4；≥.70→5 |
-| 独立行情豁免 | 组分数≥90 且 S/A 成员≥2；最多 2 组 |
-| 组内成员裁剪 | 保留组内高分成员；成员不参与 TOP-N 名额竞争 |
+| tier | S≥5，A≥3，B<3 → `tier_hint` |
+| 分组 | Node 6 `_build_groups_from_features`：`lane_hint∈{mainline,launch}`，按 `frame_group`，`group_score=max(strength×time_weight)`，每家族 ≤3 成员 |
+| 主线数量 | attack_power：<.15→1；<.30→2；<.50→3；<.70→4；≥.70→5（Node 6 裁剪） |
+| 独立行情豁免 | 组分数≥90 且 S/A 成员≥2；最多 2 组（Node 6 常量，原值搬移） |
 
-### 4.5 埋伏（6 维评分）
+### 4.5 低位吸筹（6 维，只作特征）
 
 | 维度 | 权重 | 规则 |
 |---|---|---|
@@ -209,8 +207,8 @@ RRG：`rs_ratio` / `rs_momentum` 各做 3 日 EMA（α=.5）；象限阈值 .5/.
 | 量价位置 | .15 | `(1-60日价格位置)×min(2,量比)/2` |
 | 强度上限 | .10 | ≥80 零分；`1-score/80` |
 
-修正：冷启动 `len(轨迹)/5` 线性渐入；近 3 日跌幅每 1% 总分 ×.9，下限 .3；连续递减 3/4/5 天 ×.8/.6/.4。
-入选：Track1 最多 16；Track2 最多 8，分数下限 .30；近失下限 = .30×.7=.21。布尔版 `_check_ambush` 还要求近 3 日不跌 + 量能≥MA20 或 3 日均量抬升 + 结构分≥.5。
+修正：冷启动 `len(轨迹)/5`；近 3 日跌幅每 1% ×.9（下限 .3）；连续递减 3/4/5 天 ×.8/.6/.4。
+输出：`indicators["accumulation_score"]`；≥.30 且 dormant → `lane_hint=ambush`；近失 `.21≤分<.30` 落 `diagnostics.near_miss`；Top16 落 `accumulation_watch`。**不截断候选**，Node 6 埋伏通道与选股 G-A 闸门另行过滤。
 
 ### 4.6 过热（9 维，severity 0–1）
 
@@ -225,7 +223,7 @@ RRG：`rs_ratio` / `rs_momentum` 各做 3 日 EMA（α=.5）；象限阈值 .5/.
 `severity>.5` → exhausted；`.3–.5` → warning；`<.3` → normal。D1–D6 需价格距 60 日高点 ≤10%。
 家族拥挤：同一 `frame_group` 内 ≥3 个板块 `severity>.3`。
 
-**LLM**：1 次，temp .3，max_tokens 400，仅总结。
+**LLM**：0 次（2026-10-30 语义运行时收敛后 Node 2 不再调用 LLM；`reasoning` 为规则文案）。
 
 ---
 
@@ -461,11 +459,11 @@ flowchart TD
 
 | 阶段 | 规则 | 数值 |
 |---|---|---|
-| Universe | 主线组展开成员 + 埋伏板块；排除 Node 2 “兜底填充”板块；问财按板块取成分股 | 主线 DDE ≥.5%（返回不足时放松至 .3%）；埋伏近 5 日 DDE 合计 >0；按 code 去重 |
+| Universe | `features` 中 `lane_hint∈{mainline,launch,ambush}` ∩ `candidate_universe` ∩ Phase 2 `actionable_names`；`sector_type` 直接取 `lane_hint`；问财按板块取成分股 | 主线道 DDE ≥.5%（返回不足时放松至 .3%）；埋伏近 5 日 DDE 合计 >0；按 code 去重 |
 | 分道 | `GOT_AMBUSH_SPLIT_ENABLED=1` | 埋伏票走 G-A0~A4，不进主线 R1–R4 |
 | R0 | 剔除涨停/接近涨停 | — |
 | R0b | 涨幅 ≥8% 软过滤；池 <5 时按涨幅从低放回 | 8.0% / 5 |
-| R1 | 排除 `exhausted_mainline` + 板块过热 >.5；池 <5 放回 | .5 / 5 |
+| R1 | 排除 `lane_hint=exhausted` + 板块过热 >.5；池 <5 放回 | .5 / 5 |
 | R1.5 | 4 个死区，≥2 命中即排除 | 3d 0–2%；5d -2–2%；12d 0–10%；15d 0–10% |
 | R2 | 资金评分 Top20；Tier A 主线（强度≥90）每板块补 1 只 | 20 / 90 / 补回 ≤5 |
 | R3 | 波段技术 Top15 | 15 |
@@ -563,7 +561,7 @@ T1-H 惩罚：exit severity .4、reduce .2；`1 - severity×confidence`，下限
 
 | 存储 | 写入方 | 内容 |
 |---|---|---|
-| `node2_sector_trends` | Node 2 | 6 态状态机、RRG EMA、wave、强度轨迹 |
+| `node2_sector_trends` | Node 2 | `lane_hint`、连续相位列、RRG EMA、wave、强度/动量轨迹（`state` 停写） |
 | `node4_events` | Node 4 | 事件生命周期（7 日归档） |
 | `node4_raw_news` | Node 4 | 原始新闻、Jaccard 去重、跨日发酵 |
 | `catalyst_events` | 催化日历 | 14 日窗口事件（UPSERT） |
@@ -613,4 +611,4 @@ T1-H 惩罚：exit severity .4、reduce .2；`1 - severity×confidence`，下限
 5. **新闻合并权重为 40/35/25**（来源/时效/跨源计数），不是架构文档的 30/25/20/25；热度项已于 2026-10-22 删除。
 6. **催化双档**：评分/排序/确定性提升/P5/提名事件/防买顶用 .70；埋伏准入 + 蓄水池升格用 .60；LLM 提名置信度另设 .60。
 7. **Phase 2 分道预算已生效**：`GOT_LANE_BUDGET_ENABLED=1` 为缺省，不是影子；Step 1.5 超限减仓仍是影子。
-8. **Node 2 tier 家族项为 +1**（代码），架构文档写 +2；S/A/B 阈值不变。
+8. ~~**Node 2 tier 家族项为 +1**（代码），架构文档写 +2~~：2026-11-16 已同批对齐（架构文档 §3.10 与本文均为 +1）。

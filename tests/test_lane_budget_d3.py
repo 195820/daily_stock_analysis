@@ -96,8 +96,8 @@ def _run(node: PortfolioDecisionNode, candidates, unified, enabled: str):
 
 def test_mixed_lane_budget_is_fully_deployed(node: PortfolioDecisionNode) -> None:
     candidates = [
-        _candidate("600001", MAINLINE_SECTOR, "active_mainline", 80.0),
-        _candidate("600002", MAINLINE_SECTOR, "active_mainline", 79.0),
+        _candidate("600001", MAINLINE_SECTOR, "mainline", 80.0),
+        _candidate("600002", MAINLINE_SECTOR, "mainline", 79.0),
         _candidate("600003", AMBUSH_SECTOR, "ambush", 78.0),
     ]
     unified = _unified({MAINLINE_SECTOR: "mainline", AMBUSH_SECTOR: "ambush"})
@@ -143,7 +143,7 @@ def test_pure_ambush_lane_gets_equal_share(node: PortfolioDecisionNode) -> None:
 
 def test_pure_mainline_lane_matches_equal_split(node: PortfolioDecisionNode) -> None:
     candidates = [
-        _candidate(f"60001{i}", MAINLINE_SECTOR, "active_mainline", 80.0 - i)
+        _candidate(f"60001{i}", MAINLINE_SECTOR, "mainline", 80.0 - i)
         for i in range(1, 4)
     ]
     unified = _unified({MAINLINE_SECTOR: "mainline"})
@@ -159,8 +159,8 @@ def test_pure_mainline_lane_matches_equal_split(node: PortfolioDecisionNode) -> 
 def test_kill_switch_restores_role_multiplier_path(node: PortfolioDecisionNode) -> None:
     """GOT_LANE_BUDGET_ENABLED=0 → 等分×ROLE_MULTIPLIER：2 主线 + 1 埋伏 = 0.85×B"""
     candidates = [
-        _candidate("600001", MAINLINE_SECTOR, "active_mainline", 80.0),
-        _candidate("600002", MAINLINE_SECTOR, "active_mainline", 79.0),
+        _candidate("600001", MAINLINE_SECTOR, "mainline", 80.0),
+        _candidate("600002", MAINLINE_SECTOR, "mainline", 79.0),
         _candidate("600003", AMBUSH_SECTOR, "ambush", 78.0),
     ]
     unified = _unified({MAINLINE_SECTOR: "mainline", AMBUSH_SECTOR: "ambush"})
@@ -194,8 +194,8 @@ def test_unverified_sector_keeps_conservative_unknown_lane(
 ) -> None:
     """sector_name 为空（板块身份未验证）→ lane 落 unknown（0.55），不吃 D3 道权重"""
     candidates = [
-        _candidate("600001", MAINLINE_SECTOR, "active_mainline", 80.0),
-        _candidate("600004", None, "active_mainline", 79.0),
+        _candidate("600001", MAINLINE_SECTOR, "mainline", 80.0),
+        _candidate("600004", None, "mainline", 79.0),
     ]
     unified = _unified({MAINLINE_SECTOR: "mainline"})
 
@@ -227,21 +227,23 @@ def test_switch_defaults_are_on() -> None:
 
 
 def test_stype_to_role_mapping() -> None:
-    assert _stype_to_role("active_mainline") == "mainline"
+    # v2：screener 词表 = Node 2 lane_hint（mainline/launch 同属主线道）
+    assert _stype_to_role("mainline") == "mainline"
+    assert _stype_to_role("launch") == "mainline"
     assert _stype_to_role("ambush") == "ambush"
+    # 身份缺失 / 未登记词表 → unknown（保守档，不白拿主线权重）
     assert _stype_to_role("") == "unknown"
     assert _stype_to_role("thesis_relay") == "unknown"
-    # 裸 mainline = schema 缺省值（sector_type 未被 passthrough 填充）→ 身份缺失，按 miss 处理
-    assert _stype_to_role("mainline") == "unknown"
+    assert _stype_to_role("active_mainline") == "unknown"
 
 
 def test_default_sector_type_is_conservative_unknown_lane(
     node: PortfolioDecisionNode,
 ) -> None:
-    """sector_type 缺失（落 schema 缺省 'mainline'）的票不享主线道权重 → unknown 0.55"""
+    """sector_type 缺失（schema 缺省 ""）的票不享主线道权重 → unknown 0.55"""
     candidates = [
-        _candidate("600001", MAINLINE_SECTOR, "active_mainline", 80.0),
-        _candidate("600005", MAINLINE_SECTOR, "mainline", 79.0),   # schema 缺省值
+        _candidate("600001", MAINLINE_SECTOR, "mainline", 80.0),
+        _candidate("600005", MAINLINE_SECTOR, "", 79.0),   # schema 缺省值 = 身份缺失
     ]
 
     alloc = _run(node, candidates, _unified({MAINLINE_SECTOR: "mainline"}), "1")

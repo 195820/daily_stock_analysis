@@ -297,7 +297,7 @@ def test_node2_wiring_is_guarded():
     import re
 
     src = (pathlib.Path(__file__).resolve().parents[1]
-           / "src" / "got" / "nodes" / "sector_analysis.py").read_text(encoding="utf-8")
+           / "src" / "got" / "node2" / "engine.py").read_text(encoding="utf-8")
     assert 'os.getenv("GOT_FAMILY_EMBED_FALLBACK"' not in src   # 模式只由 family_embed 读一次
     assert "family_embed.resolve_family_overrides" in src
     assert "result.family_embed_shadow" in src

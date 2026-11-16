@@ -3,7 +3,9 @@
 > GOT（多节点决策系统）相关文档的唯一入口。目录三区：**现行清单**（本目录顶层）、**待实施计划**（`plans/`）、**历史归档**（`archive/`）。
 > 架构现状的权威描述在 [`architecture.md`](architecture.md)（原仓库根 `agent_cot_design.md`，2026-09-17 移入）。
 >
-> **2026-11-02 顶层构成**：四份清单类文档（README / backlog / verification / architecture）＋流程图 [`flowchart.md`](flowchart.md)。2026-10-10 已完结的过程稿（0922 审计、0926 决策简报、cp12 系列×3、cp13 系列×3）**已全部移入** [`archive/`](archive/)；原唯一「待拍板简报」`decision_brief_openc3_20260928.md` 已于 2026-11-02 移入 `archive/`（文首更正头 + backlog §3.3 ② 已拍板，「待拍板」状态结束）。
+> **2026-11-16 构成**：顶层四份清单（README / backlog / verification / architecture）+ 流程图；仓库根目录再次清零 GOT 稿（只剩 `README.md`/`CLAUDE.md`/`SKILL.md`），2026-11-04～11-16 的 8 份主题/Node 2 分析稿已移入 `plans/`（清单见下方「2026-11 主题/Node 2 分析稿」）。
+>
+> **2026-11-02 历史记录**：顶层构成曾为四份清单类文档（README / backlog / verification / architecture）＋流程图 [`flowchart.md`](flowchart.md)。2026-10-10 已完结的过程稿（0922 审计、0926 决策简报、cp12 系列×3、cp13 系列×3）**已全部移入** [`archive/`](archive/)；原唯一「待拍板简报」`decision_brief_openc3_20260928.md` 已于 2026-11-02 移入 `archive/`（文首更正头 + backlog §3.3 ② 已拍板，「待拍板」状态结束）。
 
 ## 现行清单（持续更新）
 
@@ -36,10 +38,22 @@
 | 11 | [`plans/regime与数据流断路_文献对照分析_20261011.md`](plans/regime%E4%B8%8E%E6%95%B0%E6%8D%AE%E6%B5%81%E6%96%AD%E8%B7%AF_%E6%96%87%E7%8C%AE%E5%AF%B9%E7%85%A7%E5%88%86%E6%9E%90_20261011.md) — 两大高智力问题文献对照（分析一 regime 钉死豁免键重设计；分析二数据流断路接线）；**2026-10-14 治理轮自仓库根 untracked 移入**（原名 `GOT_问题分析_PLAN.md`） | **分析稿（现行，零生产代码）**；分析二之 `confidence_multiplier` 接线建议已被 10-14 §1.J 裁决**覆盖为删除（已实施）** | 供 backlog §7 **#14** 拍板；#16 与 #14 串联、#15 可独立出后续分析稿 |
 | 12 | [`plans/埋伏道误判复盘_002009天奇_20261029.md`](plans/%E5%9F%8B%E4%BC%8F%E9%81%93%E8%AF%AF%E5%88%A4%E5%A4%8D%E7%9B%98_002009%E5%A4%A9%E5%A5%87_20261029.md) — 1028 建仓 / 1029 未止损全链复盘（叙事身份错位、板块流污染、G-A4 无个股排序、ambush 缺评、硬止损优先级最低）；**§8 补 Node 2 盲区**（组名隐藏成员、HI1 刀锋、商业航天龙头 vs 指数背离、D7/D9 映射不全：仅前 300、逐日排序、缺失无标记）；**§9 B+C 设计**（T1 评分+催化 / T2 单评分 / T3 单催化分层准入；催化源扩到原始新闻检索、潜在事件池、跨日发酵；未实施）；**§10 催化剂重复身份**（全球事件板块扇出 vs 叙事同源跨日重复；logical_event_key + occurrence 拆分、展示聚合分级，未实施）；**§11 叙事层 Agent 化**（概念身份 + 个股涨跌归因两个窄任务；规则保留硬闸门/仓位/止损；**2026-10-30 已落码**）；**§12 自迭代审计 Agent 化**（收集→异常分诊→取证→grilling→报告→校验；只读草稿、人工裁决；**2026-10-30 已落码**） | **分析稿，未批准实施**（§4/§9/§10 零生产代码；§11/§12 已落码，判据见 [`verification.md`](verification.md) 2026-11-02 节；6 条 P0 + 8 条 P1 + 4 条 P2 + N-1～N-6） | 修法按层排序待负责人裁决；P0-1/P0-2/P0-3 为数据与闸门层前置 |
 | 13 | [`plans/待办核验清单_20261102.md`](plans/待办核验清单_20261102.md) — 文档×代码×生产归档交叉核验（D3 阻塞项关闭、3b/4b 各 11 日、jump penalty 不达标、H1/H2/H3 三日读数、10-30 生产旧码） | **现行核验快照（非计划）**：只做事实对账，不替代 `backlog.md` / `verification.md` 的判据；下一生产跑后需复验 V-1/V-3/V-9 | 排期前先读本文「已核验闭环」与「文档订正」两节，避免按旧账重复开工 |
-
 | 14 | [`plans/P4_pre_registration_20261105.md`](plans/P4_pre_registration_20261105.md) — P4 样本外验收预注册（冻结基线 digest/成本/快照/四臂/判定与停止条件） | **协议冻结、未执行**（2026-11-05）：判定器自检 `insufficient_sample`（闭合 5<100）；A3/A4 未产出 | 生产 `GOT_THEME_LEDGER=shadow` ≥20 日 → P2-b-3/P3-b → 新增日期达 60 日/100 笔后一次性执行 |
+| 15 | **Node 2 连续行情相位（P2 前置底座）** — 五相位 `dormant/launch/expansion/mature/decline` + 锚点继承 + launch（P1 回调兜底）走主线 + 时间权重只在 Node 6 composite 计一次 | **已被 #16 取代（2026-11-16）**：相位机保留为唯一运行时；`GOT_NODE2_LIFECYCLE` 开关、legacy 状态机与旧 `state` 路由全部删除，回滚键不再存在。历史验收见 `tests/test_sector_lifecycle.py` / `test_node2_lifecycle_routing.py` 与 `verification.md` 2026-11-05/11-10 条 | 无需再排期；旧 P2 的 E16/强 leading/setup/组合预算按 #16 重跑 baseline |
+| 16 | **Node 2 v2 契约（特征/高召回/标签/诊断）** — `SectorContext{features, candidate_universe, diagnostics}`；Node 6 同批改读 `_pre_rank_features` + `_build_groups_from_features`；选股 `sector_type` 改 `lane_hint` | **代码已落、未部署切换（2026-11-16）**：本地工作区完成 v2 代码与 legacy 删除；全宇宙回测 `universe` top3 超额 −0.33%（CI95 [−1.11%, +0.44%]），日 rank IC −0.075（CI95 [−0.153, −0.001]）→ 定位为「强度因子 5 日反向」，准入门槛未过，停在因子校准（见 [`verification.md`](verification.md) 2026-11-16 条） | 校准改前向窗口/因子符号，再跑 `scripts/backtest_node2_v2_universe.py`；闸门=CI 下界 > 0；未过闸门前不提交/不同步 ECS |
 
-| 15 | **Node 2 连续行情相位（P2 前置底座）** — `GOT_NODE2_LIFECYCLE=legacy|enabled`：`launch/expansion/mature/decline` 相位 + 锚点跨旧 state 继承 + launch（P1 回调兜底）映射 `active_mainline`（`entry_role=backstop`），ambush 回归 6 维评分（`accumulation_score` 回落） + 时间权重只在 Node 6 composite 计一次；低位吸筹改由 ambush 6 维消费 | **已切换（2026-11-05，registry=enabled，无 shadow 态）**：`tests/test_sector_lifecycle.py`(29) + `tests/test_node2_lifecycle_routing.py`(22) + legacy 改码前后零差异；08-03 缓存重建硬验收 880710 相位通过（2026-11-10 起 launch 不再路由 ambush，TopN 偏离作废）；离线 A/B（2026-09-02~11-03，33 个完整输入日）全过：路由有相位 / P1 回主线 / ambush 6 维可回放 / hard_break→exhausted；本机 `.env` 已置 enabled，生产 ECS 需同加一行；回滚=改回 `legacy` | 旧 P2 的 E16/强 leading/setup/组合预算须在本底座 enabled 后重跑 baseline
+### 2026-11 主题/Node 2 分析稿（`plans/`，非计划；2026-11-16 自仓库根移入）
+
+| 文档 | 性质 / 当前结论 |
+| --- | --- |
+| [`plans/GOT主题驱动全链路_汇总_20261109.md`](plans/GOT主题驱动全链路_汇总_20261109.md) | **汇总入口（现行）**：六份散稿合并；§7 Node 2 相位机已加 v2 退役注记。问题定位=主题早期缺少独立观察/当日复评链；Node 2 定位为路由层，不是 alpha 来源 |
+| [`plans/GOT早期主题漏点_独立波次归因_20261104.md`](plans/GOT早期主题漏点_独立波次归因_20261104.md) | 诊断记录：机器人/短剧逐日归因与裁决边界 |
+| [`plans/GOT早期主题漏点_最终诊断摘要_20261104.md`](plans/GOT早期主题漏点_最终诊断摘要_20261104.md) | 诊断摘要（不维护第二份全文） |
+| [`plans/GOT_FRONTEND_ANALYSIS_20261104.md`](plans/GOT_FRONTEND_ANALYSIS_20261104.md) | 四组验证 + 补充回测数据与结论（分析稿） |
+| [`plans/主题账本设计_20261105.md`](plans/主题账本设计_20261105.md) | 账本设计提案；2026-11-16 注记：`state` 停写、改读 `lane_hint` |
+| [`plans/主题账本验证报告_20261105.md`](plans/主题账本验证报告_20261105.md) | 只读回测；`active` 无 edge，账本对 state 桶无增量 alpha |
+| [`plans/主题驱动全链路收益改进实施稿_20261105.md`](plans/主题驱动全链路收益改进实施稿_20261105.md) | P0/P1/P2-a/P2-b-1/P2-b-2/P3-a 已实施；P2-b-3/P3-b 未开始；**无收益改善结论** |
+| [`plans/GOT_NODE2_FACTOR_AUDIT_20261116.md`](plans/GOT_NODE2_FACTOR_AUDIT_20261116.md) | Node 2 四维强度因子只读审计：权重从未标定；5/10/20 日方向为负 → v2 cutover 闸门未过 |
 
 **需裁决事项**入口：[`backlog.md` §7](backlog.md)——§7 现共 **22 条**：**#15 / #16**（`industry_top` / `cross_node_signals`）**待分析**（先出分析稿、不得直接接线；#15 分析稿已出待拍板）；**#22**（CLS 电报分页不前进）挂起待查；**#11**（bundle 预算）挂起观察、**#12**（家族兜底阈值）WI 代码侧已落待样本；其余均已拍板/实施（含 **#14** ④ jump penalty、**#18/#19/#20/#21** 已实施）。§1.J 四条已**分侧处置**（二删除 / 三并入 §3.1 **OPEN-2** / 一四转待分析）；**OPEN-C3 已拍板并归档**（`archive/decision_brief_openc3_20260928.md`）。
 

@@ -1099,7 +1099,8 @@ class Node2SectorTrendRecord(Base):
     sector_name = Column(String(100), nullable=False)
     tracking_date = Column(Date, primary_key=True)
     unified_signal = Column(String(20))  # bullish/bearish/neutral（对外信号，非状态机主记忆）
-    state = Column(String(32))  # 精确状态快照（六态，状态机主记忆）
+    state = Column(String(32))  # [历史只读] v1 状态机快照；v2 起不再写入
+    lane_hint = Column(String(20))  # node2.v2 车道（mainline/launch/ambush/cooling/exhausted/defensive/neutral）
     dwell_days = Column(Integer, default=0)  # 当前状态连续驻留天数
     rrg_ratio_ema = Column(Float)  # RS-Ratio 3日EMA（截面百分位平滑）
     rrg_momentum_ema = Column(Float)  # RS-Momentum 3日EMA（斜率归一化平滑）
@@ -1165,7 +1166,8 @@ class ThemeObservationRecord(Base):
     theme_id = Column(String(40), index=True)
     board_name = Column(String(100), nullable=False)
     strength = Column(Float)
-    state = Column(String(32))
+    state = Column(String(32))  # [历史只读] v1 状态机态；v2 起不再写入
+    lane_hint = Column(String(20))  # node2.v2 车道提示（描述用）
     in_active_output = Column(Boolean, default=False)
     in_ambush_output = Column(Boolean, default=False)
     in_near_miss_output = Column(Boolean, default=False)
@@ -1856,6 +1858,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             return
         new_columns = {
             "state": "VARCHAR(32)",
+            # node2.v2：车道列（state 停写，历史行只读）
+            "lane_hint": "VARCHAR(20)",
             "dwell_days": "INTEGER",
             "rrg_ratio_ema": "FLOAT",
             "rrg_momentum_ema": "FLOAT",
@@ -1924,6 +1928,22 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     )
                     session.commit()
                     logger.info("[storage] 迁移 theme_setup: 新增列 variant_fund_state")
+
+                # node2.v2（2026-11-16）：theme_observation 增 lane_hint（state 停写、历史只读）
+                obs_exists = session.execute(
+                    text("SELECT name FROM sqlite_master WHERE type='table' AND name='theme_observation'")
+                ).scalar()
+                if obs_exists:
+                    obs_cols = {
+                        row[1]
+                        for row in session.execute(text("PRAGMA table_info(theme_observation)")).fetchall()
+                    }
+                    if "lane_hint" not in obs_cols:
+                        session.execute(
+                            text("ALTER TABLE theme_observation ADD COLUMN lane_hint VARCHAR(20)")
+                        )
+                        session.commit()
+                        logger.info("[storage] 迁移 theme_observation: 新增列 lane_hint")
         except Exception as exc:
             logger.warning("[storage] theme_setup 列迁移失败，降级运行: %s", exc)
 

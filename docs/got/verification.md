@@ -3,6 +3,65 @@
 
 ---
 
+## 2026-11-16 Node 2 v2 契约切换（全宇宙回测未过闸；定位到「强度因子 5 日反向」）
+
+- **改动**：Node 2 由「硬桶输出」改为 `features`/`candidate_universe`/`diagnostics`（`schema_version="node2.v2"`），
+  Node 6 同批改读新契约（`_pre_rank_features` + `_build_groups_from_features`）；`GOT_NODE2_LIFECYCLE`
+  开关与 legacy 状态机删除（连续相位是唯一路径）。
+- **主证据 · 全宇宙回测**（`scripts/backtest_node2_v2_universe.py`）：候选 = `board_ohlcv_cache` **358 个板块全量**
+  （不再取归档桶），4 维因子按生产函数逐日重算（`price_momentum`/`turnover_expansion`/`relative_strength`/
+  `breadth_health` → `_apply_cross_sectional_ranking` → `_calc_strength_score`），短名单调真实
+  `_pre_rank_features`（`PRE_RANK_K=30`）。窗口 2026-08-01~11-30，57 个可回测日，T+1 open→T+5 close，
+  基准 = 同日 344 板等权（窗口均值 **−0.449%**，β 下行为主）。
+
+  | 臂 | top1 超额 | top3 超额 | top5 超额 | CI95(top3) | 胜率(top3/5) |
+  |---|---|---|---|---|---|
+  | `universe`（全宇宙 + 短名单） | −0.55% | **−0.33%** | −0.19% | [−1.11%, +0.44%] | 45.6% / 45.6% |
+  | `gated`（结构门 heuristic） | −0.32% | −0.35% | −0.13% | [−1.23%, +0.50%] | 49.1% / 47.4% |
+  | `strength`（全宇宙纯 strength） | −0.55% | −0.33% | −0.19% | 同 universe | 同 universe |
+  | `inverse`（取 strength 最低 k） | −0.05% | **+0.26%** | **+0.23%** | [−0.49%, +0.96%] | 54.4% / 61.4% |
+  | `archive`（旧桶口径，对照） | −1.57%* | −0.71% | −0.60% | [−1.48%, +0.14%] | 44.6% / 39.3% |
+
+  \* `archive` top1 CI95 [−2.65%, −0.43%] 显著为负。
+- **因子方向**：按 strength 等频 5 组（Q1=最弱 → Q5=最强）超额为 **+0.26% / +0.12% / −0.05% / −0.07% / −0.27%**
+  （单调递减），日 rank IC 均值 **−0.075**，日期簇 bootstrap CI95 **[−0.153, −0.001]**（显著为负）。
+  Q5（最强 20%）内部 rank1-3 −0.33% / rank4-10 −0.46% / rank11+ −0.24% —— 不是头部极值噪声，是整段反转。
+- **跨持有窗口复核**（同一因子、同一 universe，只换 `--forward-days`；`INVERSE`/分位口径不变）：
+
+  | 持有 | 可回测日 | 基准 | IC（CI95） | Q1 最弱 20% | Q5 最强 20% | universe top3 | inverse top3 |
+  |---|---|---|---|---|---|---|---|
+  | T+5 | 57 | −0.45% | −0.075 [−0.153, −0.001] | +0.26%（CI 含 0） | −0.27%（CI 含 0） | −0.33% | +0.26% |
+  | T+10 | 53 | −1.50% | −0.126 [−0.204, −0.042] | **+0.62%（CI [+0.08, +1.23]）** | **−0.69%（CI [−1.25, −0.13]）** | −0.09% | +0.30% |
+  | T+20 | 44 | −2.97% | −0.102 [−0.175, −0.028] | +0.51%（CI 含 0） | **−0.85%（CI [−1.58, −0.16]）** | **−2.59%（CI [−4.10, −0.88]，胜率 22.7%）** | −1.10% |
+
+  方向在 5/10/20 日一致：**越强越差**；唯一 CI 下界 > 0 的正向信号是「最弱 20% 等权、持有 10 日」（+0.62%），
+  属反转策略而非 v2 的阳性路径；v2 阳性路径在 T+20 显著跑输。
+- **结论**：
+  1. 计划闸门「top-k 超额 CI 下界 > 0」**不通过**（universe top3 −1.11%）→ **不进入 shadow、不切换生产**。
+  2. 旧桶口径（`scripts/backtest_node2_v2.py`，候选仅归档桶内 median 54 板）**系统性拉低结论**
+     （top1 −1.47% vs 全宇宙 −0.55%，top3 −1.06% vs −0.33%）：v1 桶本身是「强度筛过的强侧」，落在这轮反转的
+     亏损端。**旧口径只能作对照，不能作判据。**
+  3. 性质从「选股差/显著跑输」修正为「**4 维强度因子在 T+1→T+5 上反向**（A 股短期反转）」；`inverse` 臂
+     top3/5 转正但 CI 仍含 0，方向对、强度不足。
+  4. 短名单 `PRE_RANK_K=30` 对 top-5 **无影响**（`universe` 与 `strength` 臂逐日完全相同）——K 只影响 A6 prompt 规模，
+     不改变头部选择；因此**不要再调 K**。
+  5. 校准方向（下轮，按优先级）：① 把 strength 从「排序键」降级为「参与门槛」，排序换因子（T+5/T+10/T+20
+     均显示强度为反向）；② 若要保留强度，加「过热/拥挤/追高惩罚」把正向排序的负 alpha 抵消（需先做单因子
+     归因，别一次性叠）；③ 反转侧（Q1 等权、T+10）是本次唯一显著正超额，可作为独立假设检验，但**不是** v2
+     阳性路径，不能用来给 cutover 背书；④ **不要**再放宽 universe、也不要调 `PRE_RANK_K`（K 对 top-5 无影响）。
+- **A6 prompt 构成变化（回测盲区，未验证）**：Node 6 短名单池 = `candidate_universe`，7 条 `lane_hint`
+  全进 A6 候选；`exhausted`/`defensive`/`neutral` 以 `role="watch"`、`quality="weak"` 进 prompt（只参与
+  语义聚合，不进 actionable 竞争）。v1 桶口径下这三类板块不进 prompt，故属 cutover 行为变更；全宇宙回测
+  不含 A6 glue，该变化无前向证据，需在 glue 读数/后续闸门消融中复核。
+- **产物**：`data/_replay/node2_v2_universe_backtest_h5.json` / `_h10.json` / `_h20.json`（全宇宙，主证据；h5 与无后缀同内容）、
+  `data/_replay/node2_v2_backtest_20260801_20261130.json`（桶口径，对照）。
+- **能力边界**：缓存无 `lifecycle` 相位链与 A6 glue 复核，故 `time_weight` 固定 1.0、不用 glue composite；
+  本回测只覆盖「因子 + 短名单 + 截断」，不覆盖时间折价/语义粘合/埋伏闸门/漏斗/Phase2。
+- **遗留（已登记，未在本 release 处理）**：`scripts/` 下 32 个离线审计/回放脚本仍按 v1 桶键
+  （`active_mainline`/`ambush`/`cooling_down`/`top_by_score`）读 `sector.json`；它们对**历史 v1 归档**
+  仍可用，但读新 v2 归档需改用 `features`+`lane_hint`（或先经 `node2/legacy_v1` 反向投影）。生产链路不依赖
+  这些脚本；逐个迁移属于后续清理项，不阻塞本次代码侧 cutover。
+
 ## 影子模式准入 / 退出（2026-11-03）
 
 > 规则真源：[`docs/AGENTS.md`](../AGENTS.md)「影子模式治理」；机器登记表：`src/got/shadow_registry.py`；检查器：`scripts/check_shadow_registry.py`。
@@ -19,8 +78,8 @@
 
 ## 2026-11-10 Node 2 启动条件替换为 P1（未通过 BH-FDR，只作相位供给）
 
-- **替换**：`can_start` 由结构口径（站上 MA20 + MA20 上行 + 5/10 日同向，生产从未输出）改为 **P1** = `above_ma20 ∧ high20_dist ∈ [−10%,−5%] ∧ r5 ∈ [2%,5%] ∧ vol20 截面分位 ≥ 0.70`。`LifecycleEvidence.vol20_pct` 由 `SectorAnalysisNode._compute_vol20`（20 日收益 std，与搜索脚本同口径）+ 当日 matched 候选集分位 `(k+0.5)/n` 注入；缺 K 线/分母不足 → `None` → 不启动。延续逻辑 `_is_healthy` 未动。回滚 `GOT_NODE2_LIFECYCLE=legacy`。
-- **接线（2026-11-10 用户裁决后）**：`launch`（P1 回调兜底）改映射 `active_mainline`，`SectorDetail.entry_role="backstop"`，不再进 ambush；`GOT_NODE2_LAUNCH_ROUTE` / `GOT_NODE2_LAUNCH_TOPN` 退役。ambush 两模式统一走 `_select_ambush_by_score`，并回落 `accumulation_score` 修复 enabled 只写 `accumulation_score`、`ambush_score_v2` 空导致 Track2 永远空的 P0。`launch_watch.in_output` 改按 `active_mainline` 计算，`dropped_reason` 为 `not_mainline` / `mainline_entry_dist` / `mainline_capacity`。回滚 `GOT_NODE2_LIFECYCLE=legacy`。
+- **替换**：`can_start` 由结构口径（站上 MA20 + MA20 上行 + 5/10 日同向，生产从未输出）改为 **P1** = `above_ma20 ∧ high20_dist ∈ [−10%,−5%] ∧ r5 ∈ [2%,5%] ∧ vol20 截面分位 ≥ 0.70`。`LifecycleEvidence.vol20_pct` 由 `SectorAnalysisNode._compute_vol20`（20 日收益 std，与搜索脚本同口径）+ 当日 matched 候选集分位 `(k+0.5)/n` 注入；缺 K 线/分母不足 → `None` → 不启动。延续逻辑 `_is_healthy` 未动。~~回滚 `GOT_NODE2_LIFECYCLE=legacy`~~（2026-11-16 开关已退役）。
+- **接线（2026-11-10 用户裁决后）**：`launch`（P1 回调兜底）改映射 `active_mainline`，`SectorDetail.entry_role="backstop"`，不再进 ambush；`GOT_NODE2_LAUNCH_ROUTE` / `GOT_NODE2_LAUNCH_TOPN` 退役。ambush 两模式统一走 `_select_ambush_by_score`，并回落 `accumulation_score` 修复 enabled 只写 `accumulation_score`、`ambush_score_v2` 空导致 Track2 永远空的 P0。`launch_watch.in_output` 改按 `active_mainline` 计算，`dropped_reason` 为 `not_mainline` / `mainline_entry_dist` / `mainline_capacity`。~~回滚 `GOT_NODE2_LIFECYCLE=legacy`~~（2026-11-16 开关已退役；v2 下 `lane_hint` 取代 `active_mainline`）。
 - **读数**（`scripts/search_node2_launch_params.py`，2025-12~2026-11 板块-日面板）：P1 t=2.64 / p=0.0082、日均超额 +0.69pp、283 天 / 1034 事件；前 60% +0.58pp（t=2.12）/ 后 40% +0.80pp（t=1.81），同号但不显著。注意生产 `can_start` 额外含 `trend_broken` 链（`price_chg_5d>0`），581 日缓存上 16.2% 的 P1 事件被挡，生产 gate ≠ 研究 P1。
 - **BH-FDR 判定：未通过**——检验族 N=318（本次实际评估过的组合，含贪心逐条扩展与 P1 自身）、α=0.05、存活 k=48；P1 位次 49，该位次临界 p=0.00770（需 |t| ≥ 2.665），实际 0.0082（|t|=2.640），差 0.025。存活 48 个组合全为负超额（−0.14 ~ −0.68pp），即该族统计上最强的效应是短期滞涨拖累而非启动动量。
 - **处置**：无 alpha 声明；判据只作结构相位/回调兜底。`bar_complete` 不接入 Node 2 启动闸门：Node 2 固定 13:20 盘中执行，P1 按当日快照评估；`meta.bar_complete=false` 只作归档/下游快照标记。**11-10 12:25 本地盘中样本**（旧 `launch→ambush` 接线）曾出现 `launch_watch` 1 条（880647 数据确权 r5=+4.93%、dist=−5.57%）+ `ambush` 1 条；该样本属旧接线，**不作为新主线/backstop 验收样本**。ECS 13:20 首跑（13:25 产物）同样是旧代码（新代码 13:33:44 才同步）；下一次 13:20 run 才使用新接线。
@@ -30,7 +89,7 @@
 
 ## 2026-11-05 主题驱动全链路 P0/P1（对照底座 + 观察账本，零收益结论）
 
-> 实施稿：根目录 [`主题驱动全链路收益改进实施稿_20261105.md`](../../主题驱动全链路收益改进实施稿_20261105.md)。P0/P1 已实施；P2+ 未开始。**本节所有读数都不是收益改善证据。**
+> 实施稿：[`plans/主题驱动全链路收益改进实施稿_20261105.md`](plans/主题驱动全链路收益改进实施稿_20261105.md)（2026-11-16 由仓库根移入）。P0/P1 已实施；P2+ 未开始。**本节所有读数都不是收益改善证据。**
 
 **P0 对照底座（组合模拟成交与记账）**
 
@@ -722,8 +781,8 @@ T1-H 裁决（2026-11-02）：继续影子，不转正；有效样本 3 日 / 1-
 | `GOT_LOW_SECTOR_RESCUE` | `1`（直连） | Q1 low 板块救援总开关；`0` 一键回滚原过滤行为（回滚语义=不升级） |
 | `LOW_RESCUE_TEMPERATURE` | `0.2` | 救援复审 LLM 温度（判定任务低温） |
 | `LOW_RESCUE_MAX_TOKENS` | `2000` | 救援复审输出 token 上限 |
-| `GOT_AMBUSH_EXIT_GRACE_SHADOW` | `1` | 埋伏 E14 出场催化宽限影子开关（只算只落盘） |
-| `AMBUSH_EXIT_GRACE_WINDOW_DAYS` | `10` | 宽限窗口（交易日） |
+| ~~`GOT_AMBUSH_EXIT_GRACE_SHADOW`~~ | ~~`1`~~ | **已退役（2026-11-16）**：所观测的 E14「ambush→neutral」边在 node2.v2 相位机下不存在，开关/计算函数/测试已删除；历史 `shadow_ambush_exit_grace.json` 仍可渲染 |
+| ~~`AMBUSH_EXIT_GRACE_WINDOW_DAYS`~~ | ~~`10`~~ | **已随宽限影子退役（2026-11-16）**；v2 无 E14 边 |
 
 **两线落码**：
 

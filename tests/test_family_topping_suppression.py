@@ -62,7 +62,7 @@ def _make_sentiment():
 
 
 def _make_sector_ctx():
-    return SectorContext(active_mainline=[], ambush=[], near_miss_ambush=[], strength_lookup={})
+    return SectorContext(strength_lookup={})
 
 
 def _make_unified(confirmed_sectors=None, family_suppression=None):
@@ -623,7 +623,9 @@ class _FxgPhase2Harness(unittest.IsolatedAsyncioTestCase):
 
         def _fake_extract(got_context):
             sc = got_context["sector_context"]
-            captured["ambush"] = sorted(s.get("name") for s in sc["ambush"])
+            # v2：不再向 Node 2 上下文注入桶条目；选股资格看 actionable_names
+            captured["bucket_injected"] = "ambush" in sc
+            captured["ambush"] = sorted(got_context["actionable_names"])
             return [{"code": stock.code}]
 
         screener_mock = MagicMock()
@@ -658,12 +660,14 @@ class TestFxgPhase2Gate(_FxgPhase2Harness):
         node, cap, _ = await self._run({**_STEP3, "GOT_FAMILY_TOPPING_GATE_ENABLED": "0",
                                         "GOT_FAMILY_TOPPING_EXCLUDE_ENABLED": "1"})
         self.assertEqual(node._fxg_shadow, {})
+        self.assertFalse(cap["bucket_injected"])
         self.assertIn("创新药", cap["ambush"])
 
     async def test_exclude_disabled_no_fxg_subblock(self):
         """S-2：EXCLUDE_ENABLED=0 → _fxg_shadow 空（不产 fxg 子块）。"""
         node, cap, _ = await self._run({**_STEP3, **_ON, "GOT_FAMILY_TOPPING_EXCLUDE_ENABLED": "0"})
         self.assertEqual(node._fxg_shadow, {})
+        self.assertFalse(cap["bucket_injected"])
         self.assertIn("创新药", cap["ambush"])
 
     async def test_shadow_records_but_keeps_pool(self):
@@ -672,6 +676,7 @@ class TestFxgPhase2Gate(_FxgPhase2Harness):
                                         "GOT_FAMILY_TOPPING_EXCLUDE_MODE": "shadow"})
         self.assertEqual(node._fxg_shadow["mode"], "shadow")
         self.assertEqual({e["sector"] for e in node._fxg_shadow["excluded_sectors"]}, {"创新药"})
+        self.assertFalse(cap["bucket_injected"])
         self.assertIn("创新药", cap["ambush"])
 
     async def test_veto_subtracts_and_blocks_bypass(self):
@@ -679,6 +684,7 @@ class TestFxgPhase2Gate(_FxgPhase2Harness):
         node, cap, _ = await self._run({**_STEP3, **_ON, "GOT_FAMILY_TOPPING_EXCLUDE_ENABLED": "1",
                                         "GOT_FAMILY_TOPPING_EXCLUDE_MODE": "veto"})
         self.assertEqual(node._fxg_shadow["mode"], "veto")
+        self.assertFalse(cap["bucket_injected"])
         self.assertNotIn("创新药", cap["ambush"])
         self.assertEqual({e["sector"] for e in node._fxg_shadow["excluded_sectors"]}, {"创新药"})
 

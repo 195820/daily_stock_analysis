@@ -33,7 +33,11 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 AMBUSH_FLOOR = 0.30
 LEADING_EXEMPT_STRENGTH = 80.0
 OVERHEAT_LEVELS = {"warning", "overheated", "exhausted"}
-OUTPUT_BUCKETS = ("active_mainline", "ambush", "near_miss_ambush", "top_by_score")
+# node2.v2：Node 2 只给 lane_hint + diagnostics，不再有输出桶。
+# 这里的 "bucket" 指「ARCHIVED 事实」：该板块当日落在哪条车道 / 哪个诊断清单。
+TRADABLE_BUCKETS = {"mainline", "launch", "ambush", "near_miss"}
+TOP_ONLY_BUCKETS = {"top_by_score", "top_by_strength", "industry_top"}
+OUTPUT_BUCKETS = tuple(sorted(TRADABLE_BUCKETS | TOP_ONLY_BUCKETS | {"cooling", "exhausted", "defensive", "neutral"}))
 
 BLOCKING_LAYERS = (
     "visible",
@@ -71,28 +75,66 @@ def expand_bucket_items(payload: Mapping[str, Any], bucket: str) -> List[dict]:
     return out
 
 
-def detail_index(payload: Mapping[str, Any]) -> Dict[str, dict]:
-    """name → 板块 detail（所有输出桶，含主线组 members）。"""
-    out: Dict[str, dict] = {}
-    for bucket in (
-        "active_mainline", "exhausted_mainline", "ambush", "near_miss_ambush",
-        "defensive_rotation", "cooling_down", "top_by_score", "industry_top",
-    ):
+# v1 桶 → 归档事实标签（历史归档回读专用；v2 归档直接给 lane_hint）
+_V1_BUCKET_LANES = {
+    "active_mainline": "mainline",
+    "exhausted_mainline": "exhausted",
+    "ambush": "ambush",
+    "near_miss_ambush": "near_miss",
+    "defensive_rotation": "defensive",
+    "cooling_down": "cooling",
+    "top_by_score": "top_by_score",
+    "holdings_sectors": "neutral",
+}
+
+
+def _iter_archived_details(payload: Mapping[str, Any]):
+    """(detail, 归档事实标签) 迭代器，兼容 v2 与历史 v1 归档结构。
+
+    - v2：`features`/`holdings_sectors` 的 `lane_hint`，`diagnostics.near_miss` /
+      `diagnostics.top_by_strength` 作为观察标签。
+    - v1（历史归档）：按桶名映射到同一标签词表（`top_by_score` 保持原名以避免
+      与 v2 的 `top_by_strength` 混淆）。
+    """
+    if "features" in payload:
+        for key in ("features", "holdings_sectors"):
+            for item in payload.get(key) or []:
+                if isinstance(item, Mapping):
+                    yield item, str(item.get("lane_hint") or "neutral")
+        diagnostics = payload.get("diagnostics") or {}
+        for key, label in (("near_miss", "near_miss"), ("top_by_strength", "top_by_strength")):
+            for item in diagnostics.get(key) or []:
+                if isinstance(item, Mapping):
+                    yield item, label
+        for item in payload.get("industry_top") or []:
+            if isinstance(item, Mapping):
+                yield item, "industry_top"
+        return
+    for bucket, label in _V1_BUCKET_LANES.items():
         for item in expand_bucket_items(payload, bucket):
-            name = str(item.get("name") or item.get("group_name") or "").strip()
-            if name and name not in out:
-                out[name] = dict(item)
+            yield item, label
+    for item in payload.get("industry_top") or []:
+        if isinstance(item, Mapping):
+            yield item, "industry_top"
+
+
+def detail_index(payload: Mapping[str, Any]) -> Dict[str, dict]:
+    """name → 板块 detail（归档 detail 全量；v2/v1 结构均可）。"""
+    out: Dict[str, dict] = {}
+    for item, _label in _iter_archived_details(payload):
+        name = str(item.get("name") or item.get("group_name") or "").strip()
+        if name and name not in out:
+            out[name] = dict(item)
     return out
 
 
 def bucket_membership(payload: Mapping[str, Any], code: str, name: str) -> List[str]:
-    """该板块当天实际出现在哪些输出桶（归档事实，不推断）。"""
+    """该板块当天落在哪条车道 / 哪个观察清单（ARCHIVED 事实，不推断）。"""
     hits: List[str] = []
-    for bucket in OUTPUT_BUCKETS:
-        for item in expand_bucket_items(payload, bucket):
-            if item.get("code") == code or item.get("name") == name:
-                hits.append(bucket)
-                break
+    for item, label in _iter_archived_details(payload):
+        if item.get("code") == code or item.get("name") == name:
+            if label not in hits:
+                hits.append(label)
     return hits
 
 
@@ -114,7 +156,7 @@ def broken(det: Mapping[str, Any]) -> bool:
 
 def entry_ok(det: Mapping[str, Any]) -> bool:
     strength = float(det.get("strength_score") or 0)
-    if det.get("tier") in ("S", "A"):
+    if (det.get("tier_hint") or det.get("tier")) in ("S", "A"):
         return strength > 60
     return strength >= 80
 
@@ -170,7 +212,7 @@ class GateFacts:
     name: str
     buckets: Tuple[str, ...]
     det_present: bool
-    state: str
+    lane_hint: str
     strength: Optional[float]
     broken: Optional[bool]
     entry_ok: Optional[bool]
@@ -190,7 +232,7 @@ class GateFacts:
             "board_name": self.name,
             "archived_buckets": list(self.buckets),
             "det_present": self.det_present,
-            "state": self.state,
+            "lane_hint": self.lane_hint,
             "strength": None if self.strength is None else round(float(self.strength), 2),
             "broken": self.broken,
             "entry_ok": self.entry_ok,
@@ -243,7 +285,7 @@ def collect_gate_facts(
         name=name,
         buckets=tuple(bucket_membership(payload, code, name)),
         det_present=det is not None,
-        state=str((det or {}).get("state") or ""),
+        lane_hint=str((det or {}).get("lane_hint") or ""),
         strength=(det or {}).get("strength_score"),
         broken=broken(det) if det else None,
         entry_ok=entry_ok(det) if det else None,
@@ -257,10 +299,6 @@ def collect_gate_facts(
         position_ratio=float(ratio) if isinstance(ratio, (int, float)) else None,
         position_limit=float(limit) if isinstance(limit, (int, float)) else None,
     )
-
-
-TRADABLE_BUCKETS = {"active_mainline", "ambush", "near_miss_ambush"}
-TOP_ONLY_BUCKETS = {"top_by_score", "industry_top"}
 
 
 def classify_blocking_layer(facts: GateFacts) -> Tuple[str, str]:
@@ -289,8 +327,8 @@ def classify_blocking_layer(facts: GateFacts) -> Tuple[str, str]:
         return "crowding", f"frame_group={facts.frame_group} 在 crowded_families"
     # 组合预算（position_ratio ≥ limit）是 Phase 2 执行层约束，不是板块掉出 Phase 1
     # 输出桶的原因；只留在 gate_verdicts 供对照，不进首要阻断层，避免掩盖板块级归因。
-    if facts.state in ("ambush", "active_mainline"):
-        return "capacity", f"内部 state={facts.state} 但不在对应输出桶（容量/排序截断）"
+    if facts.lane_hint in ("mainline", "launch", "ambush"):
+        return "capacity", f"车道={facts.lane_hint} 但不在当日可交易车道（容量/排序截断）"
     return "score_rank", "强度/排序未达输出门槛"
 
 
@@ -329,7 +367,7 @@ def gate_verdicts(facts: GateFacts) -> Dict[str, Dict[str, str]]:
             if facts.crowded else {"state": "pass", "detail": "家族未拥挤"}
         ),
         "budget": {"state": "unknown", "detail": "缺仓位比/上限"},
-        "capacity": {"state": "n/a", "detail": f"内部 state={facts.state or 'unknown'} 非候选态"},
+        "capacity": {"state": "n/a", "detail": f"车道={facts.lane_hint or 'unknown'} 非候选车道"},
     }
     if facts.position_ratio is not None and facts.position_limit is not None:
         verdicts["budget"] = (
@@ -339,10 +377,10 @@ def gate_verdicts(facts: GateFacts) -> Dict[str, Dict[str, str]]:
         )
     if tradable:
         verdicts["capacity"] = {"state": "pass", "detail": f"输出桶={','.join(tradable)}"}
-    elif facts.state in ("ambush", "active_mainline"):
+    elif facts.lane_hint in ("mainline", "launch", "ambush"):
         verdicts["capacity"] = {
             "state": "fail",
-            "detail": f"内部 state={facts.state} 但不在对应输出桶（容量/排序截断）",
+            "detail": f"车道={facts.lane_hint} 但不在当日可交易车道（容量/排序截断）",
         }
     return verdicts
 
@@ -443,7 +481,7 @@ def observation_reminders(
             "episode_status": ep.status,
             "peak_strength": round(ep.peak_strength, 2),
             "strength": None if obs is None or obs.strength is None else round(obs.strength, 2),
-            "state": obs.state if obs else "",
+            "lane_hint": (getattr(obs, "lane_hint", "") if obs else ""),
             "gaps": ep.gaps,
             "note": "observation 保留身份，但当日不在任何输出桶（下游不可见）",
         })

@@ -68,22 +68,25 @@ def _make_news():
     )
 
 
-def _make_detail(name, code, score=60.0, state="active_mainline"):
+def _make_detail(name, code, score=60.0, lane_hint="mainline", tier_hint="S"):
     from src.got.schemas import SectorDetail
-    return SectorDetail(code=code, name=name, state=state, strength_score=score)
+    return SectorDetail(
+        code=code, name=name, strength_score=score,
+        lane_hint=lane_hint, tier_hint=tier_hint,
+        indicators={"pos_close": 1.0, "pos_high20": 1.1, "pos_ma20": 1.0},
+        lifecycle=None,
+    )
 
 
 def _make_sector_ctx(details):
-    """把 details 打包成一个主线组（tier=S, quality=strong），供 _build_sector_intel 使用。"""
-    from src.got.schemas import SectorContext, MainlineGroup
-    group = MainlineGroup(
-        group_name="测试家族",
-        group_score=max((d.strength_score for d in details), default=0.0),
-        tier="S",
-        mainline_quality="strong",
-        members=list(details),
+    """v2：候选集直接来自 features（Node 6 自行分组，Node 2 不再给桶）。"""
+    from src.got.schemas import SectorContext
+    details = list(details)
+    return SectorContext(
+        features=details,
+        candidate_universe=sorted(d.code for d in details),
+        strength_lookup={d.name: d.strength_score for d in details},
     )
-    return SectorContext(active_mainline=[group])
 
 
 def _make_glue_strengths(entries):

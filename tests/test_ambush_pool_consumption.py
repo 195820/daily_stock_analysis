@@ -59,9 +59,9 @@ def _make_news():
     )
 
 
-def _make_detail(name, score, state="neutral", code=""):
+def _make_detail(name, score, lane_hint="neutral", code=""):
     from src.got.schemas import SectorDetail
-    return SectorDetail(code=code, name=name, state=state, strength_score=score)
+    return SectorDetail(code=code, name=name, lane_hint=lane_hint, strength_score=score)
 
 
 def _make_pool_candidate(name="半导体", score=0.46):
@@ -78,11 +78,15 @@ def _make_pool_candidate(name="半导体", score=0.46):
 
 
 def _make_sector_ctx(ambush=None, near_miss=None, strength_lookup=None):
-    from src.got.schemas import SectorContext
+    """v2：ambush 车道进 features；near_miss 观察清单落 diagnostics（不进候选）。"""
+    from src.got.schemas import Node2Diagnostics, SectorContext
+    features = list(ambush or [])
     return SectorContext(
-        active_mainline=[],
-        ambush=ambush or [],
-        near_miss_ambush=near_miss or [],
+        features=features,
+        candidate_universe=sorted(f.code for f in features if f.code),
+        diagnostics=Node2Diagnostics(
+            near_miss=[{"code": d.code, "name": d.name} for d in (near_miss or [])],
+        ),
         strength_lookup=strength_lookup or {},
     )
 
@@ -136,7 +140,7 @@ class TestAmbushPoolConsumption(unittest.TestCase):
 
     def test_pool_sector_already_in_ambush_list_not_duplicated(self):
         """直通路径：板块同时在 sector.ambush 和池中 → 只产出一条 intel。"""
-        sector = _make_sector_ctx(ambush=[_make_detail("白酒", 55.0, state="ambush")])
+        sector = _make_sector_ctx(ambush=[_make_detail("白酒", 55.0, lane_hint="ambush")])
         pool = [_make_pool_candidate("白酒", 0.5)]
 
         intels = self.node._build_sector_intel(
@@ -195,13 +199,15 @@ class TestPhase2UniverseInjection(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(results, [])  # universe 为空 → 提前返回，不影响捕获验证
-        sector_ctx = captured["got_context"]["sector_context"]
-        ambush_entries = sector_ctx["ambush"]
-        names = [s.get("name") for s in ambush_entries]
-        self.assertIn("半导体", names, "升格板块必须注入 universe 源列表")
-        entry = next(s for s in ambush_entries if s.get("name") == "半导体")
-        self.assertEqual(entry["strength_score"], 49.9,
-                         "注入项应带 strength_lookup 查表强度")
+        got_context = captured["got_context"]
+        # v2：Node 2 上下文原样透传，升格板块只进 actionable_names（不再改写桶）
+        self.assertNotIn("ambush", got_context["sector_context"])
+        self.assertIn("半导体", got_context["actionable_names"],
+                      "升格板块必须进 actionable 名单")
+        self.assertEqual(
+            got_context["sector_context"]["strength_lookup"].get("半导体"), 49.9,
+            "strength_lookup 保留升格消费所需的查表强度",
+        )
 
     async def test_node2_list_sector_not_double_injected(self):
         """直通路径：板块已在 Node 2 ambush 名单且在池中 → 不重复注入。"""
@@ -210,7 +216,7 @@ class TestPhase2UniverseInjection(unittest.IsolatedAsyncioTestCase):
         from src.got.schemas import UnifiedContext, SectorIntel
 
         sector = _make_sector_ctx(
-            ambush=[_make_detail("白酒", 55.0, state="ambush")],
+            ambush=[_make_detail("白酒", 55.0, lane_hint="ambush")],
             strength_lookup={"白酒": 55.0},
         )
         pool = [_make_pool_candidate("白酒", 0.5)]
@@ -263,9 +269,10 @@ class TestPhase2UniverseInjection(unittest.IsolatedAsyncioTestCase):
                 unified, _make_sentiment(),
             )
 
-        ambush_entries = captured["got_context"]["sector_context"]["ambush"]
-        baijiu = [s for s in ambush_entries if s.get("name") == "白酒"]
-        self.assertEqual(len(baijiu), 1)
+        got_context = captured["got_context"]
+        # v2：不再向 Node 2 上下文注入桶条目；白酒只出现在 actionable 名单一次
+        self.assertNotIn("ambush", got_context["sector_context"])
+        self.assertEqual(list(got_context["actionable_names"]).count("白酒"), 1)
 
 
 class TestResolvePoolSectorDetail(unittest.TestCase):
@@ -275,20 +282,21 @@ class TestResolvePoolSectorDetail(unittest.TestCase):
         from src.got.nodes.aggregator import AggregatorNode
         self.resolve = AggregatorNode._resolve_pool_sector_detail
 
-    def test_near_miss_detail_preferred(self):
+    def test_feature_detail_preferred(self):
         sector = _make_sector_ctx(
-            near_miss=[_make_detail("半导体", 49.9, code="BK0001")],
+            ambush=[_make_detail("半导体", 49.9, lane_hint="ambush", code="BK0001")],
             strength_lookup={"半导体": 49.9},
         )
         detail = self.resolve(sector, _make_pool_candidate("半导体"))
         self.assertIsNotNone(detail)
         self.assertEqual(detail.strength_score, 49.9)
+        self.assertEqual(detail.lane_hint, "ambush")
 
     def test_fallback_to_strength_lookup_synthesis(self):
         sector = _make_sector_ctx(strength_lookup={"半导体": 49.9})
         detail = self.resolve(sector, _make_pool_candidate("半导体"))
         self.assertIsNotNone(detail)
-        self.assertEqual(detail.state, "ambush")
+        self.assertEqual(detail.lane_hint, "ambush")
         self.assertEqual(detail.strength_score, 49.9)
         self.assertEqual(detail.code, "BK0001", "合成 detail 应带池候选的板块代码")
 
@@ -318,7 +326,7 @@ class TestAmbushGateFailReason(unittest.TestCase):
         )
 
     def _build(self, name, reservoir):
-        sector = _make_sector_ctx(ambush=[_make_detail(name, 52.9, state="ambush")])
+        sector = _make_sector_ctx(ambush=[_make_detail(name, 52.9, lane_hint="ambush")])
         intels = self.node._build_sector_intel(
             sector, _make_capital(), _make_news(), _make_sentiment(),
             ambush_pool=[], ambush_reservoir=reservoir,

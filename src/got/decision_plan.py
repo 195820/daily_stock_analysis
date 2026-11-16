@@ -513,8 +513,8 @@ class HoldingAssessmentFacts:
     sector_name: str = ""
     sector_strength: float = 50.0
     sector_role: str = ""
-    sector_confirmed: bool = False       # 见 assess_holding：选股通道 actionable 或持仓补入 board_state 证据
-    board_state: Optional[str] = None    # Node 2 状态机原始态（holding 通道的守卫证据，审计用）
+    sector_confirmed: bool = False       # 见 assess_holding：选股通道 actionable 或持仓补入 lane/phase 证据
+    phase: Optional[str] = None           # Node 2 连续相位（holding 通道的守卫证据，审计用）
     lifecycle_phase: Optional[str] = None
     lifecycle_day: Optional[int] = None
     overheat_severity: Optional[float] = None
@@ -581,7 +581,7 @@ def assess_holding(
         "sector": facts.sector_name,
         "sector_role": facts.sector_role,
         "sector_confirmed": facts.sector_confirmed,
-        "board_state": facts.board_state,
+        "phase": facts.phase,
         "strength": round(float(strength or 0.0), 1),
         "lifecycle_phase": facts.lifecycle_phase,
         "lifecycle_day": facts.lifecycle_day,

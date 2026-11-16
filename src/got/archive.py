@@ -355,21 +355,17 @@ def _write_reasoning_md(
                 )
             lines.append("")
 
-    # Node 2 v2: 过热检测明细（v2: 9 维度）
+    # Node 2 v2: 过热检测明细（v2: 9 维度；v2 契约无桶，直接扫特征行）
     sector_ctx = contexts.get("sector")
     if sector_ctx:
         overheat_sectors = []
-        # 从 active_mainline 收集过热板块
-        for group in getattr(sector_ctx, "active_mainline", []):
-            for m in getattr(group, "members", []):
-                sev = getattr(m, "overheat_severity", 0) or 0
-                if sev > 0.3:
-                    overheat_sectors.append((m.name, sev, getattr(m, "mainline_days", 0)))
-        # 从 ambush 收集
-        for m in getattr(sector_ctx, "ambush", []):
+        for m in (getattr(sector_ctx, "features", None) or []):
             sev = getattr(m, "overheat_severity", 0) or 0
             if sev > 0.3:
-                overheat_sectors.append((m.name, sev, 0))
+                lc = getattr(m, "lifecycle", None)
+                overheat_sectors.append((
+                    m.name, sev, int(getattr(lc, "days_since_launch", 0) or 0) if lc else 0,
+                ))
 
         if overheat_sectors:
             overheat_sectors.sort(key=lambda x: -x[1])
@@ -377,7 +373,7 @@ def _write_reasoning_md(
             lines.append("")
             for name, sev, days in overheat_sectors[:8]:
                 level = "🔴 exhausted" if sev > 0.5 else "🟡 warning"
-                lines.append(f"- {level} **{name}** severity={sev:.2f} (主线D{days})")
+                lines.append(f"- {level} **{name}** severity={sev:.2f} (相位D{days})")
             lines.append("")
 
     # Node 2 v2: 数据质量摘要
@@ -391,11 +387,7 @@ def _write_reasoning_md(
             lines.append("")
 
         # Node 2 v3: RRG 四象限分布摘要
-        _all_sectors: list = []
-        for group in getattr(sector_ctx, "active_mainline", []):
-            _all_sectors.extend(getattr(group, "members", []))
-        for lst_name in ("exhausted_mainline", "ambush", "defensive_rotation", "cooling_down"):
-            _all_sectors.extend(getattr(sector_ctx, lst_name, []))
+        _all_sectors: list = list(getattr(sector_ctx, "features", None) or [])
         _rrg_counts: dict[str, int] = {"leading": 0, "improving": 0, "weakening": 0, "lagging": 0}
         for s in _all_sectors:
             rrg = getattr(s, "rrg", None)
@@ -2392,6 +2384,14 @@ def load_daily_contexts(
             continue
         try:
             data = json.loads(filepath.read_text(encoding="utf-8"))
+            if key == "sector":
+                # v1 归档（无 features 键）→ 只读投影；生产路径只写 v2
+                from src.got.node2.legacy_v1 import is_v1_payload, sector_context_from_v1
+
+                if is_v1_payload(data):
+                    result[key] = sector_context_from_v1(data)
+                    logger.info("[Archive] sector.json 为 v1 结构，已按 v1 reader 投影为 node2.v2")
+                    continue
             model_cls = _CONTEXT_MODEL_MAP[key]
             result[key] = model_cls(**data)
         except Exception as e:

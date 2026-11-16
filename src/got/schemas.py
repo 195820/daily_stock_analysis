@@ -13,6 +13,9 @@ from pydantic import BaseModel, Field
 
 # B2 词表同源：CONTROLLED_FAMILIES 从单一权威源导入
 from src.got.family_keywords import CONTROLLED_FAMILIES  # noqa: E402
+
+# Node 2 契约版本：v2 删除硬桶，改为 features / candidate_universe / diagnostics
+NODE2_SCHEMA_VERSION = "node2.v2"
 # Phase 4b：市场结构上下文模型（market_theme 不反向依赖 schemas，无循环）
 from src.got.market_theme import MarketThemeContext  # noqa: E402
 # 2026-10-30 窄语义 Agent：身份/归因上下文（agent_runtime 无 schemas 依赖，无循环）
@@ -235,9 +238,11 @@ class LifecycleInfo(BaseModel):
     `days_since_launch` 等于连续相位的 `phase_age`（锚日含当日=1，按交易日历），
     不再等于 `mainline_days+1`；`mainline_days` 仍是「处于主线风险状态的天数」。
     """
-    phase: str = Field(
-        ...,
-        description="launch / acceleration / mature / mature_exhausted（enabled 不再产出 late_stage；legacy 仍可）",
+    phase: Optional[str] = Field(
+        default=None,
+        description="下游适配相位：launch / acceleration / mature / mature_exhausted。"
+                    "`dormant`（未开段）映射为 None——不伪造可交易相位；"
+                    "原始相位一律读 `continuous_phase`",
     )
     days_since_launch: Optional[int] = None
     thresholds: dict[str, int] = Field(default_factory=dict)
@@ -295,33 +300,31 @@ class OverheatSeverity(BaseModel):
 
 
 class SectorDetail(BaseModel):
-    """板块详情"""
+    """板块特征行（node2.v2）。
+
+    只承载「事实 + 标签」，不承载桶归属：任何列表/截断/分组由 Node 6 依
+    `lane_hint` + `candidate_universe` 自行组装（v1 的 `active_mainline`/`ambush`/
+    `cooling_down` 等硬桶已删除，见 `NODE2_SCHEMA_VERSION`）。
+    """
     code: str
     name: str
-    state: str = Field(..., description="active_mainline / high_position_cooling / exhausted_mainline / ambush / defensive_rotation / neutral")
-    strength_score: float = Field(..., ge=0.0, le=100.0)
-    indicators: dict[str, float] = Field(default_factory=dict)
-    launch_signal: Optional[LaunchSignal] = None
+    strength_score: float = Field(..., ge=0.0, le=100.0, description="0-100 技术强度特征（非最终 composite）")
+    indicators: dict[str, float] = Field(
+        default_factory=dict,
+        description="全部技术子因子（截面百分位 + 位置标量 + accumulation_score 等）",
+    )
     lifecycle: Optional[LifecycleInfo] = None
-    accumulation_score: Optional[float] = Field(
-        default=None,
-        description="低位吸筹观察分（旧 ambush_score_v2 口径；enabled 下供 ambush 6 维选股，不再只观察）",
+    risk: str = Field(
+        default="normal",
+        description="风险标签：normal / cooling / exhausted / defensive（描述用，不是路由门）",
     )
-    entry_role: Optional[str] = Field(
+    lane_hint: Optional[str] = Field(
         default=None,
-        description="主线入口类型：backstop=P1 回调兜底；None=常规主线/其他",
+        description="车道提示：mainline / launch / ambush / cooling / exhausted / defensive / neutral。"
+                    "**仅描述**，Node 6 可无视；不构成候选资格。",
     )
-    lane: Optional[str] = Field(
-        default=None,
-        description="输出桶归属：mainline / ambush / cooling / exhausted / defensive / near_miss。"
-                    "enabled 相位机不再产出 ambush state，下游角色判断读 lane，state 只保留状态机语义与审计",
-    )
-    tier: Optional[str] = None  # S / A / B
-    mainline_quality: Optional[str] = Field(
-        default=None,
-        description="strong / weak — B级主线标记为weak，下游选股系统可打折",
-    )
-    recommended_action: Optional[str] = None
+    tier_hint: Optional[str] = Field(default=None, description="S / A / B（展示与分组用）")
+    is_defensive: bool = Field(default=False, description="防守性板块（Node 2 `_check_defensive` 判定）")
     today_change: Optional[float] = Field(
         default=None,
         description="T-0 板块涨跌幅（mootdx 成分股中位数），如 -3.38",
@@ -330,7 +333,6 @@ class SectorDetail(BaseModel):
         default=None,
         description="板块一致性评分（与同簇成员的平均相关性）。>0.7=高一致性, <0.4=噪声/混合概念",
     )
-    # 趋势追踪字段（跨日记忆）
     strength_trajectory: Optional[list[float]] = Field(
         default=None,
         description="最近 7 天强度分数轨迹",
@@ -338,24 +340,6 @@ class SectorDetail(BaseModel):
     trend_direction: Optional[str] = Field(
         default=None,
         description="increasing / stable / decreasing（基于 7 天趋势）",
-    )
-    mainline_days: Optional[int] = Field(
-        default=None,
-        description="连续主线天数（用于检测 late_stage）",
-    )
-    # ── 波次计数器（v3.5 S2：以回撤结构判波，支撑生命周期折扣/续航评估）──
-    wave_days: Optional[int] = Field(
-        default=None,
-        description="当前波次持续天数（出框间隙≥2日+回撤≥10分→重置，用于生命周期折扣）",
-    )
-    wave_start_date: Optional[date] = Field(
-        default=None,
-        description="当前波次起始日期",
-    )
-    wave_peak_strength: Optional[float] = Field(
-        default=None,
-        ge=0.0, le=100.0,
-        description="当前波次峰值强度（滚动更新，用于计算回撤幅度）",
     )
     frame_group: Optional[str] = Field(
         default=None,
@@ -366,11 +350,7 @@ class SectorDetail(BaseModel):
         ge=0.0, le=1.0,
         description="过热严重度（0~1）。>0.5=exhausted, 0.3~0.5=warning, <0.3=normal",
     )
-    rrg: Optional[RRGQuadrant] = Field(
-        default=None,
-        description="RRG 四象限分类（Node 2 v3 状态机核心）",
-    )
-    # ── MEG 动能衰竭三态（§7.3 层1信号，2026-10-08 回测证真后新增）──
+    rrg: Optional[RRGQuadrant] = Field(default=None, description="RRG 四象限分类")
     momentum_state: Optional[str] = Field(
         default=None,
         description="动能衰竭三态：snap(两日断裂)/stall(滞涨)/thrust(推进)，基于 rrg_momentum_ema 两日衰减率",
@@ -379,18 +359,41 @@ class SectorDetail(BaseModel):
         default=None,
         description="RS-Momentum EMA 两日衰减率 (ema[t]-ema[t-2])/ema[t-2]，≤-0.30 判 snap",
     )
-    near_miss_conditions: Optional[list[str]] = Field(
-        default=None,
-        description="埋伏近失条件列表（差 1 条通过埋伏闸门时填充，供 Node 6 蓄水池观察）",
-    )
-    exit_pressure_days: Optional[int] = Field(
-        default=None,
-        description="退出压力计数器（状态机吸收原框 consecutive_low_days，日粒度去重）",
-    )
     break_signals: Optional[dict] = Field(
         default=None,
         description="破位判据输入快照（price_chg_5d/above_ma20/high20_pos/overheat_level/score_drop），"
                     "落盘供状态机决策离线复现（P2-5，2026-09-02 审核新增）",
+    )
+    launch_signal: Optional[LaunchSignal] = Field(default=None, description="启动信号（仅特征/诊断）")
+
+
+class Node2Diagnostics(BaseModel):
+    """Node 2 诊断输出（只观察，不构成候选资格）。"""
+    launch_watch: list[dict] = Field(
+        default_factory=list,
+        description="所有 continuous_phase=launch 的特征行逐条留痕（含 lane_hint/in_output）",
+    )
+    accumulation_watch: list[dict] = Field(
+        default_factory=list,
+        description="按 indicators['accumulation_score'] 降序 Top16（只观察）",
+    )
+    near_miss: list[dict] = Field(
+        default_factory=list,
+        description="吸筹近失（0.21 <= accumulation_score < 0.30，阈值为 node2.constants "
+                    "ACCUMULATION_WATCH_FLOOR × 0.7）按分数降序 Top10（只观察）",
+    )
+    top_by_strength: list[dict] = Field(
+        default_factory=list,
+        description="按 strength_score 降序 Top5（只观察）",
+    )
+    phase_data_quality: dict = Field(
+        default_factory=dict,
+        description="启动供给通道质量（mode/quick_universe_count/quick_valid_count/"
+                    "launch_candidates/launch_after_kline/unavailable_reasons）",
+    )
+    degradation_notes: list[str] = Field(
+        default_factory=list,
+        description="降级/缺数留痕（板块取数失败、维度缺失、无法映射的消费者诉求）",
     )
 
 
@@ -425,55 +428,35 @@ class ThemeFamily(BaseModel):
 
 
 class SectorContext(BaseModel):
-    """Node 2 输出：板块分析上下文"""
-    # ── 概念板块视角（短线题材）──
-    active_mainline: list[MainlineGroup] = Field(default_factory=list)
-    exhausted_mainline: list[SectorDetail] = Field(default_factory=list)
-    ambush: list[SectorDetail] = Field(default_factory=list)
-    near_miss_ambush: list[SectorDetail] = Field(
+    """Node 2 输出：板块特征 / 高召回候选 / 标签 / 诊断（node2.v2）。
+
+    v1（硬桶 `active_mainline`/`ambush`/`cooling_down`/...）已删除：Node 2 不再截断
+    universe，分组与候选由 Node 6 在同一 release 内自行融合。历史 v1 归档由
+    `src.got.node2.legacy_v1.sector_context_from_v1` 读取（仅回测/历史对比）。
+    """
+    schema_version: str = Field(default=NODE2_SCHEMA_VERSION, description="Node 2 契约版本")
+    # ── 特征（全量 analyzed 板块）──
+    features: list[SectorDetail] = Field(
         default_factory=list,
-        description="近失埋伏板块（差 1 条闸门未通过，供 Node 6 蓄水池观察）",
+        description="全量板块特征行（不截断、不分组）",
     )
-    defensive_rotation: list[SectorDetail] = Field(default_factory=list)
-    cooling_down: list[SectorDetail] = Field(
+    candidate_universe: list[str] = Field(
         default_factory=list,
-        description="高位降温（前主线回调但未破位，state=high_position_cooling）— 状态机 2026-08-17 新增",
+        description="高召回候选板块 code 列表（>=20 根有效 K 线 + lifecycle.data_status=ok；"
+                    "**不施加** strength/lane/accumulation 阈值），按 code 升序",
     )
-    top_by_score: list[SectorDetail] = Field(
-        default_factory=list,
-        description="评分最高的 N 个板块（参考用，不代表达标）",
-    )
-    early_watch: list[dict] = Field(
-        default_factory=list,
-        description="早段观察：strength≥80 但未进入 active/ambush/near-miss 的板块"
-                    "（含 state/age 线索；**只观察，不产生候选资格**）。legacy 输出。",
-    )
-    launch_watch: list[dict] = Field(
-        default_factory=list,
-        description="P1 回调兜底观察（enabled）：所有 continuous_phase=launch 的板块逐条留痕，"
-                    "`in_output=True` 表示已进入 active_mainline；**不设 Node 2 容量上限**。",
-    )
-    accumulation_watch: list[dict] = Field(
-        default_factory=list,
-        description="低位吸筹观察（enabled）：旧 ambush_score_v2 口径，只观察、不路由候选。",
-    )
+    diagnostics: Node2Diagnostics = Field(default_factory=Node2Diagnostics)
     phase_lookup: dict[str, dict] = Field(
         default_factory=dict,
         description="板块名 → LifecycleInfo 原始字典（全量 analyzed，供 Node 6 合成 detail 回填年龄）",
     )
-    phase_data_quality: dict = Field(
-        default_factory=dict,
-        description="启动供给通道质量（mode/quick_universe_count/quick_valid_count/"
-                    "launch_candidates/launch_after_kline/unavailable_reasons）",
-    )
 
-    # ── 新增：行业板块视角（中期趋势）──
+    # ── 行业板块视角（中期趋势）──
     industry_top: list[SectorDetail] = Field(
         default_factory=list,
         description="行业板块 Top 10（按百分位评分排名，独立于概念板块）",
     )
-
-    # ── 新增：主线家族视角 ──
+    # ── 主线家族视角 ──
     theme_families: list[ThemeFamily] = Field(
         default_factory=list,
         description="主线家族（~10 个，含家族强度和题材地位）",
@@ -492,29 +475,29 @@ class SectorContext(BaseModel):
         description="节点健康度：normal / degraded / failed（degraded 时下游走降级路径）",
     )
 
-    # ── P0-1: 全量板块→强度映射（供 Node 6 升格消费）──
+    # ── 全量板块→强度映射（供 Node 6 升格消费）──
     strength_lookup: dict[str, float] = Field(
         default_factory=dict,
         description="板块名→当日强度评分（覆盖全量 analyzed 板块，Node 6 升格时查表）",
     )
-    # ── 过热降权链路（Part 1: 过热评分降权）──
+    # ── 过热降权链路 ──
     overheat_lookup: dict[str, float] = Field(
         default_factory=dict,
         description="板块名→当日过热严重度(0~1)，覆盖全部参与评分板块，Node 6 透传到 SectorIntel",
+    )
+    frame_group_lookup: dict[str, str] = Field(
+        default_factory=dict,
+        description="板块名→家族名（覆盖全量 analyzed 板块，合成 detail 回退时查表）",
     )
     crowded_families: list[str] = Field(
         default_factory=list,
         description="拥挤家族名称列表（家族内 >=3 板块 severity>0.3），用于追加降权；"
                     "口径为工程启发式（B3 裁决 2026-09-28：维持现状+口径标注，不停产不新增接线）",
     )
-    frame_group_lookup: dict[str, str] = Field(
-        default_factory=dict,
-        description="板块名→家族名（覆盖全量 analyzed 板块，合成 detail 回退时查表），用于拥挤降权",
-    )
     # Q2 audit: THS 板块热度（供 Node 6 G2/G3 闸门消费）
     ths_hot_sectors: dict[str, float] = Field(
         default_factory=dict,
-        description="同花顺板块热度 {板块名: 热度值}，供 Node 6 埋伏通道 G2/G3 闸门消费（替代恒空的 associated_sectors）"
+        description="同花顺板块热度 {板块名: 热度值}，供 Node 6 埋伏通道 G2/G3 闸门消费",
     )
     # ── H1 持仓供数（2026-10-27 持仓模块三原则接线，原则②）──
     holdings_sectors: list[SectorDetail] = Field(
@@ -536,15 +519,9 @@ class SectorContext(BaseModel):
                     "overrides, would_flip_count, threshold, cache_hits, skipped_*}。"
                     "shadow 态只记「若兜底会改判的板块清单」，frame_group 逐字节不变；"
                     "off 态恒为 None（缺省，不触网不算向量）；enabled 才真改判。"
-                    "阈值 score/margin 为未标定工程启发式，转正前由 shadow 读数收紧。"
-                    "【按 #5a 先例：不进 R-B8/幂等不变组，按设计 SKIP】",
+                    "阈值 score/margin 为未标定工程启发式，转正前由 shadow 读数收紧。",
     )
 
-
-
-# =============================================================================
-# Node 3: 资金面分析
-# =============================================================================
 
 class CapitalEvidence(BaseModel):
     """资金面证据（实时 T+0 维度）"""
@@ -880,10 +857,10 @@ class SectorIntel(BaseModel):
     sector_name: str
     sector_code: str = ""
     sector_type: str = Field(default="concept", description="concept / industry")
-    board_state: Optional[str] = Field(
+    phase: Optional[str] = Field(
         default=None,
-        description="Node 2 状态机原始态（active_mainline / ambush / high_position_cooling / "
-                    "exhausted_mainline / defensive_rotation / neutral）。H1 持仓补入通道据此判断"
+        description="Node 2 连续相位（dormant / launch / expansion / mature / decline，"
+                    "取 lifecycle.continuous_phase）。H1 持仓补入通道据此判断"
                     "「板块是否仍被 Node 2 认定为可持有」，避免 lifecycle 缺失时误落 40/60 降温档。",
     )
     # ── 板块角色（主线/埋伏区分）──
@@ -892,10 +869,10 @@ class SectorIntel(BaseModel):
         description="mainline / ambush / cooling / independent / holding"
                     "（holding=H1 持仓补入，仅存于 UnifiedContext.holdings_intel，不进选股通道）",
     )
-    lane: Optional[str] = Field(
+    lane_hint: Optional[str] = Field(
         default=None,
-        description="Node 2 输出桶归属（mainline/ambush/cooling/exhausted/defensive）；"
-                    "enabled 下 state 不再产出 ambush，角色判断读 lane",
+        description="Node 2 车道提示（mainline/launch/ambush/cooling/exhausted/defensive/neutral），"
+                    "**仅描述**；角色判断读 sector_role + phase",
     )
     entry_role: Optional[str] = Field(
         default=None,
@@ -1422,13 +1399,13 @@ class UnifiedScoringResult(BaseModel):
         default=None,
         description="生命周期阶段来源：sector_intel=confirmed 直接命中 / anchor=中继锚点板块 / extended=Node2 全量降级 / none=三路全落空（None 阶段）",
     )
-    # ── 埋伏道拆分 v2 拦点#6：入场分道标识 ──
-    # 词表说明：生产 passthrough 携带 screener 内部词表 "active_mainline"/"ambush"；
-    # default "mainline" 仅为 Schema 兜底缺省（无 stock 来源时），所有闸门均判 == "ambush"，
-    # 兜底值永不等价 ambush → 语义安全。禁止在 passthrough 处 remap（保持 house vocabulary 原样）。
+    # ── 入场分道标识（node2.v2：screener `sector_type` = Node 2 `lane_hint`）──
+    # 词表：mainline / launch / ambush / cooling / exhausted / defensive / neutral。
+    # 缺省 ""= 身份缺失（未 passthrough）→ 分道按 unknown 保守档，**不**默认给主线权重。
     sector_type: str = Field(
-        default="mainline",
-        description="入场分道: active_mainline/ambush（screener 内部词表，生产 passthrough 原样）；mainline 为 Schema 兜底缺省（埋伏道拆分 v2 拦点#6）",
+        default="",
+        description="入场分道: mainline/launch/ambush/cooling/exhausted/defensive/neutral"
+                    "（= Node 2 lane_hint，生产 passthrough 原样）；""= 身份缺失 → unknown 保守档",
     )
     # ── H1/H2/H3 持仓模块接线字段（2026-10-27）──
     capital_data_missing: Optional[bool] = Field(
@@ -1447,7 +1424,7 @@ class UnifiedScoringResult(BaseModel):
     sector_confirmed_guard: bool = Field(
         default=False,
         description="（H2）sector_confirmed 守卫是否生效（板块仍被确认——选股通道 actionable + "
-                    "role∈{mainline,ambush}，或 H1 持仓补入通道 board_state∈{active_mainline,ambush,"
+                    "role∈{mainline,ambush}，或 H1 持仓补入通道 lane_hint/phase 命中主线族"
                     "high_position_cooling}——但 lifecycle 缺失 → hold 而非 40/60 降温档）。"
                     "缺省 enabled（2026-10-27 用户裁决转正）；置 shadow 时 applied action 不变、只留提案，off 为 kill-switch。",
     )

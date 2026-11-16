@@ -889,7 +889,7 @@ class TestGA2PositionScalars(unittest.TestCase):
     def test_build_sector_kline_lookup_reads_indicators(self):
         """选股侧 lookup：读 indicators 三标量建缓存。"""
         s = _screener()
-        ctx = {"sector_context": {"ambush": [
+        ctx = {"sector_context": {"features": [
             {"name": "黄金概念", "indicators": {
                 "pos_close": 10.0, "pos_high20": 10.3, "pos_ma20": 10.0}},
             {"name": "白银概念", "indicators": {}},  # 无三标量 → 不进缓存
@@ -911,7 +911,7 @@ class TestGA2PositionScalars(unittest.TestCase):
             "铜概念": [{"event_date": (today + timedelta(days=5)).isoformat(),
                        "confidence": 0.8}],
         })
-        sector_ctx = {"sector_context": {"ambush": [
+        sector_ctx = {"sector_context": {"features": [
             {"name": "黄金概念", "indicators": {
                 "pos_close": 10.0, "pos_high20": 10.3, "pos_ma20": 10.0}},  # safe
             {"name": "铜概念", "indicators": {
@@ -935,7 +935,7 @@ class TestGA2PositionScalars(unittest.TestCase):
             "新板块": [{"event_date": (today + timedelta(days=5)).isoformat(),
                        "confidence": 0.8}],
         })
-        sector_ctx = {"sector_context": {"ambush": [
+        sector_ctx = {"sector_context": {"features": [
             {"name": "新板块", "indicators": {}},  # 无三标量
         ]}}
         sector_kline = s._build_sector_kline_lookup(sector_ctx)

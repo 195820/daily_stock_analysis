@@ -62,7 +62,8 @@ class Observation:
     board_name: str
     theme_id: str
     strength: Optional[float]
-    state: str                     # 内部真实 state（仅特征，不参与分段）
+    state: str                     # [历史] v1 内部 state；v2 起恒空（仅保留列审计）
+    lane_hint: str = ""            # node2.v2 车道提示（仅特征，不参与分段）
     in_active_output: bool = False
     in_ambush_output: bool = False
     in_near_miss_output: bool = False
@@ -90,6 +91,7 @@ class Observation:
             "theme_id": self.theme_id,
             "strength": None if self.strength is None else round(float(self.strength), 2),
             "state": self.state,
+            "lane_hint": self.lane_hint,
             "in_active_output": self.in_active_output,
             "in_ambush_output": self.in_ambush_output,
             "in_near_miss_output": self.in_near_miss_output,
@@ -243,6 +245,7 @@ def build_observations(
             theme_id=code,
             strength=row.get("strength_score"),
             state=str(row.get("state") or ""),
+            lane_hint=str(row.get("lane_hint") or ""),
             in_active_output=bool(flags.get("active")),
             in_ambush_output=bool(flags.get("ambush")),
             in_near_miss_output=bool(flags.get("near_miss")),
@@ -663,17 +666,27 @@ def _bucket_codes(items: Iterable[Any]) -> Dict[str, bool]:
 def membership_from_sector_ctx(sector_ctx: Any) -> Dict[str, Dict[str, bool]]:
     if sector_ctx is None:
         return {}
-    buckets = {
-        "active": ("active_mainline", "exhausted_mainline"),
-        "ambush": ("ambush",),
-        "near_miss": ("near_miss_ambush",),
-        "top": ("top_by_score",),
-    }
     membership: Dict[str, Dict[str, bool]] = {}
-    for flag, names in buckets.items():
-        for field_name in names:
-            for key in _bucket_codes(getattr(sector_ctx, field_name, []) or []):
+    for detail in (getattr(sector_ctx, "features", None) or []):
+        keys = [k for k in (_item_code(detail), _item_name(detail)) if k]
+        lane = getattr(detail, "lane_hint", None)
+        flags = []
+        if lane in ("mainline", "launch"):
+            flags.append("active")
+        elif lane == "ambush":
+            flags.append("ambush")
+        for key in keys:
+            for flag in flags:
                 membership.setdefault(key, {})[flag] = True
+    diagnostics = getattr(sector_ctx, "diagnostics", None)
+    for flag, attr in (("near_miss", "near_miss"), ("top", "top_by_strength")):
+        for entry in (getattr(diagnostics, attr, None) or []):
+            for key in (
+                str(_item_get(entry, "code") or "").strip(),
+                str(_item_get(entry, "name") or "").strip(),
+            ):
+                if key:
+                    membership.setdefault(key, {})[flag] = True
     return membership
 
 
@@ -756,23 +769,22 @@ def state_rows_from_sector_ctx(sector_ctx: Any) -> List[Dict[str, Any]]:
     if sector_ctx is None:
         return []
     strengths = getattr(sector_ctx, "strength_lookup", None) or {}
-    fields = (
-        "active_mainline", "exhausted_mainline", "ambush", "near_miss_ambush",
-        "defensive_rotation", "cooling_down", "top_by_score", "industry_top",
-    )
     rows: Dict[str, Dict[str, Any]] = {}
-    for field_name in fields:
-        for item in _iter_items(getattr(sector_ctx, field_name, []) or []):
-            code = _item_code(item)
-            name = _item_name(item)
-            if not code or not name or code in rows:
-                continue
-            rows[code] = {
-                "sector_code": code,
-                "sector_name": name,
-                "strength_score": strengths.get(name),
-                "state": _item_state(item),
-            }
+    features = list(getattr(sector_ctx, "features", None) or [])
+    features.extend(getattr(sector_ctx, "holdings_sectors", None) or [])
+    for item in features:
+        code = _item_code(item)
+        name = _item_name(item)
+        if not code or not name or code in rows:
+            continue
+        rows[code] = {
+            "sector_code": code,
+            "sector_name": name,
+            "strength_score": strengths.get(name, getattr(item, "strength_score", None)),
+            # v2：趋势连续性以车道为状态（`state` 列保留历史审计，不再写入）
+            "state": "",
+            "lane_hint": str(getattr(item, "lane_hint", None) or ""),
+        }
     return sorted(rows.values(), key=lambda r: r["sector_code"])
 
 
@@ -851,6 +863,7 @@ class ThemeLedgerStore:
                     board_name=obs.board_name,
                     strength=obs.strength,
                     state=obs.state,
+                    lane_hint=obs.lane_hint,
                     in_active_output=obs.in_active_output,
                     in_ambush_output=obs.in_ambush_output,
                     in_near_miss_output=obs.in_near_miss_output,
@@ -1060,7 +1073,9 @@ def build_and_persist(
                 "sector_code": r.sector_code,
                 "sector_name": r.sector_name,
                 "strength_score": r.strength_score,
-                "state": r.state,
+                # v2：`state` 停写（历史行只读），车道从 `lane_hint` 读
+                "state": r.state or "",
+                "lane_hint": getattr(r, "lane_hint", None) or "",
             }
             for r in rows
         ]
@@ -1183,6 +1198,7 @@ def _obs_from_record(record: Any) -> Observation:
         theme_id=record.theme_id or record.board_code,
         strength=record.strength,
         state=record.state or "",
+        lane_hint=getattr(record, "lane_hint", None) or "",
         in_active_output=bool(record.in_active_output),
         in_ambush_output=bool(record.in_ambush_output),
         in_near_miss_output=bool(record.in_near_miss_output),

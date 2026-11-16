@@ -568,8 +568,8 @@ def aux_shadow_counter() -> tuple[bool, str, list[str]]:
 
 
 def aux_sector_tracking_date() -> tuple[bool, str, list[str]]:
-    """sector_analysis.py 的 3 个 loader 是否用 tracking_date < today 排除当天。"""
-    lines = _read("nodes/sector_analysis.py").splitlines()
+    """node2/persistence.py 的 3 个 loader 是否用 tracking_date < today 排除当天。"""
+    lines = _read("node2/persistence.py").splitlines()
     functions = ("_load_prev_actionable_boards", "_load_all_sector_trends", "_load_prev_state")
     missing, ok = [], []
     for func in functions:
