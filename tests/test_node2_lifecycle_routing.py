@@ -432,7 +432,7 @@ class TestSingleTimeWeight(TestCase):
         score, *_ = agg._compute_sector_scores("加速", d)
         self.assertAlmostEqual(score, 70.0, places=4)
 
-    def test_time_weight_applied_once_after_glue(self):
+    def test_time_weight_applied_once_when_ranking_enabled(self):
         from src.got.nodes.aggregator import AggregatorNode
 
         d = detail("880001", "成熟", strength=80.0,

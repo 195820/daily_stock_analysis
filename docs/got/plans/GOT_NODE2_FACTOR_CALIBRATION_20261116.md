@@ -8,14 +8,14 @@
 
 ## 0. 结论摘要
 
-1. **beta 假说被证伪（方向相反）**：Q5−Q1 负 spread 集中在**上涨日**（T+5/10/20 分别为
+1. **beta 判别力不足（57 日窗；纯 beta 解释不充分）**：Q5−Q1 负 spread 集中在**上涨日**（T+5/10/20 分别为
    −0.96% / −2.43% / −1.30%，CI95 下界全部 < 0），下跌日不显著（−0.20% / −0.83% / −1.39%，
    CI95 全部含 0）。强度因子不是「高 beta 在跌市补跌」，更像「上涨日追高后的短期反转」。
-2. **不是全因子反向**：T+5 `price_momentum` IC +0.014（[−0.076, +0.093]）、`breadth_health`
-   −0.034（[−0.104, +0.046]）均无信号；显著负的是 `turnover_expansion` −0.111
-   （[−0.174, −0.044]）与 `relative_strength` −0.096（[−0.193, −0.004]）。审计 P0 原假设
-   「PM+RS 合占 0.55 权重拖累」只成立一半：**RS 拖累、PM 不拖累**；`turnover_expansion`
-   是三个窗口唯一 CI 全部 < 0 的因子。
+2. **不是全因子反向（57 日窗）**：T+5 `price_momentum` IC +0.014（[−0.076, +0.093]）、
+   `breadth_health` −0.034（[−0.104, +0.046]）均无信号；`turnover_expansion` −0.111
+   （[−0.174, −0.044]）与 `relative_strength` −0.096（[−0.193, −0.004]）为负。
+   **TE 是头号嫌疑（待扩史 FDR 复核）**；审计 P0 原假设「PM+RS 合占 0.55 权重拖累」只成立
+   一半：RS 拖累、PM 不拖累。Phase 5 扩史 OOS 中 TE IC ≈ 0（+0.0004），见 §11。
 3. **所有权重臂未过闸门**：`baseline` / `no_te` / `no_te_rs` / `pm_only` / `bh_only` / `inverse`
    的 top3/top5 超额 CI95 下界**全部 < 0**（T+5/T+10/T+20）。按计划 Phase 2 验收闸门
    （CI95 下界 > 0）→ **不进入 Phase 3 新分布基线、不进 shadow、不切生产**。
@@ -240,6 +240,16 @@ label 的全排列（listwise，低于计划逐板 1700 次的预算）；`tempe
 框架敏感性：neutral / bull / bear 三套 system 模板，差异仅一句框架提示。对照臂：同一短名单内
 `strength` 排序（universe）与最低 strength（inverse）。
 
+**核心结论（先于表格）**：短名单等权 null 为 −0.43% [−0.89, +0.06]，与所有排序臂同量级；
+也就是说，在同一短名单内，规则 strength、逆向、LLM 三者的 top3 都与「随机 top-k 子集」的期望
+统计不可分。负 alpha 来自**短名单构成（因子）**，不是排名层。这支持「排名器不产生 alpha」，
+**不支持**「闸门栈冗余可删」——闸门本身没有被消融（Phase 3 未触发）。
+
+审计口径：57 日 × 3 框架 = **171 次调用，invalid 0/171**；模型 `deepseek/deepseek-v4-flash`，
+`temperature=0`；每条记录归档 `prompt_sha256` + `system_sha256`（三套 system 模板另在
+`prompt_hashes` 冻结）。短名单等权 null 为事后按归档 panel 补算（随机 top-k 期望 = 短名单等权
+均值）；脚本已加该臂，旧 run 的 summary 已补 `metrics.shortlist_eq` 与 `run_stats`。
+
 **读数**（57 日，T+5；超额 = 组均值 − 同日全宇宙基准 −0.4488%）：
 
 | 臂 | top1 | top3 | top5 |
@@ -252,11 +262,27 @@ label 的全排列（listwise，低于计划逐板 1700 次的预算）；`tempe
 | LLM bear | −0.71% [−1.96, +0.49] | −0.46% [−1.36, +0.36] | −0.38% [−1.12, +0.36] |
 
 **判定**：所有臂 CI95 含 0，**无臂通过「下界 >0」闸门** → 不进 shadow/生产。LLM neutral/bull 与
-`universe` 打平（±0.05pp），bear 更差（−0.46%），框架敏感性体现为叙事偏置噪声；相对短名单等权
-null（−0.43%），LLM top3/top5 仅好 0.1–0.2pp、top1 更差，不能证明排序器有 alpha。负 alpha 的主要
-来源是**短名单/因子本身**（等权 30 板已 −0.43%），不是排名器。
+`universe` 同量级（±0.05pp），bear 更差（−0.46%），框架敏感性体现为叙事偏置噪声；相对短名单等权
+null（−0.43%），LLM top3/top5 仅好 0.1–0.2pp、top1 更差，**本样本未检出 alpha（低功效）**。
+负 alpha 的主要来源是**短名单/因子本身**（等权 30 板已 −0.43%），不是排名器。
 
 **v1→v2 变更说明**：v1 输入漏掉 `turnover_expansion`（审计中唯一三窗口 CI 全 <0 的因子）；v2
 改为喂全部 `STRENGTH_FACTORS` 四维，LLM 信息严格多于 Node 6 融合（后者不含 TE 直接项）。
 因此 v2 仍未过闸的结论是**保守**的；若未来某版通过，需先归因是否由 TE 反转信息驱动。
 prompt 版本与 system 模板 hash 随 v2 一并冻结（见 §8）。
+
+## 11. Phase 5 更新（扩史复核，2026-11-16）
+
+扩史报告：[`GOT_NODE2_PHASE5_REPORT_20261116.md`](GOT_NODE2_PHASE5_REPORT_20261116.md)；
+预注册：[`GOT_NODE2_PHASE5_PREREGISTRATION_20261116.md`](GOT_NODE2_PHASE5_PREREGISTRATION_20261116.md)。
+
+- 样本：缓存 581 日（2024-06-18 起）→ 复核 574 日（train 58 / OOS 516），无缺交易日。
+- **本报告 §0–§10 的 57 日结论未在 OOS 复现**：
+  - 上涨日负 spread：train −0.96% [−2.11,−0.06] → OOS +0.22% [−0.13,+0.57]；
+  - TE 负 IC：train −0.120（FDR q=0.043）→ OOS +0.0004（q=0.751）；
+  - composite IC：train −0.079（q=0.130）→ OOS +0.008（q=0.751）；
+  - 所有权重臂 OOS top3 block CI 下界 <0，无臂过闸；`shortlist_eq` ≈0；
+  - time_weight paired：train −0.82% [−1.58,−0.15] → OOS +0.08% [−0.30,+0.46]。
+- 因此：**不翻符号、不改权重、不调 `PRE_RANK_K`、不触发 Phase 3**；
+  `GOT_NODE2_TIME_WEIGHT_RANKING=0` 维持 provisional（生产锚链 A/B 检验无效力，复验期限延后）。
+- 本报告保留为 **train 窗记录**；跨窗判定以 Phase 5 报告为准。

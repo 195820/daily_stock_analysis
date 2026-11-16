@@ -194,7 +194,6 @@ def run_audit(
     framings: tuple[str, ...] = ("neutral",),
     ks: tuple[int, ...] = DEFAULT_KS,
     max_days: int = 80,
-    model: Optional[str] = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     cache_payload = _load_json(OHLCV_CACHE) or {}
@@ -211,7 +210,6 @@ def run_audit(
         "forward_days": forward_days,
         "shortlist_k": SHORTLIST_K,
         "temperature": 0.0,
-        "model_arg": model,
         "framings": list(framings),
         "days": [],
         "metrics": {},
@@ -235,6 +233,10 @@ def run_audit(
         if idx_candidate is None or idx_candidate + forward_days >= len(dates):
             continue
         archived.append(candidate)
+    adapter = None
+    if not dry_run:
+        from src.agent.llm_adapter import LLMToolAdapter
+        adapter = LLMToolAdapter()
     for day_dir in archived[-max_days:]:
         day = datetime.strptime(day_dir.name, "%Y%m%d").date()
         iso = day.isoformat()
@@ -289,11 +291,16 @@ def run_audit(
             record = {
                 "framing": framing,
                 "prompt_sha256": prompt_sha,
+                "system_sha256": PROMPT_HASHES[framing],
                 "messages": messages,
                 "panel": panel,
             }
             if dry_run:
-                day_record[framing] = {"prompt_sha256": prompt_sha, "dry_run": True}
+                day_record[framing] = {
+                    "prompt_sha256": prompt_sha,
+                    "system_sha256": PROMPT_HASHES[framing],
+                    "dry_run": True,
+                }
                 continue
             ranking = None
             last_error = None
@@ -317,6 +324,7 @@ def run_audit(
             record["error"] = last_error
             day_record[framing] = {
                 "prompt_sha256": prompt_sha,
+                "system_sha256": PROMPT_HASHES[framing],
                 "parsed": ranking is not None,
                 "error": last_error,
             }
@@ -359,7 +367,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--forward-days", type=int, default=5)
     parser.add_argument("--max-days", type=int, default=80)
     parser.add_argument("--framings", default="neutral,bull,bear")
-    parser.add_argument("--model", default="")
     parser.add_argument("--dry-run", action="store_true", help="只构造 prompt 与映射，不调用 LLM")
     parser.add_argument("--json", default="data/_replay/node2_llm_direct/summary.json")
     args = parser.parse_args(argv)
@@ -376,7 +383,6 @@ def main(argv: Optional[list[str]] = None) -> int:
         framings=framings,
         ks=ks,
         max_days=args.max_days,
-        model=args.model or None,
         dry_run=args.dry_run,
     )
 

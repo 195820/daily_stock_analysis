@@ -48,3 +48,38 @@ def test_walk_forward_splits_count():
     # 不足一窗 → 不产出（不虚构切分）
     assert list(walk_forward_splits(5, train=4, test=2)) == []
     assert list(walk_forward_splits(100, train=0, test=5)) == []
+
+
+def test_block_bootstrap_stats_positive_series():
+    from src.got.backtest_discipline import block_bootstrap_stats
+
+    by_date = {f"2026-01-{i:02d}": [0.01] for i in range(1, 21)}
+    stats = block_bootstrap_stats(by_date, block_len=5, n_bootstrap=300, seed=7)
+    assert stats["n_days"] == 20
+    assert stats["n_blocks"] == 4
+    assert stats["effective_days"] == 4.0
+    assert stats["ci95"][0] > 0          # 全正 → 下界为正
+    assert stats["p_gt0"] < 0.05         # 显著正向
+    assert block_bootstrap_stats({})["n_days"] == 0
+
+
+def test_block_bootstrap_stats_deterministic():
+    from src.got.backtest_discipline import block_bootstrap_stats
+
+    by_date = {f"2026-02-{i:02d}": [0.005 * (i % 7)] for i in range(1, 29)}
+    a = block_bootstrap_stats(by_date, block_len=5, n_bootstrap=200, seed=11)
+    b = block_bootstrap_stats(by_date, block_len=5, n_bootstrap=200, seed=11)
+    assert a == b
+    assert a["block_len"] == 5
+
+
+def test_bh_fdr_known_example():
+    from src.got.backtest_discipline import bh_fdr
+
+    q = bh_fdr([0.01, 0.04, 0.03, 0.002])
+    assert q is not None
+    assert all(0.0 <= v <= 1.0 for v in q)
+    # 最小 p 的 q 最小；q 随 p 单调不减
+    ordered = [q[i] for i in sorted(range(4), key=lambda i: [0.01, 0.04, 0.03, 0.002][i])]
+    assert ordered == sorted(ordered)
+    assert bh_fdr([None, 0.5]) == [None, 0.5]

@@ -196,15 +196,23 @@
 
 Phase 1 三实验（[报告](plans/GOT_NODE2_FACTOR_CALIBRATION_20261116.md)）：强度因子在 57 日窗口
 T+5/10/20 方向为负（composite IC −0.075/−0.127/−0.103），5 个候选权重臂 + inverse 的 top3/top5
-CI95 下界全部 <0 → 不改 `STRENGTH_WEIGHTS`、不切生产。**闸门栈债务不为零但未变**：现有闸门仍标定
-在同一（负向）分布上，Phase 3 消融的触发条件「因子换血后阈值证据过期」不成立；待新排序因子通过
-「top-k 超额 CI95 下界 >0」后，按报告 §9 的 6 组对象做分组消融。
+CI95 下界全部 <0 → 不改 `STRENGTH_WEIGHTS`、不切生产。**Phase 5 扩史复核**
+（[报告](plans/GOT_NODE2_PHASE5_REPORT_20261116.md)，581 缓存日 → train 58 / OOS 516）：
+57 日结论**未在 OOS 复现**——上涨日 spread train −0.96% [−2.11,−0.06] → OOS +0.22%
+[−0.13,+0.57]；TE IC train −0.120（FDR q=0.043）→ OOS +0.0004（q=0.751）；composite
+train −0.079（q=0.130）→ OOS +0.008（q=0.751）；OOS top3 所有臂 block CI95 下界 <0、
+`shortlist_eq` ≈0 → 无臂过闸。**闸门栈债务不为零但未变**：现有闸门仍标定在同一分布上，
+Phase 3 消融的触发条件「因子换血后阈值证据过期」不成立。
 
-- **P-1（待下一轮）**：寻找正 IC 排序因子（反转/低波动/资金/催化），gate = top-k 超额 CI95 下界 >0；
-  本轮已验证 PM/BH 近零、TE/RS 显著负，不要再调权重或 `PRE_RANK_K`。
-- **P-2（依赖 P-1）**：Phase 3 闸门消融（清单见报告 §9）。
+- **P-1（待下一轮）**：寻找正 IC 排序因子（反转/低波动/资金/催化），gate = OOS top3 超额
+  block CI95 下界 >0 且 BH-FDR q<0.10；57 日负 IC 只作训练窗线索，不再据此调权重或 `PRE_RANK_K`。
+- **P-2（依赖 P-1）**：Phase 3 闸门消融（清单见校准报告 §9）。
 - **P-3（观察）**：launch 降级观察后，生产相位链下 launch 前向超额 CI95 下界 >0 再恢复接线；
-  `GOT_NODE2_TIME_WEIGHT_RANKING` 缺省 0（关闭排序乘子），生产锚链复验后再评估恢复。
+  Phase 5 未重测 launch（本轮覆盖因子/权重/time_weight）。
+- **P-4（provisional）**：`GOT_NODE2_TIME_WEIGHT_RANKING=0` 维持关闭但未转正——代理链
+  paired T+5 train −0.82% [−1.58,−0.15] → OOS +0.08% [−0.30,+0.46]；生产锚链 top3 仅
+  1/58 日改变（检验无效力）。复验期限 = 归档候选集扩到全量 analyzed 板块后的生产 A/B；
+  不复现负贡献则恢复 `=1`。
 
 ---
 ## 2. 0902 报告 15 项的**处置表**

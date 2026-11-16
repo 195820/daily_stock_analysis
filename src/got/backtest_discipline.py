@@ -147,3 +147,84 @@ def date_cluster_bootstrap_ci(
     hi_pct = (1 + ci) / 2 * 100
     lo, hi = np.percentile(means, [lo_pct, hi_pct])
     return (round(float(lo), 4), round(float(hi), 4))
+
+
+def block_bootstrap_stats(
+    values_by_date: "Mapping[str, Sequence[float]]",
+    *,
+    block_len: int = 5,
+    n_bootstrap: int = 2000,
+    ci: float = 0.95,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """按日聚合后的 moving-block bootstrap（块长=持有期，处理重叠窗口自相关）。
+
+    与 `date_cluster_bootstrap_ci` 的区别：后者按「日」独立重采样，仍假设相邻交易日的
+    持有期收益不相关；当持有期 h>1 时相邻日样本高度重叠，IID 日簇会低估方差。
+    本函数先把每个交易日压成日均值，再按 `block_len` 连续块循环重采样。
+
+    返回 mean / ci95 / p_gt0（均值≤0 的概率，正向声明用）/ p_lt0（均值≥0 的概率，
+    负向声明用）/ n_days / n_blocks / effective_days。空输入返回零值。
+    """
+    keys = sorted(values_by_date)
+    per_day: List[float] = []
+    for key in keys:
+        vals = [float(v) for v in values_by_date[key] if v is not None]
+        if vals:
+            per_day.append(float(np.mean(vals)))
+    n = len(per_day)
+    if n == 0:
+        return {
+            "mean": 0.0, "ci95": [0.0, 0.0], "p_gt0": 1.0, "p_lt0": 1.0,
+            "n_days": 0, "n_blocks": 0, "effective_days": 0.0,
+            "block_len": max(1, int(block_len)),
+        }
+    arr = np.asarray(per_day, dtype=float)
+    block_len = max(1, min(int(block_len), n))
+    n_blocks = int(np.ceil(n / block_len))
+    rng = np.random.default_rng(seed)
+    offsets = np.arange(block_len)
+    means: List[float] = []
+    for _ in range(int(n_bootstrap)):
+        starts = rng.integers(0, n, size=n_blocks)
+        idx = (starts[:, None] + offsets[None, :]) % n
+        sample = arr[idx.reshape(-1)][:n]
+        means.append(float(sample.mean()))
+    boot = np.asarray(means, dtype=float)
+    lo_pct = (1 - ci) / 2 * 100
+    hi_pct = (1 + ci) / 2 * 100
+    lo, hi = np.percentile(boot, [lo_pct, hi_pct])
+    b = len(boot)
+    return {
+        "mean": round(float(arr.mean()), 6),
+        "ci95": [round(float(lo), 4), round(float(hi), 4)],
+        "p_gt0": round(float((np.sum(boot <= 0.0) + 1) / (b + 1)), 4),
+        "p_lt0": round(float((np.sum(boot >= 0.0) + 1) / (b + 1)), 4),
+        "n_days": n,
+        "n_blocks": n_blocks,
+        "effective_days": round(n / block_len, 1),
+        "block_len": block_len,
+    }
+
+
+def bh_fdr(pvalues: Sequence[Optional[float]]) -> List[Optional[float]]:
+    """Benjamini-Hochberg q 值（与输入等长；None 原样保留）。
+
+    家族内按 p 升序，q_i = min_{j>=i} p_j * m / j，再 clip 到 [0,1]。
+    用于「逐臂 CI 闸门」之外的第二道「显著性声明」闸；不做选择，只做校正。
+    """
+    pairs = [(float(p), i) for i, p in enumerate(pvalues) if p is not None]
+    m = len(pairs)
+    out: List[Optional[float]] = [None] * len(pvalues)
+    if m == 0:
+        return out
+    pairs.sort(key=lambda row: (row[0], row[1]))
+    q = [0.0] * m
+    running = 1.0
+    for rank in range(m, 0, -1):
+        p, idx = pairs[rank - 1]
+        running = min(running, p * m / rank)
+        q[rank - 1] = min(1.0, max(0.0, running))
+    for (p, idx), qv in zip(pairs, q):
+        out[idx] = round(qv, 4)
+    return out

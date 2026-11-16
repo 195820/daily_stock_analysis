@@ -89,13 +89,37 @@
   消融回测留待新排序因子通过「top-k 超额 CI95 下界 >0」后执行。
 - **Phase 4 LLM 直判（未过闸）**：K=30 匿名 listwise、temperature 0、prompt `node2-llm-direct-v2`
   （system hash neutral `f1e57cb6…` / bull `95fe53cb…` / bear `2839fa73…`），57 日 × 3 框架 =
-  171 次调用。T+5 top3 超额：neutral −0.28% [−1.10,+0.50]、bull −0.32% [−1.13,+0.44]、
-  bear −0.46% [−1.36,+0.36]；`universe` −0.33% [−1.11,+0.44]；短名单等权 null −0.43%
-  [−0.89,+0.06]。全部 CI 含 0 → **不进入 shadow/生产**；LLM 与规则栈打平、bear 更差，
-  负 alpha 主要来自短名单/因子（等权 30 板已 −0.43%）。归档
-  `data/_replay/node2_llm_direct/summary.json`。
+  171 次调用（n=57/框架，**invalid 0/171**；模型 `deepseek/deepseek-v4-flash`；每条记录
+  `prompt_sha256` + `system_sha256`）。T+5 top3 超额：neutral −0.28% [−1.10,+0.50]、
+  bull −0.32% [−1.13,+0.44]、bear −0.46% [−1.36,+0.36]；`universe` −0.33% [−1.11,+0.44]；
+  短名单等权 null −0.43% [−0.89,+0.06]（**事后按归档 panel 补算**；随机 top-k 期望=等权均值；
+  脚本已加该臂，旧 run 的 summary 已回填 `metrics.shortlist_eq`/`run_stats`/`system_sha256`）。
+  全部 CI 含 0 → **不进入 shadow/生产**；LLM 与规则栈同量级、bear 更差，**本样本未检出 alpha
+  （低功效）**。负 alpha 主要来自短名单/因子（等权 30 板已 −0.43%），不是排名器；闸门未被消融，
+  不能据此判「闸门栈冗余」。v2 补齐 `turnover_expansion`（四维输入），LLM 信息严格多于
+  Node 6 融合，未过闸结论保守。归档 `data/_replay/node2_llm_direct/summary.json`。
 - **产物**：`data/_replay/node2_v2_universe_backtest_h{5,10,20}_regime.json`、
-  `data/_replay/node2_single_factor_audit.json`、`data/_replay/node2_time_weight_ab_h5.json`。
+  `data/_replay/node2_single_factor_audit.json`、`data/_replay/node2_time_weight_ab_h5.json`、
+  `data/_replay/node2_llm_direct/summary.json`。
+- **Phase 5 扩史复核（2026-11-16）**：缓存 358 板 / 581 交易日（2024-06-18~2026-11-09）→
+  复核 574 日（train 58 / OOS 516），缓存交易日与交易所日历零缺口，每日有效板 median 356；
+  计划 2024-01 起因 mootdx 581 根上限 + 分页 120s 超时降级为 2024-06 起（581≥400 达标）。
+  **57 日结论未复现**：train 上涨日 spread −0.96% [−2.11,−0.06] → OOS +0.22% [−0.13,+0.57]；
+  TE IC train −0.120（FDR q=0.043）→ OOS +0.0004（q=0.751）；composite train −0.079（q=0.130）
+  → OOS +0.008（q=0.751）。OOS top3 全部臂 block CI95 下界 <0、正向 BH q≈0.997，
+  `shortlist_eq` +0.0035% [−0.22,+0.24] → **无臂过闸，Phase 3 不触发**。time_weight 代理链
+  paired T+5：train −0.82% [−1.58,−0.15] → OOS +0.08% [−0.30,+0.46]；生产锚链 top3 仅 1/58
+  日改变（检验无效力）→ `GOT_NODE2_TIME_WEIGHT_RANKING=0` 维持 provisional，不转正/不恢复，
+  复验期限=归档候选集扩到全量后的生产 A/B。统计口径：block bootstrap（块长=h，2000 次，seed 42）
+  + BH-FDR（IC 家族 5 项 / 臂家族 18–22 项）；train T+20 仅 3 个有效块，只作描述。
+  报告 `docs/got/plans/GOT_NODE2_PHASE5_REPORT_20261116.md`；预注册
+  `docs/got/plans/GOT_NODE2_PHASE5_PREREGISTRATION_20261116.md`。
+  验证：受影响 15 文件 **307 passed**（含 `test_phase5_extended_audit` 的短史日期索引/21 根门槛、
+  `test_backtest_discipline` 的 block bootstrap/FDR）；LLM 脚本 adapter 构造修复后
+  2026-10-30 neutral 单日 smoke `parsed=True`、prompt hash 与归档一致（`invalid=0`）。
+- **产物（Phase 5）**：`data/_replay/phase5_extended_audit.json`、
+  `data/_replay/phase5_time_weight_extended.json`；复现脚本
+  `scripts/phase5_extended_audit.py`、`scripts/phase5_time_weight_extended.py`。
 
 ## 影子模式准入 / 退出（2026-11-03）
 

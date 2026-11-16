@@ -55,6 +55,8 @@
 | [`plans/主题驱动全链路收益改进实施稿_20261105.md`](plans/主题驱动全链路收益改进实施稿_20261105.md) | P0/P1/P2-a/P2-b-1/P2-b-2/P3-a 已实施；P2-b-3/P3-b 未开始；**无收益改善结论** |
 | [`plans/GOT_NODE2_FACTOR_AUDIT_20261116.md`](plans/GOT_NODE2_FACTOR_AUDIT_20261116.md) | Node 2 四维强度因子只读审计：权重从未标定；5/10/20 日方向为负 → v2 cutover 闸门未过 |
 | [`plans/GOT_NODE2_FACTOR_CALIBRATION_20261116.md`](plans/GOT_NODE2_FACTOR_CALIBRATION_20261116.md) | Phase 1 三实验（regime split / 单因子 / time_weight）：beta 证伪、权重臂全未过闸、launch 降级观察 |
+| [`plans/GOT_NODE2_PHASE5_PREREGISTRATION_20261116.md`](plans/GOT_NODE2_PHASE5_PREREGISTRATION_20261116.md) | Phase 5 预注册：扩史窗口、臂清单、block bootstrap + BH-FDR 闸门（运行前冻结） |
+| [`plans/GOT_NODE2_PHASE5_REPORT_20261116.md`](plans/GOT_NODE2_PHASE5_REPORT_20261116.md) | Phase 5 扩史复核：581 缓存日 → 574 日（train 58 / OOS 516）；57 日负 IC/regime/time_weight 负贡献未复现；无臂过闸，Phase 3 不触发 |
 
 **需裁决事项**入口：[`backlog.md` §7](backlog.md)——§7 现共 **22 条**：**#15 / #16**（`industry_top` / `cross_node_signals`）**待分析**（先出分析稿、不得直接接线；#15 分析稿已出待拍板）；**#22**（CLS 电报分页不前进）挂起待查；**#11**（bundle 预算）挂起观察、**#12**（家族兜底阈值）WI 代码侧已落待样本；其余均已拍板/实施（含 **#14** ④ jump penalty、**#18/#19/#20/#21** 已实施）。§1.J 四条已**分侧处置**（二删除 / 三并入 §3.1 **OPEN-2** / 一四转待分析）；**OPEN-C3 已拍板并归档**（`archive/decision_brief_openc3_20260928.md`）。
 
