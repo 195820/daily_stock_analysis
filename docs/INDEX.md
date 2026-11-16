@@ -131,6 +131,8 @@
 | [plans/GOT_NODE2_FACTOR_CALIBRATION_20261116.md](got/plans/GOT_NODE2_FACTOR_CALIBRATION_20261116.md) | Node 2 因子校准实验（regime split / 单因子归因 / time_weight 对照；beta 证伪，权重臂全未过闸） |
 | [plans/GOT_NODE2_PHASE5_PREREGISTRATION_20261116.md](got/plans/GOT_NODE2_PHASE5_PREREGISTRATION_20261116.md) | Phase 5 预注册（扩史窗口/臂清单/block bootstrap + BH-FDR，运行前冻结） |
 | [plans/GOT_NODE2_PHASE5_REPORT_20261116.md](got/plans/GOT_NODE2_PHASE5_REPORT_20261116.md) | Phase 5 扩史复核（574 日；57 日结论未在 OOS 复现；无臂过闸，Phase 3 不触发） |
+| [plans/GOT_NODE2_PHASE6C_PREREGISTRATION_20261116.md](got/plans/GOT_NODE2_PHASE6C_PREREGISTRATION_20261116.md) | Phase 6c 预注册（population 召回主指标/容量/事件排除代理/80% 验收，运行前冻结） |
+| [plans/GOT_NODE2_PHASE6C_RECALL_REPORT_20261116.md](got/plans/GOT_NODE2_PHASE6C_RECALL_REPORT_20261116.md) | Phase 6c 召回探针（quiet8 15.8% vs 80%；raw 23.5%；top5 18.3%；现行短名单不合格） |
 
 > ℹ️ **MEG / FTS / FXG 三道买入侧闸门无独立计划文档**（判据在 [verification.md](got/verification.md)，设计与回测在 `plans/加速末期识别缺陷分析_20261008.md` §七）。新计划一律写入 `docs/got/plans/`，**仓库根目录不留 PLAN 稿**（见 [AGENTS.md](AGENTS.md) 文档治理条款）。
 

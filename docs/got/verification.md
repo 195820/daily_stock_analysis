@@ -120,6 +120,20 @@
 - **产物（Phase 5）**：`data/_replay/phase5_extended_audit.json`、
   `data/_replay/phase5_time_weight_extended.json`；复现脚本
   `scripts/phase5_extended_audit.py`、`scripts/phase5_time_weight_extended.py`。
+- **Phase 6c 召回探针（2026-11-16）**：预注册
+  `docs/got/plans/GOT_NODE2_PHASE6C_PREREGISTRATION_20261116.md` 先于运行冻结。
+  口径：T+5、绝对≥8%、容量充足日（1≤pop≤30）、排除窗口内单日≥4% 暴涨（`quiet8`，
+  interim 代理），短名单调生产 `_pre_rank_features`（K=30）。**主验收不通过**：
+  容量充足 232 日，日加权召回 **15.8%**（block CI95 [11.8%, 20.1%]），验收线 80%；
+  中位 0%，仅 72/232 日（31.0%）抓到≥1 个安静赢家、21 日抓全。raw `abs8`
+  **23.5%**（[19.9%, 27.0%]）复现原 22% 量级；排除事件后 23.5%→15.8%（不升反降）。
+  train/OOS：raw 13.4%→24.6%，quiet8 8.4%→16.6%，两段均不合格。top5 赢家召回
+  18.3%（随机 8.5%，553 日仅 2 日抓全）；安静赢家 4 维结构吸筹代理通过率 17.3%
+  （日等权）/10.8%（pooled 2241），完整 6 维+蓄水池路径待补。判定：现行短名单不合格，
+  Phase 6c 进入 node6 多源融合/召回导向重构；不调 K、不改权重、不进 shadow/生产。
+  报告 `docs/got/plans/GOT_NODE2_PHASE6C_RECALL_REPORT_20261116.md`；产物
+  `data/_replay/phase6c_recall_probe.json`（`/data/` 忽略）。验证：`test_phase6c_recall_probe`
+  **7 passed**（事件排除边界/容量分类/日等权+随机基线配对）。
 
 ## 影子模式准入 / 退出（2026-11-03）
 
