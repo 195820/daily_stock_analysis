@@ -3,7 +3,8 @@
 > 性质：**只读离线实验 + 判定**。主证据来自 `data/_replay/board_ohlcv_cache.json` 全宇宙（344 板/日），
 > 不碰生产归档、不改生产参数。关联：审计 [`GOT_NODE2_FACTOR_AUDIT_20261116.md`](GOT_NODE2_FACTOR_AUDIT_20261116.md)、
 > 计划 `.qoder/plans/Node2因子校准与Node6闸门清理_c80d9a3c.md`、`docs/got/verification.md` 2026-11-16 节。
-> Phase 0 契约冻结已提交 `92d77d3`（82 文件，node2 相关 7 文件 194 passed）。
+> 提交锚点：Phase 0 `92d77d3`（82 文件，node2 相关 7 文件 194 passed）；Phase 1/2 `7d5066f`；
+> Phase 4 + time_weight 缺省关闭 `3c14b0d`（受影响 13 文件 297 passed）。
 
 ## 0. 结论摘要
 
