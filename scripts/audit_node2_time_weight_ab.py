@@ -201,7 +201,7 @@ def run_ab(
     weight_values: list[float] = []
     weight_below_one = 0
     weight_total = 0
-    top3_changed = 0
+    topk_changed_days = 0
     launch_all_excess: dict[str, list] = {}
     launch_topk: dict[int, dict[str, list]] = {1: {}, 3: {}}
 
@@ -240,7 +240,7 @@ def run_ab(
                 bucket["wins"].append(1.0 if excess > 0 else 0.0)
                 bucket["excess_by_date"].setdefault(iso, []).append(excess)
             if picked_by_arm[f"no_tw_top{k}"] != picked_by_arm[f"with_tw_top{k}"]:
-                top3_changed += 1
+                topk_changed_days += 1
 
         # launch 车道（P1 回调兜底）前向超额：全集合 + 按 strength 取前 k
         launch_codes = launch_by_date.get(iso, [])
@@ -284,7 +284,7 @@ def run_ab(
             "below_one_share": (weight_below_one / weight_total) if weight_total else None,
             "n_observations": weight_total,
         },
-        "topk_changed_days": top3_changed,
+        "topk_changed_days": topk_changed_days,  # 按 (day, k) 计，非独立天数
         "launch_lane": {},
         "metrics": {},
         "notes": [

@@ -20,12 +20,17 @@
    （CI95 下界 > 0）→ **不进入 Phase 3 新分布基线、不进 shadow、不切生产**。
 4. **time_weight 排序权显著为负**：`strength × time_weight` 相对纯 strength 的 paired 超额
    top1 −1.84%（CI [−3.18%, −0.58%]）、top5 −0.37%（[−0.66%, −0.06%]）、top3 −0.49%
-   （[−1.04%, +0.01%]，边缘）。已加 `GOT_NODE2_TIME_WEIGHT_RANKING`（缺省 1）回滚开关；
-   代理相位链不代表生产相位分布，暂不翻缺省。
+   （[−1.04%, +0.01%]，边缘）。已加 `GOT_NODE2_TIME_WEIGHT_RANKING`（缺省 0 = 关闭；`=1` 回滚旧行为）；
+   代理相位链不代表生产相位分布，生产锚链复验后再评估恢复。
 5. **launch 车道（P1 回调兜底）降级观察**：本窗口代理链 T+5 前向超额全集合 −0.74%
    （CI [−2.09%, +0.78%]）、top1 −1.27%（[−2.80%, +0.52%]）、top3 −0.67%（[−2.03%, +0.84%]），
    无正向证据；叠加 P1 未过 BH-FDR → 按计划 Phase 2 降级为观察：不进选股池、不进主线分组，
-   `lane_hint=launch` 仍保留在诊断/归档。
+   `lane_hint=launch` 仍保留在诊断/归档。代理链与 1c 同源（冷启动/无 prev_trend/99.7% 权重 <1），
+   launch 成员是代理相位，不等同生产 lane 成员。
+6. **LLM 直判不过闸**：K=30 短名单、匿名 listwise、temperature 0、3 框架（neutral/bull/bear）
+   × 57 日 = 171 次调用；三臂 top3 超额 −0.28% / −0.32% / −0.46%，CI95 全部含 0，与
+   `universe`（−0.33%）打平、bear 更差；短名单等权 null 为 −0.43% → LLM 相对随机仅
+   +0.1–0.2pp（不显著）。结论：排名器不是 alpha 来源，负 alpha 来自短名单/因子本身。
 
 ## 1. 方法与复现
 
@@ -149,12 +154,13 @@ read：剔除 `turnover_expansion` 改善最一致（T+5/T+10/T+20 IC 向 0 收�
 
 **判定**：时间权重作为排序乘子在本窗口**显著负贡献**（top1/top5 paired CI 全 < 0，top3 边缘）。
 `with_tw` 的机制是「把已进入 mature/decline 的高强度板块降权 → 留下仍健康的高强度板块」，
-在强度本身反向的窗口里放大了追高失败。已加 `GOT_NODE2_TIME_WEIGHT_RANKING` 开关（缺省 1）；
-代理链 99.7% 权重 < 1 说明冷启动相位分布偏离生产，翻缺省前需生产 `prev_trend` 锚链复验。
+在强度本身反向的窗口里放大了追高失败。已加 `GOT_NODE2_TIME_WEIGHT_RANKING` 开关（缺省 0 = 关闭；`=1` 回滚旧行为）；
+代理链 99.7% 权重 < 1 说明冷启动相位分布偏离生产，恢复前需生产 `prev_trend` 锚链复验。
 
 ## 5. launch 车道（P1 回调兜底）
 
-本窗口代理链读数：`launch` 相位逐日重建，前向超额（T+5）：
+本窗口代理链读数（**与 1c 同一冷启动代理链**：无生产 `prev_trend`、`overheat=normal`、
+`score_drop=0`；launch 成员是代理相位，不等同生产 lane 成员），前向超额（T+5）：
 
 | 集合 | 超额 | CI95 | 天数 |
 |---|---|---|---|
@@ -163,8 +169,10 @@ read：剔除 `turnover_expansion` 改善最一致（T+5/T+10/T+20 IC 向 0 收�
 | launch top3（按 strength） | −0.67% | [−2.03%, +0.84%] | 30 |
 
 既有证据：P1 参数搜索 t=2.64 / p=0.0082，BH-FDR 检验族 N=318 未通过（位次 49，临界 0.0077）；
-`launch_forward.md`（2026-09-02~10-30，33 日）enabled 全集合 T+3/T+5 日均超额 +0.58pp / +0.82pp
-（t=1.21 / 1.31），T+10 −0.10pp（t=−0.10），top1 T+3 +1.19pp（t=2.07）。
+**v1 AB 窗口**（`data/_replay/ab/launch_forward.md`，2026-09-02~10-30，33 日，legacy 桶口径）
+enabled 全集合 T+3/T+5 日均超额 +0.58pp / +0.82pp（t=1.21 / 1.31），T+10 −0.10pp（t=−0.10），
+top1 T+3 +1.19pp（t=2.07）——点估计为正但不显著，且不是 v2 连续相位链口径；
+本窗口 v2 代理链读数为负（上表），两者都未过 CI/多重检验闸门。
 
 ## 6. Phase 2 判定与落地
 
@@ -173,8 +181,8 @@ read：剔除 `turnover_expansion` 改善最一致（T+5/T+10/T+20 IC 向 0 收�
    样本过小且未做多重检验，**不翻因子符号、不建 regime 择时策略**。
 2. **因子权重**：所有候选臂 gate 未过 → **不改 `STRENGTH_WEIGHTS`、不切生产、不进 shadow**。
    保留 `STRENGTH_FACTORS` / `PRE_RANK_FACTORS` 契约（Phase 0）供下一轮换因子零逻辑改动。
-3. **time_weight**：新增 `GOT_NODE2_TIME_WEIGHT_RANKING`（缺省 1）回滚开关；证据记录在
-   verification.md。缺省暂不翻 0（代理链非生产相位分布）。
+3. **time_weight**：新增 `GOT_NODE2_TIME_WEIGHT_RANKING`（缺省 0 = 关闭排序乘子；`=1` 回滚
+   旧行为）；证据记录在 verification.md。代理链非生产相位分布，恢复需生产锚链复验。
 4. **P1/launch 接线（降级观察）**：本窗口代理链全集合/top1/top3 前向超额均为负（CI 含 0），
    叠加 P1 未过 BH-FDR → 按计划「无正向证据」分支降级观察：
    - `aggregator._LANE_GROUPED` 只留 `mainline`，launch 走短名单 → `role="watch"`（只进 A6 语义聚合）；
@@ -183,6 +191,9 @@ read：剔除 `turnover_expansion` 改善最一致（T+5/T+10/T+20 IC 向 0 收�
    - `is_mainline_lane("launch")` 词表不变（若未来恢复接线，DDE/保底口径不需二次改动）。
    该降级是「拿掉未证实的买入权限」，不新增闸门；复验判据：生产相位链下 launch 前向超额
    CI95 下界 > 0 后另行恢复。
+5. **LLM 直判（Phase 4）**：三框架全部未过 gate（CI95 下界 < 0），与 `universe` 打平、
+   bear 框架更差；不进入 shadow/生产。该结果支持「排名器/闸门栈复杂度不是 alpha 来源」，
+   但不构成「闸门栈可删除」的直接证据（未做 Phase 3 消融）。
 
 ## 7. 边界
 
@@ -193,6 +204,8 @@ read：剔除 `turnover_expansion` 改善最一致（T+5/T+10/T+20 IC 向 0 收�
   权重分布（99.7% < 1）不代表生产。
 - 多重检验：1b 的 4 因子 × 3 窗口、6 权重臂 × 2 k 未做 BH-FDR 校正；gate 判据是逐臂 CI 下界 > 0，
   未过即停，不涉及「挑一个看起来最好的」。
+- Phase 4：单模型（`deepseek/deepseek-v4-flash`）、listwise 一次调用、57 日 × 3 框架；不含
+  逐板打分/多模型对照，prompt 敏感性与模型差异未覆盖。
 
 ## 8. 产物
 
@@ -201,5 +214,48 @@ read：剔除 `turnover_expansion` 改善最一致（T+5/T+10/T+20 IC 向 0 收�
 - `data/_replay/node2_v2_universe_backtest_h20_regime.json`
 - `data/_replay/node2_single_factor_audit.json`
 - `data/_replay/node2_time_weight_ab_h5.json`
+- `data/_replay/node2_llm_direct/summary.json`（含 171 条 prompt/响应/映射归档；system 模板 hash
+  `neutral f1e57cb6…` / `bull 95fe53cb…` / `bear 2839fa73…`）
 - 脚本：`scripts/backtest_node2_v2_universe.py`（`--regime-split`）、
-  `scripts/audit_node2_single_factor.py`、`scripts/audit_node2_time_weight_ab.py`
+  `scripts/audit_node2_single_factor.py`、`scripts/audit_node2_time_weight_ab.py`、
+  `scripts/audit_node2_llm_direct.py`
+
+## 9. Phase 3 状态：未触发
+
+Phase 3（node6 补偿闸门栈消融）的触发条件是「因子落地后，闸门阈值标定在旧分布上、证据过期」。
+本轮 Phase 2 所有权重臂 gate 未过 → **因子分布未变**，闸门仍标定在同一分布上，证据未过期 →
+**Phase 3 未触发**（条件不成立，不是跳过）。待下一轮新排序因子通过「top-k 超额 CI95 下界 > 0」
+后，按计划 6 组对象（`OVERHEAT_ADMISSION_LIMIT` + `_compute_overheat_penalty`、
+`_check_anti_top_buy`/`WAVE_LIFECYCLE_COEFF`、`_check_crowded_blacklist` + 家族 suppression、
+`_run_ambush_gates`/`_check_accumulation_gate`/reservoir 晋升、regime jump、`attack_power`/仓位闸门）
+做分组消融回测。Phase 4 不依赖该触发条件，独立执行（见 §10）。
+
+## 10. Phase 4：LLM 直判对照臂
+
+**方法**（`scripts/audit_node2_llm_direct.py`）：每交易日取 `_pre_rank_features` 的 K=30 短名单，
+把 `strength_score` + 四维百分位（`STRENGTH_FACTORS`）喂给 LLM，一次调用要求输出 30 个匿名
+label 的全排列（listwise，低于计划逐板 1700 次的预算）；`temperature=0`，prompt 版本
+`node2-llm-direct-v2` + system 模板 `sha256` 冻结，标签按日期种子打乱、映射与 prompt/响应全量归档。
+框架敏感性：neutral / bull / bear 三套 system 模板，差异仅一句框架提示。对照臂：同一短名单内
+`strength` 排序（universe）与最低 strength（inverse）。
+
+**读数**（57 日，T+5；超额 = 组均值 − 同日全宇宙基准 −0.4488%）：
+
+| 臂 | top1 | top3 | top5 |
+|---|---|---|---|
+| `universe`（短名单 + strength） | −0.55% [−1.79, +0.66] | −0.33% [−1.11, +0.44] | −0.19% [−0.94, +0.49] |
+| `inverse`（短名单最弱） | −0.38% [−1.29, +0.52] | −0.46% [−1.18, +0.26] | −0.43% [−1.09, +0.22] |
+| `shortlist_eq`（随机 top-k 期望 = 短名单等权） | −0.43% [−0.89, +0.06] | 同左 | 同左 |
+| LLM neutral | −0.59% [−1.82, +0.64] | −0.28% [−1.10, +0.50] | −0.26% [−1.00, +0.43] |
+| LLM bull | −0.48% [−1.68, +0.75] | −0.32% [−1.13, +0.44] | −0.16% [−0.94, +0.57] |
+| LLM bear | −0.71% [−1.96, +0.49] | −0.46% [−1.36, +0.36] | −0.38% [−1.12, +0.36] |
+
+**判定**：所有臂 CI95 含 0，**无臂通过「下界 >0」闸门** → 不进 shadow/生产。LLM neutral/bull 与
+`universe` 打平（±0.05pp），bear 更差（−0.46%），框架敏感性体现为叙事偏置噪声；相对短名单等权
+null（−0.43%），LLM top3/top5 仅好 0.1–0.2pp、top1 更差，不能证明排序器有 alpha。负 alpha 的主要
+来源是**短名单/因子本身**（等权 30 板已 −0.43%），不是排名器。
+
+**v1→v2 变更说明**：v1 输入漏掉 `turnover_expansion`（审计中唯一三窗口 CI 全 <0 的因子）；v2
+改为喂全部 `STRENGTH_FACTORS` 四维，LLM 信息严格多于 Node 6 融合（后者不含 TE 直接项）。
+因此 v2 仍未过闸的结论是**保守**的；若未来某版通过，需先归因是否由 TE 反转信息驱动。
+prompt 版本与 system 模板 hash 随 v2 一并冻结（见 §8）。

@@ -163,13 +163,14 @@ _LANE_GROUPED = ("mainline",)
 
 
 def _time_weight_ranking_enabled() -> bool:
-    """`GOT_NODE2_TIME_WEIGHT_RANKING`（缺省 1）：排序是否乘 `lifecycle.time_weight`。
+    """`GOT_NODE2_TIME_WEIGHT_RANKING`（缺省 0）：排序是否乘 `lifecycle.time_weight`。
 
     2026-11-16 1c 对照臂（`scripts/audit_node2_time_weight_ab.py`）：乘权重臂
-    top1/top5 超额显著为负，排序决策权证据不足。`=0` 时 strength 原值排序，
-    时间权重仍写入 `_lifecycle_time_weight` 供审计，不参与排序/复合分。
+    top1 paired −1.84% CI[−3.18,−0.58]、top5 −0.37% CI[−0.66,−0.06]，排序乘子
+    为负贡献 → 缺省关闭（只保留审计字段）；`=1` 回滚旧行为。代理相位链非生产分布，
+    生产锚链复验后若前向超额 CI95 下界 >0 再翻回。
     """
-    return os.getenv("GOT_NODE2_TIME_WEIGHT_RANKING", "1") == "1"
+    return os.getenv("GOT_NODE2_TIME_WEIGHT_RANKING", "0") == "1"
 
 
 def _wave_coeff(wave_days: Optional[int]) -> float:
@@ -1312,7 +1313,7 @@ class AggregatorNode:
     def _rank_score_of(detail: SectorDetail) -> float:
         """分组排序分：`strength_score × lifecycle.time_weight`（缺生命周期 → 1.0）。
 
-        `GOT_NODE2_TIME_WEIGHT_RANKING=0` → 只取 strength_score（回滚路径）。
+        `GOT_NODE2_TIME_WEIGHT_RANKING=1` → 乘 `time_weight`（旧行为回滚路径）。
         """
         if not _time_weight_ranking_enabled():
             return float(detail.strength_score)
@@ -2904,7 +2905,7 @@ class AggregatorNode:
 
         无 `LifecycleInfo` 的板块（neutral/未路由）权重 1.0，不做折价——缺失不当作利空。
         折价系数写入 `other["_lifecycle_time_weight"]` 供审计，不改技术面 raw 分。
-        `GOT_NODE2_TIME_WEIGHT_RANKING=0` → 只留审计字段，composite 不乘权重。
+        `GOT_NODE2_TIME_WEIGHT_RANKING=1` → composite 乘权重（旧行为回滚路径）。
         """
         ranking_enabled = _time_weight_ranking_enabled()
         patched: list[tuple] = []

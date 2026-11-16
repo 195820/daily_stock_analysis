@@ -52,9 +52,9 @@ QUINTILES = 5
 WEIGHT_ARMS: dict[str, dict[str, float]] = {
     "baseline": dict(STRENGTH_WEIGHTS),
     "no_te": {k: w for k, w in STRENGTH_WEIGHTS.items() if k != "turnover_expansion"},
-    "no_te_rs": {"price_momentum": 0.30, "breadth_health": 0.20},
-    "pm_only": {"price_momentum": 1.0},
-    "bh_only": {"breadth_health": 1.0},
+    "no_te_rs": {k: STRENGTH_WEIGHTS[k] for k in ("price_momentum", "breadth_health")},
+    "pm_only": {"price_momentum": STRENGTH_WEIGHTS["price_momentum"]},
+    "bh_only": {"breadth_health": STRENGTH_WEIGHTS["breadth_health"]},
 }
 
 

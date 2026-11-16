@@ -79,11 +79,21 @@
   T+5/10/20，CI95 下界**全部 <0** → **不切生产、不进 shadow、不改 `STRENGTH_WEIGHTS`**。
 - **1c time_weight**：`strength × time_weight` vs 纯 strength：paired top1 −1.84% [−3.18,−0.58]、
   top5 −0.37% [−0.66,−0.06]、top3 −0.49% [−1.04,+0.01]。代理相位链 181 日、99.7% 权重 <1，
-  非生产分布。已加 `GOT_NODE2_TIME_WEIGHT_RANKING`（缺省 1）；缺省暂不翻 0，待生产锚链复验。
+  非生产分布。已加 `GOT_NODE2_TIME_WEIGHT_RANKING`（缺省 0 = 关闭排序乘子；`=1` 回滚旧行为）；
+生产锚链前向超额 CI95 下界 >0 后再评估恢复。
 - **launch 降级观察（2026-11-16 裁决）**：代理链 launch T+5 全集合 −0.74% [−2.09,+0.78]、
   top1 −1.27% [−2.80,+0.52]、top3 −0.67% [−2.03,+0.84]；P1 亦未过 BH-FDR。据此
   `lane_hint=launch` 不进选股池/主线分组（`role=watch`），诊断字段保留；恢复条件 = 生产相位链
   前向超额 CI95 下界 >0 后另行裁决。
+- **Phase 3 未触发**：Phase 2 权重臂 gate 全未过 → 因子分布未变，闸门阈值证据未过期；
+  消融回测留待新排序因子通过「top-k 超额 CI95 下界 >0」后执行。
+- **Phase 4 LLM 直判（未过闸）**：K=30 匿名 listwise、temperature 0、prompt `node2-llm-direct-v2`
+  （system hash neutral `f1e57cb6…` / bull `95fe53cb…` / bear `2839fa73…`），57 日 × 3 框架 =
+  171 次调用。T+5 top3 超额：neutral −0.28% [−1.10,+0.50]、bull −0.32% [−1.13,+0.44]、
+  bear −0.46% [−1.36,+0.36]；`universe` −0.33% [−1.11,+0.44]；短名单等权 null −0.43%
+  [−0.89,+0.06]。全部 CI 含 0 → **不进入 shadow/生产**；LLM 与规则栈打平、bear 更差，
+  负 alpha 主要来自短名单/因子（等权 30 板已 −0.43%）。归档
+  `data/_replay/node2_llm_direct/summary.json`。
 - **产物**：`data/_replay/node2_v2_universe_backtest_h{5,10,20}_regime.json`、
   `data/_replay/node2_single_factor_audit.json`、`data/_replay/node2_time_weight_ab_h5.json`。
 

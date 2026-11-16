@@ -440,7 +440,8 @@ class TestSingleTimeWeight(TestCase):
                                            continuous_phase=PHASE_MATURE, time_weight=0.73))
         row = ("成熟", 90.0, "neutral", "neutral", d, "mainline",
                {"role": "mainline", "tier": "A", "quality": "strong", "mainline_days": 15}, {})
-        patched = AggregatorNode._apply_lifecycle_time_weight([row])
+        with mock.patch.dict(os.environ, {"GOT_NODE2_TIME_WEIGHT_RANKING": "1"}):
+            patched = AggregatorNode._apply_lifecycle_time_weight([row])
         self.assertAlmostEqual(patched[0][1], 90.0 * 0.73, places=4)
         self.assertEqual(patched[0][-1]["_lifecycle_time_weight"], 0.73)
         agg = AggregatorNode.__new__(AggregatorNode)

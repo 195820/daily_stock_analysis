@@ -5,7 +5,7 @@
 > **基于代码实际实现**（反映 2026-08-31 代码状态）  
 > **架构**: 半 GOTT 前半段图结构并行 + 后半段线性流水线决策 + 催化剂前瞻系统  
 > **时效注记（末次刷新 2026-11-16；初版 2026-09-29）**：本文正文基线为 **0831 快照**，未覆盖其后变更（只追清单、不改正文各节）；**2026-11-16 已局部重写 §3 Node 2（node2.v2 契约 + 文件拆分）与 §1.4 代码规模**，其余章节仍按下述快照阅读：
-> - **2026-11-16**：Node 2 切 `node2.v2`（`features`/`candidate_universe`/`diagnostics`，删除十个硬桶），实现拆到 `src/got/node2/` 13 模块；`GOT_NODE2_LIFECYCLE` 与 legacy 状态机删除，连续相位为唯一路径；Node 6 改读 `_pre_rank_features` / `_build_groups_from_features`；选股 `sector_type` 改用 `lane_hint` 词表（mainline/launch/ambush）。**v2 因子未过回测闸门（top3 CI 下界 < 0），生产 cutover 停在因子校准**，见 [`verification.md`](verification.md) 2026-11-16 条。
+> - **2026-11-16**：Node 2 切 `node2.v2`（`features`/`candidate_universe`/`diagnostics`，删除十个硬桶），实现拆到 `src/got/node2/` 13 模块；`GOT_NODE2_LIFECYCLE` 与 legacy 状态机删除，连续相位为唯一路径；Node 6 改读 `_pre_rank_features` / `_build_groups_from_features`；选股 `sector_type` 改用 `lane_hint` 词表（mainline/launch/ambush；launch 自 2026-11-16 降级观察，不进选股池）。**v2 因子未过回测闸门（top3 CI 下界 < 0），生产 cutover 停在因子校准**，见 [`verification.md`](verification.md) 2026-11-16 条。
 > **历史变更（2026-11-16 之前）**：
 > - **0917–0929**：A6 glue 转正与接线、选股胜率优化 4 步、audit_20260922 两轮审核修复、规则评分模式退役（0926，`_cross_check_*` 三件套已删，漏命中改 neutral 垫底）、§7.1 regime 振荡修复（0926，迟滞豁免 + `transition_events`）、排期轮批 1–5 影子态（0928：`market_theme.py` Step 2 / `disagreement.py` / Step 1.5 超限减仓 / `funnel_stats` / `tradability.py` GATE-1）、C-P12/C-P13（`glue_pipeline.py` 休眠）、批次 5 审查修复（0929：`aggregator.run()` 缺 `import os` 使 3b/4b 影子字段自 0928 起从未真正产出，读数起算作废重起）。
 > - **10-01**：入场分道与持仓延续性工作流 A/B/C（commit `4be371b`：G4 缺资金流冻结放行 `GOT_AMBUSH_G4_FREEZE`、Node 1 熊市收手闸门、持仓延续性退出）。
@@ -350,9 +350,9 @@ S≥5, A≥3, B<3 → `SectorDetail.tier_hint`（只对主线风险状态有意�
 
 ### 3.13 Node 6 消费契约（同 release）
 
-- `_pre_rank_features`：池 = `candidate_universe` ∩ `features`（未给 universe 时回退 `lifecycle.data_status=="ok"`，再回退全量）；因子 `strength_score`/`price_momentum`/`breadth_health`/`relative_strength` 做同日横截面**中点百分位** `(k+0.5)/n`，缺失因子不参与分母、按可用因子等权；`PRE_RANK_K=30`。`lane_hint` **不参与池过滤**。
+- `_pre_rank_features`：池 = `candidate_universe` ∩ `features`（未给 universe 时回退 `lifecycle.data_status=="ok"`，再回退全量）；因子 `strength_score` + `PRE_RANK_FACTORS`（`node2.constants` 消费契约）做同日横截面**中点百分位** `(k+0.5)/n`，缺失因子不参与分母、按可用因子等权；`PRE_RANK_K=30`。`lane_hint` **不参与池过滤**。
 - `_build_groups_from_features`：候选 = `lane_hint in {mainline, launch}` + 贴高入口约束；分组键 `frame_group or _build_frame_group(name)`；`group_score=max(strength×time_weight)`；`tier=max(tier_hint)`；`mainline_quality=strong` 当 tier∈{S,A}；每家族最多 3 名成员；attack_power 五档裁剪 + 独立行情豁免（≥90 分且 ≥2 个 S/A，最多 2 组）。
-- 常规短名单车道：`mainline/launch/ambush/cooling`；`exhausted/defensive/neutral` 只经持仓或埋伏池补入。A6 prompt 候选硬上限 `MAX_GLUE_CANDIDATES=40`。
+- 短名单池 = `candidate_universe`（7 车道全进，`lane_hint` 不截断）；角色映射：`mainline`/`ambush`/`cooling` 各归其道，`exhausted`/`defensive`/`neutral`/`launch` → `watch`（只进 A6 语义聚合）。`launch` 自 2026-11-16 起降级观察（P1 未过 BH-FDR + 代理链前向无正超额），不进选股池/主线分组。A6 prompt 候选硬上限 `MAX_GLUE_CANDIDATES=40`。
 - 选股直接消费 `features[].lane_hint` 作 `sector_type`（`mainline`/`launch`/`ambush`），并按 `candidate_universe` 与 Phase 2 `actionable_names` 过滤；v1 词表 `active_mainline` 已不再出现。
 
 ---

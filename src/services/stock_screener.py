@@ -180,7 +180,9 @@ def weighted_score_with_redistribution(
 # 选股流水线
 # ============================================================
 
-# Node 2 `lane_hint` 词表：主线道 = mainline/launch（launch 是 P1 回调兜底，同属主线）
+# Node 2 `lane_hint` 词表：主线道 = mainline/launch（launch 是 P1 回调兜底，同属主线）。
+# 2026-11-16 起 launch 仅观察：保留在词表（恢复接线时 DDE/保底口径无需二次改动），
+# 但 `_extract_got_universe` 显式跳过，实际不进选股池。
 MAINLINE_LANES = frozenset({"mainline", "launch"})
 AMBUSH_LANE = "ambush"
 

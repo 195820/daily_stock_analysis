@@ -132,12 +132,13 @@ def test_attack_power_trims_groups():
     assert groups[0].group_name == "甲"
 
 
-def test_group_rank_uses_time_weight():
+def test_group_rank_uses_time_weight_when_enabled():
     features = [
         _detail("W1", "高龄", strength=90.0, weight=0.8, frame_group="高龄族"),
         _detail("W2", "新鲜", strength=80.0, weight=1.0, frame_group="新鲜族"),
     ]
-    groups = _node()._build_groups_from_features(features, attack_power=1.0)
+    with mock.patch.dict(os.environ, {"GOT_NODE2_TIME_WEIGHT_RANKING": "1"}):
+        groups = _node()._build_groups_from_features(features, attack_power=1.0)
     assert groups[0].group_name == "新鲜"  # 80×1.0 > 90×0.8
     assert groups[0].group_score == pytest.approx(80.0)
 
@@ -219,7 +220,8 @@ def test_missing_detail_defaults_to_neutral_score():
 def test_lifecycle_time_weight_applied_once():
     detail = _detail("S2", "成熟", strength=80.0, weight=0.5)
     rows = [("成熟", 90.0, "neutral", "neutral", detail, "mainline", {}, {})]
-    patched = AggregatorNode._apply_lifecycle_time_weight(rows)
+    with mock.patch.dict(os.environ, {"GOT_NODE2_TIME_WEIGHT_RANKING": "1"}):
+        patched = AggregatorNode._apply_lifecycle_time_weight(rows)
     assert patched[0][1] == pytest.approx(45.0)
     assert patched[0][-1]["_lifecycle_time_weight"] == 0.5
 
@@ -227,11 +229,12 @@ def test_lifecycle_time_weight_applied_once():
 # ── 5. 时间权重排序开关（回滚路径）──────────────────────────────────────
 
 
-def test_time_weight_ranking_switch_off_keeps_strength():
-    """GOT_NODE2_TIME_WEIGHT_RANKING=0 → 排序/复合分只取 strength，审计字段保留。"""
+def test_time_weight_ranking_default_off_keeps_strength():
+    """缺省（GOT_NODE2_TIME_WEIGHT_RANKING 未设）=0：排序/复合分只取 strength，审计字段保留。"""
     detail = _detail("S3", "成熟", strength=80.0, weight=0.5)
     rows = [("成熟", 90.0, "neutral", "neutral", detail, "mainline", {}, {})]
-    with mock.patch.dict(os.environ, {"GOT_NODE2_TIME_WEIGHT_RANKING": "0"}):
+    env = {k: v for k, v in os.environ.items() if k != "GOT_NODE2_TIME_WEIGHT_RANKING"}
+    with mock.patch.dict(os.environ, env, clear=True):
         patched = AggregatorNode._apply_lifecycle_time_weight(rows)
         assert patched[0][1] == pytest.approx(90.0)
         assert patched[0][-1]["_lifecycle_time_weight"] == 0.5

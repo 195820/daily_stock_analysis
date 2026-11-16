@@ -41,7 +41,8 @@ def _feature(code: str, name: str, lane: str, strength: float = 60.0) -> dict:
     }
 
 
-def test_is_mainline_lane_covers_launch():
+def test_is_mainline_lane_vocabulary_keeps_launch():
+    """词表保留 launch（未来恢复接线不改 DDE/保底口径）；选股池入口单独跳过。"""
     assert is_mainline_lane("mainline") and is_mainline_lane("launch")
     assert not is_mainline_lane("ambush")
     assert not is_mainline_lane("neutral")
