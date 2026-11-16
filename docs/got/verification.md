@@ -111,7 +111,7 @@
   paired T+5：train −0.82% [−1.58,−0.15] → OOS +0.08% [−0.30,+0.46]；生产锚链 top3 仅 1/58
   日改变（检验无效力）→ `GOT_NODE2_TIME_WEIGHT_RANKING=0` 维持 provisional，不转正/不恢复，
   复验期限=归档候选集扩到全量后的生产 A/B。统计口径：block bootstrap（块长=h，2000 次，seed 42）
-  + BH-FDR（IC 家族 5 项 / 臂家族 18–22 项）；train T+20 仅 3 个有效块，只作描述。
+  + BH-FDR（IC 家族 5 项 / 臂家族 20–24 项）；train T+20 仅 3 个有效块，只作描述。
   报告 `docs/got/plans/GOT_NODE2_PHASE5_REPORT_20261116.md`；预注册
   `docs/got/plans/GOT_NODE2_PHASE5_PREREGISTRATION_20261116.md`。
   验证：受影响 15 文件 **307 passed**（含 `test_phase5_extended_audit` 的短史日期索引/21 根门槛、
