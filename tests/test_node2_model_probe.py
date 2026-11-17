@@ -31,6 +31,74 @@ def test_feature_registry_is_frozen_52():
     assert not any(k.startswith(("phase", "age")) for k in FEATURE_KEYS)
 
 
+def test_e_structural_neutral_keeps_non_family_rows(monkeypatch):
+    """非家族成员不因 E 族缺失被 listwise 丢弃；5 项家族 E 记 0.5 中性。"""
+    from types import SimpleNamespace
+
+    import scripts.audit_node2_model_probe as probe
+
+    dates = _days(5)
+    codes = [f"S{i:02d}" for i in range(probe.MIN_UNIVERSE + 1)]
+    payload = {
+        code: {
+            "name": "其他",
+            "dates": dates,
+            "close": [1.0] * len(dates),
+            "up_count": [1.0] * len(dates),
+            "down_count": [1.0] * len(dates),
+        }
+        for code in codes
+    }
+    base = {
+        key: np.ones(len(dates), dtype=float)
+        for key in probe.FACTOR_KEYS
+    }
+    residual = {
+        key: np.ones(len(dates), dtype=float)
+        for key in probe.RESIDUAL_KEYS
+    }
+    features = [
+        SimpleNamespace(
+            code=code,
+            strength_score=50.0,
+            indicators={},
+            lifecycle=SimpleNamespace(data_status="ok"),
+        )
+        for code in codes
+    ]
+    monkeypatch.setattr(probe, "compute_board_factors", lambda _entry: base)
+    monkeypatch.setattr(
+        probe, "compute_board_residual", lambda _entry, base=None: residual
+    )
+    monkeypatch.setattr(
+        probe, "_daily_value", lambda _key, _components, _j, _ind: 1.0
+    )
+    monkeypatch.setattr(
+        probe,
+        "_family_raw",
+        lambda *_args, **_kwargs: {"e_market_rs_20": {code: 0.0 for code in codes}},
+    )
+    monkeypatch.setattr(probe, "_has_burst", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(
+        probe, "_features_at", lambda *_args, **_kwargs: (features, {}, [])
+    )
+    monkeypatch.setattr(
+        probe.OhlcvCache, "forward_return", lambda *_args, **_kwargs: 0.01
+    )
+
+    dataset = probe.build_dataset(payload)
+
+    # 21 板 × 5 日；若 E 缺失触发 listwise，行数会归零。
+    assert dataset["X"].shape == (len(codes) * len(dates), len(probe.FEATURE_KEYS))
+    expected_neutral = len(codes) * len(dates)
+    for key in probe.FEATURE_KEYS:
+        if key.startswith("e_") and key != "e_market_rs_20":
+            assert dataset["feature_neutral"][key] == expected_neutral
+            col = probe.FEATURE_INDEX[key]
+            assert np.allclose(dataset["X"][:, col], 0.5)
+    assert dataset["feature_neutral"]["e_market_rs_20"] == 0
+
+
 def test_purged_folds_have_no_label_overlap():
     days = _days(100)
     idx = {d: i for i, d in enumerate(days)}

@@ -176,8 +176,8 @@
   故 flag=false，原始三层读数保留。E 族结构缺失按预注册中性 0.5（非标签填补），
   其余 listwise；覆盖率 99.65%。不产生排序键，不进 shadow/生产，不调 K/权重/符号；
   不跨 node3/4；52 个可测单因子/复合 null 与相位/年龄未测结论不变。
-  验证：`tests/test_node2_model_probe.py` **8 passed**（注册表 52 冻结/净化折与边界无标签重叠/
-  balanced 权重/仅 CV 选参/三层预测掩码分离/全局行切片 recall）；全量约 **619s**；
+  验证:`tests/test_node2_model_probe.py` **9 passed**(注册表 52 冻结/净化折与边界无标签重叠/
+  balanced 权重/仅 CV 选参/三层预测掩码分离/全局行切片 recall/E 结构性中性保留非家族行);全量约 **619s**;
   `scikit-learn 1.7.2`（仅离线）。
 
 ## 影子模式准入 / 退出（2026-11-03）

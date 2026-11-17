@@ -116,9 +116,9 @@ HGB 的 **overfit 方向**非常明确（in-sample 93.1%，CV 15.8%，OOS 7.7%�
 - 预注册：`docs/got/plans/GOT_NODE2_MODEL_PROBE_PREREGISTRATION_20261117.md`
 - 脚本：`scripts/audit_node2_model_probe.py`
 - 读数：`data/_replay/node2_model_probe.json`（`/data/` 忽略）
-- 单测：`tests/test_node2_model_probe.py`（**8 passed**）：注册表 52 冻结/
+- 单测：`tests/test_node2_model_probe.py`（**9 passed**）：注册表 52 冻结/
   净化折与 CV→OOS 边界无标签重叠/balanced 权重/仅 CV 选参/
-  三层预测掩码分离/全局行切片 recall。
+  三层预测掩码分离/全局行切片 recall/E 结构性中性保留非家族行。
 - 全量耗时：约 **619s**（含 358 板因子序列、182k 行、16×5 HGB CV、最终拟合）。
 - 复现：
   ```bash
