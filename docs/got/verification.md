@@ -147,6 +147,22 @@
   shadow/生产；B 族仅 11/约 30，未覆盖 launch/吸筹完整复合/FAST/phase-age，故不宣称
   node2 自有信息实证耗尽。验证：`tests/test_node2_factor_ceiling.py` **5 passed**
   （注册表冻结/D 族库函数对拍/无前视/并列秩/tie-break）；全量约 137s。
+- **2026-11-17 B 残余单因子探针（0/11 过闸，全部配对差为负）**：预注册
+  `docs/got/plans/GOT_NODE2_B_RESIDUAL_PREREGISTRATION_20261117.md` 先于运行冻结；
+  报告 `docs/got/plans/GOT_NODE2_B_RESIDUAL_REPORT_20261117.md`。独立 BH 家族 m=11，
+  不复用第一轮 q。口径同第一轮：574 日（train 58/OOS 516）、quiet8 容量 232 日、
+  OOS 配对差 block CI + q<0.10。读数：基线 15.8%/8.4%/16.6%；**0/11 过闸，
+  0 个配对差为正、0 个 CI 下界>0、全部 q=1.000**。最好 `b_fast_3d_change`
+  −0.3pp [−4.2,+3.3]（绝对召回 16.4%）；`b_launch_composite_score` −7.1pp
+  [−12.7,−1.8]（9.6%）；`b_ambush_composite_4d` −8.3pp [−14.3,−2.3]（8.3%）；
+  最差 `b_ambush_low_position_60` −11.4pp [−17.1,−5.5]（5.6%）。
+  `b_ambush_probe_score`/`b_launch_trigger`/`b_ambush_accumulation_score` IC 显著为正
+  （+0.058/+0.052/+0.049），但召回与 top5 超额为负。判定：B 残余可测部分全 null；
+  结合第一轮 A/C/D/E + B 代表子集 null，node2 可测单因子/单复合信息耗尽，按计划 §6b
+  触发成分股回补裁决/80% 前提重谈；相位/年龄无缓存相位链未测，不写成 null；
+  不调 K、不改权重/符号、不启动第②级/不进 shadow/生产。验证：
+  `tests/test_node2_b_residual.py` **5 passed**（生产 accumulation 对拍/trigger 合成突破/
+  4D 复合+probe/无前视/注册表）；全量约 100s。
 
 ## 影子模式准入 / 退出（2026-11-03）
 

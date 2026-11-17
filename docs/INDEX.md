@@ -135,6 +135,8 @@
 | [plans/GOT_NODE2_PHASE6C_RECALL_REPORT_20261116.md](got/plans/GOT_NODE2_PHASE6C_RECALL_REPORT_20261116.md) | Phase 6c 召回探针（quiet8 15.8% vs 80%；raw 23.5%；top5 18.3%；现行短名单不合格） |
 | [plans/GOT_NODE2_FACTOR_CEILING_PREREGISTRATION_20261117.md](got/plans/GOT_NODE2_FACTOR_CEILING_PREREGISTRATION_20261117.md) | 五族 41 因子天花板预注册（A/B/C/D/E，quiet8 + BH-FDR，运行前冻结） |
 | [plans/GOT_NODE2_FACTOR_CEILING_REPORT_20261117.md](got/plans/GOT_NODE2_FACTOR_CEILING_REPORT_20261117.md) | 41 因子天花板探针（0/41 过闸；最好 c_ma60 25.3% q=0.277；宽度动态 null） |
+| [plans/GOT_NODE2_B_RESIDUAL_PREREGISTRATION_20261117.md](got/plans/GOT_NODE2_B_RESIDUAL_PREREGISTRATION_20261117.md) | B 残余预注册（launch 6 维/ambush 4 维/低位/FAST；独立 BH m=11） |
+| [plans/GOT_NODE2_B_RESIDUAL_REPORT_20261117.md](got/plans/GOT_NODE2_B_RESIDUAL_REPORT_20261117.md) | B 残余探针（0/11 过闸且全部配对差为负；node2 可测单因子信息耗尽） |
 
 > ℹ️ **MEG / FTS / FXG 三道买入侧闸门无独立计划文档**（判据在 [verification.md](got/verification.md)，设计与回测在 `plans/加速末期识别缺陷分析_20261008.md` §七）。新计划一律写入 `docs/got/plans/`，**仓库根目录不留 PLAN 稿**（见 [AGENTS.md](AGENTS.md) 文档治理条款）。
 
