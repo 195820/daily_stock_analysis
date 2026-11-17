@@ -169,6 +169,8 @@ def _roll(s: pd.Series, window: int, how: str = "mean") -> pd.Series:
         return r.std(ddof=1)
     if how == "max":
         return r.max()
+    if how == "min":
+        return r.min()
     if how == "sum":
         return r.sum()
     raise ValueError(how)

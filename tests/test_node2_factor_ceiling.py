@@ -6,6 +6,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 import pytest
+from datetime import date, timedelta
 
 from scripts.audit_node2_factor_ceiling import (
     FACTOR_KEYS,
@@ -35,7 +36,7 @@ def _entry(n: int = 180) -> dict:
     down = np.clip(20.0 - 6.0 * np.sin(idx / 6.0), 1, 50)
     return {
         "name": "测试板块",
-        "dates": [f"2026-01-{i % 28 + 1:02d}" for i in range(n)],
+        "dates": [(date(2026, 1, 1) + timedelta(days=i)).isoformat() for i in range(n)],
         "open": close.tolist(),
         "high": high.tolist(),
         "low": low.tolist(),
