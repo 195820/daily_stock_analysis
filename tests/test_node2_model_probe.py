@@ -71,7 +71,11 @@ def test_e_structural_neutral_keeps_non_family_rows(monkeypatch):
         probe, "compute_board_residual", lambda _entry, base=None: residual
     )
     monkeypatch.setattr(
-        probe, "_daily_value", lambda _key, _components, _j, _ind: 1.0
+        probe,
+        "_daily_value",
+        lambda key, components, j, _ind: (
+            float(components[key][j]) if key in components else None
+        ),
     )
     monkeypatch.setattr(
         probe,

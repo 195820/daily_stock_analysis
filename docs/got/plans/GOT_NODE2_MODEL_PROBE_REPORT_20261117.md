@@ -52,6 +52,7 @@
   `min_samples_leaf=50`、`l2=0`、`early_stopping=False`、balanced sample weights；
   **选中 depth=5 / leaves=15 / lr=0.1 / iter=200**（仅按 CV recall 选）。
 - BH 主家族 **m=2**（logistic + 选中 HGB）；16 组网格不跑 OOS，避免多次曝光。
+  该 m=2 仅限模型探针两臂，不与前两轮 41/11 因子家族合并校正（各自独立预注册家族）。
 
 ## 3. 三层读数
 
