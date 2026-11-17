@@ -62,7 +62,9 @@
 | [`plans/GOT_NODE2_FACTOR_CEILING_PREREGISTRATION_20261117.md`](plans/GOT_NODE2_FACTOR_CEILING_PREREGISTRATION_20261117.md) | 五族 41 因子天花板预注册：A 宽度动态/B Node2 已算层/C 经典价量/D 库函数/E 截面结构；quiet8 + BH-FDR 闸门（运行前冻结） |
 | [`plans/GOT_NODE2_FACTOR_CEILING_REPORT_20261117.md`](plans/GOT_NODE2_FACTOR_CEILING_REPORT_20261117.md) | 41 因子天花板探针：0/41 过闸；最好 `c_ma60_bias` 25.3%（q=0.277）；宽度动态族 null；不宣称 node2 信息耗尽 |
 | [`plans/GOT_NODE2_B_RESIDUAL_PREREGISTRATION_20261117.md`](plans/GOT_NODE2_B_RESIDUAL_PREREGISTRATION_20261117.md) | B 残余预注册：launch 6 维/ambush 4 维/低位/FAST；独立 BH m=11（运行前冻结） |
-| [`plans/GOT_NODE2_B_RESIDUAL_REPORT_20261117.md`](plans/GOT_NODE2_B_RESIDUAL_REPORT_20261117.md) | B 残余探针：0/11 过闸且全部配对差为负；node2 可测单因子信息耗尽 → §6b 风险登记 |
+| [`plans/GOT_NODE2_B_RESIDUAL_REPORT_20261117.md`](plans/GOT_NODE2_B_RESIDUAL_REPORT_20261117.md) | B 残余探针：0/11 过闸且全部配对差为负；可测单因子/复合集（52 项两轮预注册）全 null，相位/年龄未测非 null → §6b 风险登记 |
+| [`plans/GOT_NODE2_MODEL_PROBE_PREREGISTRATION_20261117.md`](plans/GOT_NODE2_MODEL_PROBE_PREREGISTRATION_20261117.md) | 监督模型探针预注册：52 因子、净化扩张窗 CV + 末端 OOS、logistic + HGB 16 组、BH m=2（运行前冻结） |
+| [`plans/GOT_NODE2_MODEL_PROBE_REPORT_20261117.md`](plans/GOT_NODE2_MODEL_PROBE_REPORT_20261117.md) | 监督模型探针：0/2 过闸；HGB in-sample 93.1%→CV 15.8%→OOS 7.7%（过拟合方向）；logistic OOS 名义+9.7pp但CV−6.9pp、IC−0.111；不产生排序键 |
 
 **需裁决事项**入口：[`backlog.md` §7](backlog.md)——§7 现共 **22 条**：**#15 / #16**（`industry_top` / `cross_node_signals`）**待分析**（先出分析稿、不得直接接线；#15 分析稿已出待拍板）；**#22**（CLS 电报分页不前进）挂起待查；**#11**（bundle 预算）挂起观察、**#12**（家族兜底阈值）WI 代码侧已落待样本；其余均已拍板/实施（含 **#14** ④ jump penalty、**#18/#19/#20/#21** 已实施）。§1.J 四条已**分侧处置**（二删除 / 三并入 §3.1 **OPEN-2** / 一四转待分析）；**OPEN-C3 已拍板并归档**（`archive/decision_brief_openc3_20260928.md`）。
 

@@ -7,7 +7,7 @@
 
 只补第一轮未测的 B 层残余：launch 6 维软分/拆项、ambush 4 维完整复合/低位/吸筹/试盘、
 FAST 3 日涨幅。口径与第一轮一致（T+5 quiet8、容量日、配对差、OOS block CI），
-但 BH-FDR 家族独立（m=13），不复用第一轮 q。
+但 BH-FDR 家族独立（m=11），不复用第一轮 q。
 
 用法：
     python scripts/audit_node2_b_residual.py \
@@ -144,8 +144,8 @@ def _accumulation_score_series(close: pd.Series, high: pd.Series, low: pd.Series
     return out
 
 
-def compute_board_residual(entry: dict) -> dict[str, np.ndarray]:
-    """逐板计算 13 个残余因子 + 日复合所需组件。"""
+def compute_board_residual(entry: dict, base: Optional[dict[str, np.ndarray]] = None) -> dict[str, np.ndarray]:
+    """逐板计算 11 个残余因子 + 日复合所需组件（base 可复用已算的 41 因子）。"""
     close = _num(entry, "close")
     high = _num(entry, "high")
     low = _num(entry, "low")
@@ -160,7 +160,7 @@ def compute_board_residual(entry: dict) -> dict[str, np.ndarray]:
             out[key] = np.full(n, np.nan, dtype=float)
         return out
 
-    base = compute_board_factors(entry)
+    base = base if base is not None else compute_board_factors(entry)
     r1 = close.pct_change()
     ma5 = _roll(close, 5, "mean")
     ma20 = _roll(close, 20, "mean")

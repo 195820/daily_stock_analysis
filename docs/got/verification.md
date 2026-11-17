@@ -144,8 +144,8 @@
   （`c_ma60_bias` +8.3pp [+2.0,+14.4] q=0.277；`c_ma20_bias` +5.1pp [+0.6,+9.6] q=0.277），
   最高绝对召回 25.3%（仍低于 80%）；宽度族最大 +0.75pp、全员绝对召回 <18%；
   IC 最高 +0.045（D 族）但 top5 超额多为负。判定：不调 K、不改权重/符号、不进第②级/
-  shadow/生产；B 族仅 11/约 30，未覆盖 launch/吸筹完整复合/FAST/phase-age，故不宣称
-  node2 自有信息实证耗尽。验证：`tests/test_node2_factor_ceiling.py` **5 passed**
+  shadow/生产；B 族仅 11/约 30，未覆盖 launch/吸筹完整复合/FAST/phase-age，故本轮
+  不宣称 node2 可测单因子/复合集已测尽，B 残余另立预注册。验证：`tests/test_node2_factor_ceiling.py` **5 passed**
   （注册表冻结/D 族库函数对拍/无前视/并列秩/tie-break）；全量约 137s。
 - **2026-11-17 B 残余单因子探针（0/11 过闸，全部配对差为负）**：预注册
   `docs/got/plans/GOT_NODE2_B_RESIDUAL_PREREGISTRATION_20261117.md` 先于运行冻结；
@@ -158,11 +158,27 @@
   最差 `b_ambush_low_position_60` −11.4pp [−17.1,−5.5]（5.6%）。
   `b_ambush_probe_score`/`b_launch_trigger`/`b_ambush_accumulation_score` IC 显著为正
   （+0.058/+0.052/+0.049），但召回与 top5 超额为负。判定：B 残余可测部分全 null；
-  结合第一轮 A/C/D/E + B 代表子集 null，node2 可测单因子/单复合信息耗尽，按计划 §6b
-  触发成分股回补裁决/80% 前提重谈；相位/年龄无缓存相位链未测，不写成 null；
+  结合第一轮 A/C/D/E + B 代表子集 null，可测单因子/复合集（52 项两轮预注册）全 null；
+  相位/年龄不可测、未算 null；按计划 §6b 触发成分股回补裁决/80% 前提重谈；
   不调 K、不改权重/符号、不启动第②级/不进 shadow/生产。验证：
   `tests/test_node2_b_residual.py` **5 passed**（生产 accumulation 对拍/trigger 合成突破/
   4D 复合+probe/无前视/注册表）；全量约 100s。
+- **2026-11-17 监督模型探针（0/2 过闸；HGB 过拟合方向，logistic OOS 名义正但无 CV 支持）**：
+  预注册 `docs/got/plans/GOT_NODE2_MODEL_PROBE_PREREGISTRATION_20261117.md` 先于运行冻结；
+  报告 `docs/got/plans/GOT_NODE2_MODEL_PROBE_REPORT_20261117.md`。52 因子全量
+  （41+11）、182,057 行、516 日；净化扩张窗 CV 451 日/OOF 194，CV→OOS 边界 embargo 5 日，
+  末端 OOS 60 日。基线：CV **20.7%** [13.8,28.2] n=95 / OOS **8.2%** [2.9,14.5] n=27。
+  logistic：CV 13.8%（Δ−6.9pp）、in-sample 17.1%、OOS 18.0%（Δ+9.7pp，
+  CI[−5.6,+27.4]，q=0.247）；OOS IC **−0.111**（CI[−0.218,−0.004]）、top5 −0.9%。
+  HGB（depth5/leaves15/lr.1/iter200，仅 CV 选参）：in-sample **93.1%** → CV **15.8%**
+  → OOS **7.7%**（Δ−0.5pp，CI[−5.9,+5.3]，q=0.570）。**主闸门 0/2，pass=false**；
+  H1/H2 均未坐实；HGB 方向为过拟合但冻结 H3 标签要求 CV 在基线 ±3pp，实际低 4.9pp，
+  故 flag=false，原始三层读数保留。E 族结构缺失按预注册中性 0.5（非标签填补），
+  其余 listwise；覆盖率 99.65%。不产生排序键，不进 shadow/生产，不调 K/权重/符号；
+  不跨 node3/4；52 个可测单因子/复合 null 与相位/年龄未测结论不变。
+  验证：`tests/test_node2_model_probe.py` **8 passed**（注册表 52 冻结/净化折与边界无标签重叠/
+  balanced 权重/仅 CV 选参/三层预测掩码分离/全局行切片 recall）；全量约 **619s**；
+  `scikit-learn 1.7.2`（仅离线）。
 
 ## 影子模式准入 / 退出（2026-11-03）
 
