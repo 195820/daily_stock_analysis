@@ -65,6 +65,8 @@
 | [`plans/GOT_NODE2_B_RESIDUAL_REPORT_20261117.md`](plans/GOT_NODE2_B_RESIDUAL_REPORT_20261117.md) | B 残余探针：0/11 过闸且全部配对差为负；可测单因子/复合集（52 项两轮预注册）全 null，相位/年龄未测非 null → §6b 风险登记 |
 | [`plans/GOT_NODE2_MODEL_PROBE_PREREGISTRATION_20261117.md`](plans/GOT_NODE2_MODEL_PROBE_PREREGISTRATION_20261117.md) | 监督模型探针预注册：52 因子、净化扩张窗 CV + 末端 OOS、logistic + HGB 16 组、BH m=2（运行前冻结） |
 | [`plans/GOT_NODE2_MODEL_PROBE_REPORT_20261117.md`](plans/GOT_NODE2_MODEL_PROBE_REPORT_20261117.md) | 监督模型探针：0/2 过闸；HGB in-sample 93.1%→CV 15.8%→OOS 7.7%（过拟合方向）；logistic OOS 名义+9.7pp但CV−6.9pp、IC−0.111；不产生排序键 |
+| [`plans/GOT_NODE2_FACTOR_HORIZON_PREREGISTRATION_20261117.md`](plans/GOT_NODE2_FACTOR_HORIZON_PREREGISTRATION_20261117.md) | factor×horizon 预注册：52 因子×N∈{5,10,15,20,40}、θ_N=8%×√(N/5)、abs_N 主标签、260 假设联合 BH（运行前冻结） |
+| [`plans/GOT_NODE2_FACTOR_HORIZON_REPORT_20261117.md`](plans/GOT_NODE2_FACTOR_HORIZON_REPORT_20261117.md) | factor×horizon 探针：0/260 过闸；39 个 q<0.10、42 个召回 CI 下界>0，但 0 个 top5 超额 CI 下界>0；慢趋势只抬召回不抬选中集 alpha |
 
 **需裁决事项**入口：[`backlog.md` §7](backlog.md)——§7 现共 **22 条**：**#15 / #16**（`industry_top` / `cross_node_signals`）**待分析**（先出分析稿、不得直接接线；#15 分析稿已出待拍板）；**#22**（CLS 电报分页不前进）挂起待查；**#11**（bundle 预算）挂起观察、**#12**（家族兜底阈值）WI 代码侧已落待样本；其余均已拍板/实施（含 **#14** ④ jump penalty、**#18/#19/#20/#21** 已实施）。§1.J 四条已**分侧处置**（二删除 / 三并入 §3.1 **OPEN-2** / 一四转待分析）；**OPEN-C3 已拍板并归档**（`archive/decision_brief_openc3_20260928.md`）。
 

@@ -179,6 +179,21 @@
   验证：`tests/test_node2_model_probe.py` **9 passed**（注册表 52 冻结/净化折与边界无标签重叠/
   balanced 权重/仅 CV 选参/三层预测掩码分离/全局行切片 recall/E 结构性中性保留非家族行）；全量约 **619s**；
   `scikit-learn 1.7.2`（仅离线）。
+- **2026-11-17 factor×horizon 联合探针（0/260 过闸；慢趋势只抬召回不抬选中集 alpha）**：
+  预注册 `docs/got/plans/GOT_NODE2_FACTOR_HORIZON_PREREGISTRATION_20261117.md` 先于运行冻结；
+  报告 `docs/got/plans/GOT_NODE2_FACTOR_HORIZON_REPORT_20261117.md`。52 因子 ×
+  N∈{5,10,15,20,40}；θ_N=8%×sqrt(N/5)；主标签 abs_N，次标签 quiet_N 仅诊断；
+  OOS 配对差 + top5 超额 + 联合 BH（m=260）三条件。读数：N=5 基线复现
+  abs8 **23.50%** / quiet8 **15.76%**（all）、OOS 24.62%/16.64%；**pass=0/260**，
+  39 个 q<0.10、42 个召回配对差 CI95 下界>0，但 **0 个** top5 超额 CI95 下界>0
+  （最高 `d_adx14` N=5 的 −0.18%）。最好 `c_ma60_bias` N=20：召回 29.40%、
+  Δ+10.93pp [5.47,16.45]、q=0.0087，但 top5 超额 −0.74% [−3.35,1.88]；
+  N=40 降至 Δ+4.62pp、q=0.107、超额 −1.44%。绝对召回最高 32.23%（N=5），
+  距 80% 缺口 47.8pp；N=40 abs 溢出 98/521 日（18.8%），这些日 80% 口径不可行。
+  不产生排序键、不进 shadow/生产、不调 K/权重/符号；隔夜/跨板 lead-lag 未纳入
+  260 家族，另立预注册。验证：`tests/test_node2_factor_horizon.py` **6 passed**
+  （θ 缩放/联合家族 260/容量掩码/块长=N/E 族无前视/全零容量）；node2 闸门 **220 passed**；
+  全量约 **531s**。
 
 ## 影子模式准入 / 退出（2026-11-03）
 
