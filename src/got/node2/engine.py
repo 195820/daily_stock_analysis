@@ -569,6 +569,12 @@ class SectorAnalysisNode(Node2Constants, DataMixin, FeaturesMixin, LifecycleMixi
         # 选股侧 `_build_sector_kline_lookup` 改读此处，不再依赖 SectorDetail.klines
         indicators.update(self._compute_position_scalars(df))
 
+        # 10) 2026-11-18 短名单主键：60 日乖离原始值（审计键 c_ma60_bias）。
+        # 不足 60 根保留缺失，Node 6 主键路径回退旧融合，不伪造 0。
+        ma60_bias = self._calc_ma60_bias(df)
+        if ma60_bias is not None:
+            indicators["ma60_bias"] = ma60_bias
+
         return SectorDetail(
             code=sector_info["code"],
             name=sector_info["name"],

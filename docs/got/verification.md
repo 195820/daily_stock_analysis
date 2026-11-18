@@ -3,6 +3,39 @@
 
 ---
 
+## 2026-11-18 Node 2 短名单主键转正：c_ma60_bias（用户裁决，直接生效）
+
+**性质**：生产排序键变更（非影子）。用户 2026-11-18 裁决「6f 停止，按之前最优解
+`c_ma60_bias` 做转正」；按 Node 2-only 召回口径直接切换，保留一键回退。
+完整版本记录见
+[`plans/GOT_NODE2_MA60_RANKING_PROMOTION_20261118.md`](plans/GOT_NODE2_MA60_RANKING_PROMOTION_20261118.md)。
+
+- **证据**：`GOT_NODE2_FACTOR_HORIZON_REPORT_20261117.md` §4.2。`c_ma60_bias`
+  在 N=5/10/15/20 的 OOS 召回配对差均通过 Node 2 闸（Δ CI95 下界>0 且 BH q<0.10）：
+  N=5 32.23%（Δ+7.85pp [3.78,12.13]）、N=10 28.32%（+8.98pp）、
+  N=15 27.98%（+9.88pp）、N=20 29.40%（**+10.93pp [5.47,16.45]**，q=0.0087）。
+  N=40 为 +4.62pp、q=0.1072，未过；生产不绑定 horizon，全轨迹 5–20 同向。
+- **口径边界**：过的是 **Node 2 召回增量闸**，不是 80% 总验收。绝对 OOS 召回最高
+  32.23%（N=5）/29.40%（N=20），距 80% 仍差 47.8–50.6pp；不得把本次转正写成
+  「Node 2 验收通过」。top5 选中集超额（N=20 −0.74% [−3.35,1.88]）归 Node 6
+  观察，不作为本次 Node 2 闸门；其负向风险保留在下方监测项。
+- **实现**：Node 2 `SectorDetail.indicators["ma60_bias"] = close/ma60-1`
+  （审计键 `c_ma60_bias`，不足 60 根/含 NaN/均值非正 → 缺失，不伪造 0）；
+  `AggregatorNode._pre_rank_features` 缺省按 `ma60_bias` 原始值降序取
+  `PRE_RANK_K=30`；缺失主键的板块由旧 `strength_score + PRE_RANK_FACTORS`
+  融合补足。`strength_score` 保留给下游分组/角色/打分，不再决定短名单顺序。
+- **回滚**：`GOT_NODE2_MA60_RANKING=0` 完全回退旧四因子融合（缺省 `1`）；
+  不需要改代码或清归档。
+- **风险监测**：① 每交易日短名单中 `ma60_bias` 有效覆盖率（<60 根板块走回退）；
+  ② Node 6/A6 选中集相对旧融合的 top3/top5 超额，若连续 ≥10 日显著为负，
+  用 `=0` 回退并重开 Node 2 因子裁决；③ 绝对召回仍不达 80%，80% 前提重谈
+  或成分股回补仍待裁决，不由本次转正关闭。
+- **验证**：`tests/test_node2_features.py`（60 根/NaN 边界）与
+  `tests/test_node6_feature_consumption.py`（主键排序/缺失回退/开关关闭）通过；
+  Node 2 闸门 13 文件 **211 passed**，相邻受影响 5 文件 **161 passed**。
+
+---
+
 ## 2026-11-16 Node 2 v2 契约切换（全宇宙回测未过闸；定位到「强度因子 5 日反向」）
 
 - **改动**：Node 2 由「硬桶输出」改为 `features`/`candidate_universe`/`diagnostics`（`schema_version="node2.v2"`），
@@ -194,6 +227,20 @@
   260 家族，另立预注册。验证：`tests/test_node2_factor_horizon.py` **6 passed**
   （θ 缩放/联合家族 260/容量掩码/块长=N/E 族无前视/全零容量）；node2 闸门 **220 passed**；
   全量约 **531s**。
+- **2026-11-17 组合阶梯 Stage 0/6f.1（Node 2 召回 0/25 过闸，stop；不启动 6f.2）**：
+  Stage 0 预注册 `docs/got/plans/GOT_NODE2_COMBINATION_PREREGISTRATION_20261117.md`、
+  6f.1 预注册 `docs/got/plans/GOT_NODE2_COMBINATION_BLOCK_EQUAL_PREREGISTRATION_20261117.md`
+  均先于运行冻结；报告 `docs/got/plans/GOT_NODE2_COMBINATION_UNION_REPORT_20261117.md` /
+  `docs/got/plans/GOT_NODE2_COMBINATION_BLOCK_EQUAL_REPORT_20261117.md`。Stage 0：
+  五 N 的 OOS 并集召回 92.7%–95.2%，但并集中位 293–294、占宇宙 82.5%–82.9%，
+  仅可行性上界 → 6f.1。6f.1：五块等权 25 臂，**Node 2 召回口径 0/25 过闸**，`stop_6f1`；
+  `relative_residual` N10/20/40 Δ +4.26/+3.09/+4.09pp（CI 下界>0），但 BH q=0.1083>0.10；
+  top5 OOS 均值 −0.54%/−0.85%/−2.06% 属 Node 6 观察，不参与 Node 2 判定；
+  trend 正但不显著；breadth/vol/launch
+  N5 Δ −9.82/−14.66/−14.07pp（CI 上界<0）。控制臂 N5 baseline 24.62% / 四因子
+  23.34% / 52 等权 21.71%。不写生产、不进 shadow、不改 K/权重/符号；不启动 6f.2。
+  验证：`tests/test_node2_combination_block_equal.py` **6 passed**；
+  node2 全闸门 **233 passed**；6f.1 全量 **186.76s**。
 
 ## 影子模式准入 / 退出（2026-11-03）
 

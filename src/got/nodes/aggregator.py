@@ -16,6 +16,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 from datetime import date, datetime
@@ -103,6 +104,7 @@ from src.got.persistence import (
 from src.got.indicators import clip
 from src.got.node2.constants import (
     PRE_RANK_FACTORS,
+    PRE_RANK_PRIMARY_FACTOR,
     _build_frame_group,
     _entry_distance,
     get_mainline_entry_max_dist,
@@ -171,6 +173,17 @@ def _time_weight_ranking_enabled() -> bool:
     生产锚链复验后若前向超额 CI95 下界 >0 再翻回。
     """
     return os.getenv("GOT_NODE2_TIME_WEIGHT_RANKING", "0") == "1"
+
+
+def _ma60_ranking_enabled() -> bool:
+    """`GOT_NODE2_MA60_RANKING`（缺省 1）：短名单是否以 `ma60_bias` 为主键。
+
+    2026-11-18 用户裁决：6f 停止后按 Node 2-only 召回口径转正 `c_ma60_bias`
+    （审计键；N=5/10/15/20 Δ CI95 下界>0、BH q<0.10，N=20 Δ+10.93pp）。
+    `=0` 回退旧 `strength_score` + `PRE_RANK_FACTORS` 等权融合。
+    """
+    raw = os.getenv("GOT_NODE2_MA60_RANKING", "1").strip().lower()
+    return raw not in {"0", "false", "off", "no"}
 
 
 def _wave_coeff(wave_days: Optional[int]) -> float:
@@ -1261,15 +1274,16 @@ class AggregatorNode:
         k: int = PRE_RANK_K,
         universe: Optional[list[str]] = None,
     ) -> list[SectorDetail]:
-        """特征短名单：多因子同日横截面百分位等权融合，降序取前 k。
+        """特征短名单：默认 `ma60_bias` 主键；缺失时回退旧多因子等权融合。
 
         v2 契约：池 = `candidate_universe`（高召回，**不施加** strength / lane 阈值门）
         与 `features` 的交集；`lane_hint` 只用于下游角色标注，不参与池过滤。
         未提供 universe 时回退 `lifecycle.data_status == "ok"` 的特征行，再回退全量。
 
-        因子：`strength_score` + `PRE_RANK_FACTORS`（`node2.constants` 消费契约，改因子零逻辑改动）。
-        缺失因子排除（按可用因子等权平均）；全缺失退回 `strength_score`，最后按 `code`
-        兜底排序（确定性）。`k` 由本模块 `PRE_RANK_K` 决定。
+        2026-11-18 转正：`ma60_bias`（`node2.constants.PRE_RANK_PRIMARY_FACTOR`，
+        审计键 `c_ma60_bias = close/ma60-1`）按原始值降序；缺该因子的板块
+        在有效主键之后由旧融合 `strength_score` + `PRE_RANK_FACTORS` 补足。
+        `GOT_NODE2_MA60_RANKING=0` 完全回退旧融合；`k` 由本模块 `PRE_RANK_K` 决定。
         """
         feats = list(features or [])
         if universe:
@@ -1285,6 +1299,19 @@ class AggregatorNode:
         if not pool:
             return []
 
+        if _ma60_ranking_enabled():
+            ranked = cls._pre_rank_by_primary(pool, PRE_RANK_PRIMARY_FACTOR, k)
+            if ranked is not None:
+                return ranked
+        return cls._legacy_pre_rank_features(pool, k)
+
+    @classmethod
+    def _legacy_pre_rank_features(
+        cls,
+        pool: list[SectorDetail],
+        k: int,
+    ) -> list[SectorDetail]:
+        """旧短名单融合：`strength_score` + `PRE_RANK_FACTORS` 等权百分位。"""
         factor_values: dict[str, dict[str, float]] = {
             "strength_score": {f.code: float(f.strength_score) for f in pool},
         }
@@ -1308,6 +1335,43 @@ class AggregatorNode:
             blended.append((score, f.code, f))
         blended.sort(key=lambda row: (-row[0], row[1]))
         return [row[2] for row in blended[:k]]
+
+    @classmethod
+    def _pre_rank_by_primary(
+        cls,
+        pool: list[SectorDetail],
+        factor_key: str,
+        k: int,
+    ) -> Optional[list[SectorDetail]]:
+        """按单一原始因子降序排序；无有效值返回 None 供调用方回退。
+
+        有效值不足 k 时，剩余槽位用旧融合补足；主键板块始终优先。
+        """
+        valued: list[tuple[float, str, SectorDetail]] = []
+        for f in pool:
+            raw = (f.indicators or {}).get(factor_key)
+            if raw is None:
+                continue
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(value):
+                continue
+            valued.append((value, f.code, f))
+        if not valued:
+            logger.debug("[Node 6] 主键 %s 全缺失，回退旧融合", factor_key)
+            return None
+
+        valued.sort(key=lambda row: (-row[0], row[1]))
+        ordered = [row[2] for row in valued[:k]]
+        if len(ordered) >= k:
+            return ordered
+
+        taken = {f.code for f in ordered}
+        rest = [f for f in pool if f.code not in taken]
+        ordered.extend(cls._legacy_pre_rank_features(rest, k - len(ordered)))
+        return ordered
 
     @staticmethod
     def _rank_score_of(detail: SectorDetail) -> float:

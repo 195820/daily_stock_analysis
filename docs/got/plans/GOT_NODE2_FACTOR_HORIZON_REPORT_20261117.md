@@ -6,6 +6,10 @@
 > 主产物 `data/_replay/node2_factor_horizon.json`（`/data/` 已忽略，不入库）。
 > 前置：52 个可测单因子与两个监督模型在 T+5 口径下均 null；本探针回答
 > 「因子有效性是否 horizon 条件化，(factor,N) 联合空间有无信号」。
+>
+> **2026-11-18 后续裁决**：§0–§7 的三条件「0/260」为当时冻结结论；用户随后按
+> Node 2-only 召回口径将 `c_ma60_bias` 转正为短名单主键，见 §8。该转正不改变
+> 绝对召回仍 <80% 与 top5 alpha 仍负的事实。
 
 ## 0. 结论
 
@@ -160,3 +164,19 @@ CI [−0.18,+0.58]）；即使均值最高的 `d_adx14` N=15 也只有 **+0.41%*
       --json data/_replay/node2_factor_horizon.json
   ```
   冒烟：`--max-days 5 --n-bootstrap 100`（只验管线，不作读数）。
+
+## 8. 后续裁决（2026-11-18）：c_ma60_bias 短名单主键转正
+
+> 本节为运行后用户裁决，不改写 §0–§7 的冻结读数与当时「0/260 三条件」结论。
+> 完整版本记录见
+> [`GOT_NODE2_MA60_RANKING_PROMOTION_20261118.md`](GOT_NODE2_MA60_RANKING_PROMOTION_20261118.md)。
+
+用户裁决「6f 停止，按之前最优解 `c_ma60_bias` 做转正」。按 Node 2-only 口径
+（召回配对差 CI95 下界>0 + BH q<0.10；top5 归 Node 6）：
+`c_ma60_bias` N=5/10/15/20 均过闸，N=20 Δ **+10.93pp** [5.47,16.45]、q=0.0087。
+生产已切换为 `SectorDetail.indicators["ma60_bias"]` → `_pre_rank_features`
+缺省主键；`GOT_NODE2_MA60_RANKING=0` 回退旧融合。
+
+**边界不变**：绝对 OOS 召回最高 32.23%（N=5）/29.40%（N=20），仍远低于 80%；
+本次转正只表示「Node 2 召回增量闸通过后的最佳可用排序键」，不是 80% 总验收。
+top5 选中集超额仍为负（N=20 −0.74% [−3.35,1.88]），作为 Node 6 观察与回退监测项。

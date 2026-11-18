@@ -140,7 +140,8 @@
 | [plans/GOT_NODE2_MODEL_PROBE_PREREGISTRATION_20261117.md](got/plans/GOT_NODE2_MODEL_PROBE_PREREGISTRATION_20261117.md) | 监督模型探针预注册（52 因子；净化扩张窗 CV + 末端 OOS；logistic + HGB 16 组；BH m=2） |
 | [plans/GOT_NODE2_MODEL_PROBE_REPORT_20261117.md](got/plans/GOT_NODE2_MODEL_PROBE_REPORT_20261117.md) | 监督模型探针（0/2 过闸；HGB 过拟合方向；logistic OOS 名义正但 CV/IC 不支持；不产生排序键） |
 | [plans/GOT_NODE2_FACTOR_HORIZON_PREREGISTRATION_20261117.md](got/plans/GOT_NODE2_FACTOR_HORIZON_PREREGISTRATION_20261117.md) | factor×horizon 预注册（52 因子×5 horizon；θ_N=8%×√(N/5)；abs_N 主标签；260 假设联合 BH） |
-| [plans/GOT_NODE2_FACTOR_HORIZON_REPORT_20261117.md](got/plans/GOT_NODE2_FACTOR_HORIZON_REPORT_20261117.md) | factor×horizon 探针（0/260 过闸；39 个 q<0.10/42 个召回 CI+，但 0 个 top5 超额 CI+；慢趋势只抬召回） |
+| [plans/GOT_NODE2_FACTOR_HORIZON_REPORT_20261117.md](got/plans/GOT_NODE2_FACTOR_HORIZON_REPORT_20261117.md) | factor×horizon 探针（0/260 三条件过闸；39 个 q<0.10/42 个召回 CI+，0 个 top5 超额 CI+）。**2026-11-18 后续**：`c_ma60_bias` 按 Node 2-only 召回口径（q+ΔCI）转正为短名单主键；绝对召回仍 <80%，top5 alpha 归 Node 6 |
+| [plans/GOT_NODE2_MA60_RANKING_PROMOTION_20261118.md](got/plans/GOT_NODE2_MA60_RANKING_PROMOTION_20261118.md) | **转正报告（2026-11-18）**：`c_ma60_bias` 单因子主键、缺失回退、`GOT_NODE2_MA60_RANKING=0` 回滚；Node 2-only 闸通过但绝对 80% 未达，top5 alpha 归 Node 6；含设计偏离/影子纪律/风险登记 |
 
 > ℹ️ **MEG / FTS / FXG 三道买入侧闸门无独立计划文档**（判据在 [verification.md](got/verification.md)，设计与回测在 `plans/加速末期识别缺陷分析_20261008.md` §七）。新计划一律写入 `docs/got/plans/`，**仓库根目录不留 PLAN 稿**（见 [AGENTS.md](AGENTS.md) 文档治理条款）。
 

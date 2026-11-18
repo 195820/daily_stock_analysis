@@ -40,7 +40,8 @@ def _lifecycle(phase: str = PHASE_EXPANSION, age: int = 5, weight: float = 1.0) 
 def _detail(code: str, name: str, *, strength: float = 60.0, lane: str = "mainline",
             tier: str = "B", frame_group: str | None = None,
             momentum: float | None = None, breadth: float | None = None,
-            rel_strength: float | None = None, weight: float = 1.0) -> SectorDetail:
+            rel_strength: float | None = None, ma60: float | None = None,
+            weight: float = 1.0) -> SectorDetail:
     indicators = {"pos_close": 1.0, "pos_high20": 1.1, "pos_ma20": 1.0}
     if momentum is not None:
         indicators["price_momentum"] = momentum
@@ -48,6 +49,8 @@ def _detail(code: str, name: str, *, strength: float = 60.0, lane: str = "mainli
         indicators["breadth_health"] = breadth
     if rel_strength is not None:
         indicators["relative_strength"] = rel_strength
+    if ma60 is not None:
+        indicators["ma60_bias"] = ma60
     return SectorDetail(
         code=code, name=name, strength_score=strength, indicators=indicators,
         lifecycle=_lifecycle(weight=weight), lane_hint=lane, tier_hint=tier,
@@ -99,6 +102,43 @@ def test_pre_rank_k_defaults_to_module_constant():
 def test_pre_rank_deterministic_tie_break():
     features = [_detail("C2", "同分B", strength=50.0), _detail("C1", "同分A", strength=50.0)]
     assert [d.code for d in _node()._pre_rank_features(features)] == ["C1", "C2"]
+
+
+def test_pre_rank_ma60_is_primary_key(monkeypatch):
+    """转正主键：按 ma60_bias 原始值降序，强度不再决定短名单顺序。"""
+    monkeypatch.setenv("GOT_NODE2_MA60_RANKING", "1")
+    features = [
+        _detail("M1", "慢趋势强", strength=5.0, momentum=0.1,
+                breadth=0.1, rel_strength=0.1, ma60=0.20),
+        _detail("M2", "强度高但乖离低", strength=99.0, momentum=0.9,
+                breadth=0.9, rel_strength=0.9, ma60=-0.10),
+        _detail("M3", "中间", strength=50.0, momentum=0.5,
+                breadth=0.5, rel_strength=0.5, ma60=0.05),
+    ]
+    ranked = _node()._pre_rank_features(features, k=2)
+    assert [d.code for d in ranked] == ["M1", "M3"]
+
+
+def test_pre_rank_ma60_missing_falls_back_to_legacy(monkeypatch):
+    """不足 60 根的板块无 ma60_bias；有效主键之后用旧融合补足。"""
+    monkeypatch.setenv("GOT_NODE2_MA60_RANKING", "1")
+    features = [
+        _detail("M1", "主键一", strength=10.0, ma60=0.20),
+        _detail("M2", "主键二", strength=20.0, ma60=0.10),
+        _detail("M3", "短史高强度", strength=99.0),
+    ]
+    ranked = _node()._pre_rank_features(features, k=3)
+    assert [d.code for d in ranked] == ["M1", "M2", "M3"]
+
+
+def test_pre_rank_ma60_switch_off_restores_legacy(monkeypatch):
+    monkeypatch.setenv("GOT_NODE2_MA60_RANKING", "0")
+    features = [
+        _detail("M1", "慢趋势强", strength=5.0, ma60=0.20),
+        _detail("M2", "强度高", strength=99.0, ma60=-0.10),
+    ]
+    ranked = _node()._pre_rank_features(features, k=1)
+    assert [d.code for d in ranked] == ["M2"]
 
 
 # ── 2. 主线分组 ──────────────────────────────────────────────────────────

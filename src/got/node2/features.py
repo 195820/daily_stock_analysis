@@ -266,6 +266,28 @@ class FeaturesMixin:
         return (recent - avg_amount) / 1e8
 
     @staticmethod
+    def _calc_ma60_bias(df: pd.DataFrame) -> Optional[float]:
+        """60 日均线乖离：`close / mean(close[-60:]) - 1`。
+
+        与离线审计 `c_ma60_bias` 同式；不足 60 根、窗口含 NaN 或均值非正
+        返回 None（不伪造 0），由 Node 6 短名单回退旧融合。
+        """
+        if df is None or "close" not in df.columns or len(df) < 60:
+            return None
+        try:
+            close = df["close"].iloc[-60:]
+            if close.isna().any():
+                return None
+            last = float(close.iloc[-1])
+            ma60 = float(close.mean())
+            if not np.isfinite(last) or not np.isfinite(ma60) or ma60 <= 0:
+                return None
+            return float(last / ma60 - 1.0)
+        except Exception as exc:  # noqa: BLE001 — 因子失败不得击穿 Node 2
+            logger.debug("[Node 2] ma60_bias 计算失败: %s", exc)
+            return None
+
+    @staticmethod
     def _calc_strength_score(indicators: dict[str, float]) -> float:
         """4 维百分位加权 → 0-100 分。
 

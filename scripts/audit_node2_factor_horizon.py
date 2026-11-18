@@ -300,8 +300,14 @@ def _day_context(
     residual_arrays: dict[str, dict[str, np.ndarray]],
     family_by_code: dict[str, str],
     k: int,
+    include_scores: bool = False,
 ) -> Optional[dict[str, Any]]:
-    """当日截面：因子原始值、topK/top5、基线短名单。"""
+    """当日截面：因子原始值、topK/top5、基线短名单。
+
+    ``include_scores=True`` 时额外返回每个因子的方向调整后截面百分位，
+    供组合阶梯 Stage 0 的因子 rank 相关聚类使用；默认不返回，避免历史
+    全样本上下文驻留 52×N 分数矩阵。
+    """
     features, ranked_by_code, _ = _features_at(payload, indices, iso, gate=False)
     if not features:
         return None
@@ -311,6 +317,7 @@ def _day_context(
     top_sets: dict[str, set[str]] = {}
     top5: dict[str, list[str]] = {}
     coverage: dict[str, int] = {}
+    scores: dict[str, dict[str, float]] = {}
     for spec in FEATURE_SPECS:
         raw: dict[str, float] = {}
         for code in codes:
@@ -335,12 +342,15 @@ def _day_context(
         coverage[spec.key] = len(raw)
         if not raw:
             continue
-        top = _top_codes(_adjusted_pct(raw, spec.direction), k)
+        adjusted = _adjusted_pct(raw, spec.direction)
+        if include_scores:
+            scores[spec.key] = adjusted
+        top = _top_codes(adjusted, k)
         tops[spec.key] = top
         top_sets[spec.key] = set(top)
         top5[spec.key] = top[:TOP_K_SELECT]
     baseline = [f.code for f in node._pre_rank_features(features)]
-    return {
+    out: dict[str, Any] = {
         "iso": iso,
         "features": features,
         "codes": codes,
@@ -351,6 +361,9 @@ def _day_context(
         "baseline_top5": baseline[:TOP_K_SELECT],
         "coverage": coverage,
     }
+    if include_scores:
+        out["scores"] = scores
+    return out
 
 
 def _capacity_summary(

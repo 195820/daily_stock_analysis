@@ -163,3 +163,9 @@ B/E 的最大值来自同一个 20 日相对强度暴露（`b_rrg_ratio_20` 与 
       --json data/_replay/node2_factor_ceiling.json
   ```
 - 运行锚点：预注册/脚本提交 `d34cf27`；运行后回填本报告，未改生产代码。
+
+> **后续（2026-11-18，用户裁决）**：`c_ma60_bias` 已按 Node 2-only 召回口径转正为
+> 短名单主键（N=20 Δ +10.93pp、q=0.0087；见
+> [`GOT_NODE2_FACTOR_HORIZON_REPORT_20261117.md`](GOT_NODE2_FACTOR_HORIZON_REPORT_20261117.md) §8）。
+> 本报告 §0 的「0/41 三条件、不进生产」保留为当时冻结结论；绝对召回仍 <80%，
+> top5 alpha 仍负，转正不等于 80% 总验收。

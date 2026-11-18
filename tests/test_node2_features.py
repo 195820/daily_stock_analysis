@@ -9,10 +9,26 @@ from __future__ import annotations
 
 from datetime import date
 
+import pandas as pd
+import pytest
+
 from src.got.node2.constants import ACCUMULATION_WATCH_FLOOR
 from src.got.node2.routing import derive_labels
 from src.got.nodes.sector_analysis import SectorAnalysisNode
-from src.got.schemas import LifecycleInfo, SectorContext, SectorDetail
+from src.got.schemas import (
+    DataQuality,
+    KeyLevels,
+    LifecycleInfo,
+    MarketContext,
+    RegimeMetadata,
+    SectorContext,
+    SectorDetail,
+    Signal,
+    StyleSignal,
+    TechGrowthSignal,
+    TimeframeGOTResult,
+    TimeframeSignals,
+)
 from src.got.sector_lifecycle import (
     PHASE_DORMANT,
     PHASE_LAUNCH,
@@ -130,3 +146,56 @@ def test_context_defaults_to_v2_schema_version():
         "launch_watch", "accumulation_watch",
     ):
         assert legacy not in dumped, f"{legacy} 应已从 SectorContext 删除"
+
+
+def test_calc_ma60_bias_requires_60_valid_bars():
+    node = SectorAnalysisNode(use_mock=True)
+    assert node._calc_ma60_bias(pd.DataFrame({"close": [10.0] * 59})) is None
+    assert node._calc_ma60_bias(pd.DataFrame({"close": [10.0] * 59 + [float("nan")]})) is None
+
+    df = pd.DataFrame({"close": [10.0] * 60})
+    assert node._calc_ma60_bias(df) == pytest.approx(0.0)
+
+    df2 = pd.DataFrame({"close": [10.0] * 59 + [12.0]})
+    expected = 12.0 / ((10.0 * 59 + 12.0) / 60.0) - 1.0
+    assert node._calc_ma60_bias(df2) == pytest.approx(expected)
+
+
+def test_analyze_single_sector_emits_ma60_bias():
+    sig = Signal(trend="bullish", score=0.5)
+    signals = TimeframeSignals(short_term=sig, medium_term=sig, long_term=sig)
+    style = StyleSignal(trend="bullish", score=0.5, signals=signals)
+    tech = TechGrowthSignal(
+        trend="bullish", score=0.6, signals=signals,
+        timeframe_got=TimeframeGOTResult(unified_trend="bullish", unified_score=0.6),
+        regime_metadata=RegimeMetadata(
+            adx_value=25.0, regime="trending", volatility_regime="normal",
+        ),
+    )
+    market = MarketContext(
+        tech_growth=tech, mid_small_cap=style, large_cap=style,
+        position_limit=0.6, confidence=0.7, key_levels=KeyLevels(),
+    )
+    klines = []
+    for i in range(60):
+        close = 12.0 if i == 59 else 10.0
+        klines.append({
+            "date": f"2026-01-{i + 1:02d}" if i < 31 else f"2026-02-{i - 30:02d}",
+            "open": close - 0.02, "high": close + 0.05, "low": close - 0.05,
+            "close": close, "volume": 1_000_000 + i, "amount": 1_000_000.0,
+            "up_count": 60, "down_count": 40,
+        })
+
+    detail = SectorAnalysisNode(use_mock=True)._analyze_single_sector(
+        {"code": "BK0001", "name": "测试板块", "klines": klines,
+         "up_count": 60, "down_count": 40},
+        market,
+        DataQuality(),
+        ranked_indicators={
+            "price_momentum": 0.5, "turnover_expansion": 0.5,
+            "relative_strength": 0.5, "breadth_health": 0.5,
+        },
+    )
+    assert detail is not None
+    expected = 12.0 / ((10.0 * 59 + 12.0) / 60.0) - 1.0
+    assert detail.indicators["ma60_bias"] == pytest.approx(expected)
