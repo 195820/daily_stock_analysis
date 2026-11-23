@@ -100,14 +100,8 @@ def evaluate() -> dict:
 
     portfolio = stages["portfolio"]
     veto_pack = str(thresholds.get("veto_pack") or "risk_only")
-    if str(portfolio.get("data", {}).get("veto_pack")) != veto_pack:
-        result["reasons"].append(f"veto_pack_mismatch:{portfolio.get('data', {}).get('veto_pack')}")
-    if portfolio.get("status") != "ok":
-        result["reasons"].append(f"portfolio_status:{portfolio.get('status')}")
-
     arm = str(thresholds.get("primary_arm") or "G")
     result["arm"] = arm
-    veto_pack = str(thresholds.get("veto_pack") or "risk_only")
     result["veto_pack"] = veto_pack
     arm_stage = stages["a6_live"] if arm == "G" else (
         stages["attr"] if arm == "R_AI" else portfolio
@@ -125,6 +119,30 @@ def evaluate() -> dict:
         result["reasons"].append(f"primary_arm_status:{arm_stage.get('status')}")
         result["decision"] = "hold"
         return result
+    if arm == "G":
+        g_stage = _json(OUT_DIR / "node6_v3_portfolio_g.json")
+        if isinstance(g_stage, dict):
+            if g_stage.get("protocol_sha256") != protocol_hash or \
+                    g_stage.get("thresholds_sha256") != thresholds_hash:
+                result["reasons"].append("hash_mismatch:portfolio_g")
+                return result
+            portfolio = g_stage
+            result["portfolio_stage"] = "portfolio_g"
+            result["inputs"]["portfolio_g"] = str(OUT_DIR / "node6_v3_portfolio_g.json")
+        else:
+            result["reasons"].append("missing_stage:portfolio_g")
+            result["decision"] = "hold"
+            return result
+    result["portfolio_stage"] = result.get("portfolio_stage", "portfolio")
+    if str(portfolio.get("data", {}).get("veto_pack")) != veto_pack:
+        result["reasons"].append(f"veto_pack_mismatch:{portfolio.get('data', {}).get('veto_pack')}")
+    if portfolio.get("status") != "ok":
+        result["reasons"].append(f"portfolio_status:{portfolio.get('status')}")
+        result["decision"] = "hold"
+        return result
+    if arm == "R":
+        arm_stage = portfolio
+        result["arm_stage"] = "portfolio"
     freeze = _load_freeze_n()(
         arm_stage.get("n_grid") or portfolio.get("n_grid") or {},
         pick_win_rate_min=float(thresholds.get("pick_win_rate_min", 0.55)),

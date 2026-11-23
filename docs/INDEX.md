@@ -147,7 +147,10 @@
 | [plans/GOT_NODE6_V3_PLAN_20261118.md](got/plans/GOT_NODE6_V3_PLAN_20261118.md) | Node 6 v3 整体变革计划（短名单孔径 K=30 / Node 4 AI 归属 / R-G-H 互斥 / 回测定否决集·A6 形态·N / 仓位公式替换）；Phase 0–3 已实施，Phase 3 未过闸、不切生产；签字 2/3 未签按保留 |
 | [plans/GOT_NODE6_V3_PREREGISTRATION_20261118.md](got/plans/GOT_NODE6_V3_PREREGISTRATION_20261118.md) | v3 预注册（逐层 OOS、MDE≈0.50σ_d、否决/ A6 / N 判定式、BH 家族、停止规则；冻结时签字状态与默认保留） |
 | [plans/GOT_NODE6_V3_BACKTEST_REPORT_20261118.md](got/plans/GOT_NODE6_V3_BACKTEST_REPORT_20261118.md) | v3 Phase 3 回测（N 全网格 CI 跨 0；否决集全部 insufficient_power；A6 覆盖率 42.1%；v3−B0 null/insufficient → 不冻结参数、不切生产） |
-| [plans/GOT_NODE6_V3_DIRECT_SWITCH_IMPL_20261123.md](got/plans/GOT_NODE6_V3_DIRECT_SWITCH_IMPL_20261123.md) | **直接切换实施计划（2026-11-23，待实施）**：v2 不作基准、删除 Phase 4 影子；12 项契约修复 + K30 否决/组合回测 + A6 36 calls/归属 20 日闸门 + 预注册一次性 `switch/hold`；当前 v3 未达切换线 |
+| [plans/GOT_NODE6_V3_DIRECT_SWITCH_IMPL_20261123.md](got/plans/GOT_NODE6_V3_DIRECT_SWITCH_IMPL_20261123.md) | **直接切换实施计划（2026-11-23，已执行 → hold）**：v2 不作基准、删除 Phase 4 影子；A1–A8 契约修复 + K30 否决/组合回测 + A6 36 日回放 + 预注册一次性 `switch/hold`；A6 G h5 −0.16pp、胜率 48.4%、h10 −0.43pp；R tie 98.1%、N 无过线 → `GOT_NODE6_CORE` 保持 v2 |
+| [plans/GOT_NODE6_V3_DIRECT_SWITCH_PREREGISTRATION_20261123.md](got/plans/GOT_NODE6_V3_DIRECT_SWITCH_PREREGISTRATION_20261123.md) | 直接切换预注册（冻结协议；基准 B0=K30、主臂 G/兜底 R、N 冻结规则、阈值、停止规则、直接切换与回滚；`protocol_sha256=b22f4ab…`） |
+| [plans/GOT_NODE6_V3_DIRECT_SWITCH_THRESHOLDS_20261123.json](got/plans/GOT_NODE6_V3_DIRECT_SWITCH_THRESHOLDS_20261123.json) | 机读阈值（胜率 55%、h5 CI 下界>0、h10 均值≥0、3 块一致性、回撤 gap≤2pp、成本>0、tie<50%、effective_days≥6） |
+| [plans/GOT_NODE6_V3_DIRECT_SWITCH_REPORT_20261123.md](got/plans/GOT_NODE6_V3_DIRECT_SWITCH_REPORT_20261123.md) | 直接切换执行报告：`hold`；A6 36 日回放（35 ok+1 `S1_empty`）、G/R/组合/N/否决/归属读数与失败指标；下一轮只允许评分聚合或 Node 2 召回 |
 
 > ℹ️ **MEG / FTS / FXG 三道买入侧闸门无独立计划文档**（判据在 [verification.md](got/verification.md)，设计与回测在 `plans/加速末期识别缺陷分析_20261008.md` §七）。新计划一律写入 `docs/got/plans/`，**仓库根目录不留 PLAN 稿**（见 [AGENTS.md](AGENTS.md) 文档治理条款）。
 

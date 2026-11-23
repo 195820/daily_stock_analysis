@@ -3,6 +3,31 @@
 
 ---
 
+## 2026-11-23 Node 6 v3 直接切换判定：`hold`（不切换，保持 v2）
+
+**性质**：预注册离线直接切换判定（非影子期；无 v2 基准、无双跑）。预注册
+[`plans/GOT_NODE6_V3_DIRECT_SWITCH_PREREGISTRATION_20261123.md`](plans/GOT_NODE6_V3_DIRECT_SWITCH_PREREGISTRATION_20261123.md)
+（`protocol_sha256=b22f4ab…`），阈值
+[`plans/GOT_NODE6_V3_DIRECT_SWITCH_THRESHOLDS_20261123.json`](plans/GOT_NODE6_V3_DIRECT_SWITCH_THRESHOLDS_20261123.json)
+（`thresholds_sha256=659016b…`），报告
+[`plans/GOT_NODE6_V3_DIRECT_SWITCH_REPORT_20261123.md`](plans/GOT_NODE6_V3_DIRECT_SWITCH_REPORT_20261123.md)，
+判定 `data/_replay/node6_v3_direct_switch.json`。
+
+- **A6 孔径回放（36 日，K30 ∪ 持仓）**：35 日 `ok`、1 日 `S1_empty`（LLM 余额耗尽）；
+  G h5 31 日、h10 27 日，`coverage=1.0`。
+- **G 读数**：h5 −0.16pp CI95 [−0.63pp,+0.33pp]、逐票/日胜率 48.4%；h10 −0.43pp。
+  G−R h5 −0.21pp；A6 强度未超过日历证据。
+- **R 读数**：32 日，`tie_rate=98.12%`；组合超额（现金缩放）−0.04pp CI [−0.34pp,+0.23pp]；
+  N 网格无 N 通过冻结规则。
+- **否决集（K30）**：`risk_only−no_veto` h5 −0.25pp [−0.93pp,+0.39pp] `null`；
+  per-gate 7 项全部 `insufficient_power`；不据此退役。
+- **归属**：5 日 pilot 覆盖 58.0% <60%、不足 20 日 → R+AI `not_evaluated`，未扩 42 日。
+- **判定**：`hold`；`arm=G`、`n=10`、`no_n_passes`；`GOT_NODE6_CORE` 保持 v2。
+  失败指标：逐票/日胜率、h5 CI 下界、h10 均值、组合超额/CI、成本后点估计、N 冻结。
+- **下一轮范围**：评分聚合（rank 复合）或 Node 2 召回，另立预注册；不新增影子、不回调阈值。
+
+---
+
 ## 2026-11-18 Node 6 v3 预注册回测（Phase 3）：未过离线总闸，不冻结参数
 
 **性质**：预注册离线回测（非影子期）。预注册

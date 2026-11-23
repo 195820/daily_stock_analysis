@@ -420,3 +420,14 @@ tests/test_node6_v3_backtest.py（符号/配对 CI/边际 N/覆盖率掩码/无�
 - 不用点估计退役/降级闸门；不事后挑臂/挑 N/挑 horizon；
 - 不拿 20261116 单日归档当分布证据；
 - 不在未签字时按 v3 政策删除埋伏漏斗或反转“不可测→保留”。
+
+---
+
+## 13. 2026-11-23 裁决：直接切换路线
+
+- 用户裁决：**v2 不作基准、删除生产影子、v3 回测稳定胜率与收益即直接切换**。
+- 实施计划：[`GOT_NODE6_V3_DIRECT_SWITCH_IMPL_20261123.md`](GOT_NODE6_V3_DIRECT_SWITCH_IMPL_20261123.md)。
+- 新预注册：[`GOT_NODE6_V3_DIRECT_SWITCH_PREREGISTRATION_20261123.md`](GOT_NODE6_V3_DIRECT_SWITCH_PREREGISTRATION_20261123.md)
+  （旧预注册正文不改，保旧哈希）。
+- 本文件 §11 的 Phase 4「生产影子 ≥10 交易日」与 §6.2(4) v2 配对条款**由新预注册覆盖**，不再执行。
+- 执行读数与判定：`GOT_NODE6_V3_DIRECT_SWITCH_REPORT_20261123.md`。

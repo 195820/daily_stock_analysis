@@ -1022,10 +1022,13 @@ def _regime_for_day(day: date) -> Any:
     return None
 
 
-def stage_portfolio(book: PriceBook, *, veto_pack: str = "risk_only", n: int = 10) -> dict:
-    result = _base_stage("portfolio", veto_pack=veto_pack, primary_n=n)
+def stage_portfolio(
+    book: PriceBook, *, veto_pack: str = "risk_only", n: int = 10, mode: str = "R",
+) -> dict:
+    mode = (mode or "R").upper()
+    result = _base_stage("portfolio", veto_pack=veto_pack, primary_n=n, scoring_mode=mode)
     node = AggregatorNode(use_mock=True)
-    policy = _policy(veto_pack)
+    policy = _policy(veto_pack, scoring_mode=mode)
     positions: dict[str, list[float]] = {}
     b0_abs: dict[str, list[float]] = {}
     apertures: dict[str, Any] = {}
@@ -1050,9 +1053,14 @@ def stage_portfolio(book: PriceBook, *, veto_pack: str = "risk_only", n: int = 1
         apertures[day.isoformat()] = aperture
         b0_ret = mean(universe[code] for code in b0)
         identity = IdentityIndex(aperture.entries)
+        glue = None
+        if mode == "G":
+            glue, _raw = _load_a6_replay(day)
+            if glue is None or getattr(glue, "status", "") != "ok":
+                continue
         package = build_evidence_package(
-            aperture, sector, capital, news, sentiment, None,
-            mode="R", as_of=day, identity=identity, policy=policy,
+            aperture, sector, capital, news, sentiment, glue,
+            mode=mode, as_of=day, identity=identity, policy=policy,
         )
         coverage, tie = _coverage_and_tie(package)
         coverages.append(coverage)
@@ -1106,7 +1114,7 @@ def stage_portfolio(book: PriceBook, *, veto_pack: str = "risk_only", n: int = 1
                 if not picks:
                     continue
                 selected = mean(universe[code] for code in picks)
-                excess_by_n[grid].setdefault(key, []).append(selected - b0_ret)
+                excess_by_n[grid].setdefault(key, []).append(pos * (selected - b0_ret))
                 abs_by_n[grid].setdefault(key, []).append(pos * selected)
                 if len(eligible) >= grid:
                     marginal_by_n[grid].setdefault(key, []).append(
@@ -1200,6 +1208,7 @@ def main() -> int:
     parser.add_argument("--out", default="")
     parser.add_argument("--veto-pack", default="risk_only")
     parser.add_argument("--n", type=int, default=10)
+    parser.add_argument("--mode", default="R", choices=("R", "G"))
     args = parser.parse_args()
 
     book = PriceBook(_json(CACHE) or {})
@@ -1212,10 +1221,11 @@ def main() -> int:
         "veto_aperture": stage_veto_aperture, "a6_live": stage_a6_live,
         "attr": stage_attr,
         "portfolio": lambda cached: stage_portfolio(
-            cached, veto_pack=args.veto_pack, n=args.n,
+            cached, veto_pack=args.veto_pack, n=args.n, mode=args.mode,
         ),
     }[args.stage](book)
-    out = Path(args.out) if args.out else OUT_DIR / f"node6_v3_{args.stage}.json"
+    suffix = "_g" if args.stage == "portfolio" and args.mode == "G" else ""
+    out = Path(args.out) if args.out else OUT_DIR / f"node6_v3_{args.stage}{suffix}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(stage, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"written {out}")

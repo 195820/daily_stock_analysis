@@ -528,3 +528,28 @@ Windows Git Bash 下长任务按仓库规则加 `timeout: 0`（本文档命令�
 ## 16. 一句话执行口径
 
 **先把回测改成和生产同一条路径（K30、身份准入、显式 veto、A6/归属供数、仓位/现金），再用预注册阈值一次性判定；通过即 `GOT_NODE6_CORE=v3` 直接切，失败即保持 v2 并记录原因；全程无影子、无 v2 基准、无事后挑参数。**
+
+---
+
+## 17. 执行状态（2026-11-23）
+
+| 批次 | 状态 | 证据 |
+|---|---|---|
+| Batch 0 锚点/基线 | ✅ | commit `5b2775d`；基线 42 passed；`.qoder/`、`read/`、`data/_replay/` 未入库 |
+| WS-A A1–A8 | ✅ | 契约测试 61 passed；v2 决策投影 golden 未变 |
+| WS-B B1 veto_aperture | ✅ | `data/_replay/node6_v3_veto_aperture.json`（h5 32 日 / h10 28 日） |
+| WS-B B2 A6 36 日 + a6_live | ✅ | 36/36 回放；35 ok + 1 `S1_empty`；G h5 31 日、h10 27 日 |
+| WS-B B3 attr 注入 | ✅ 实现 / 闸门未过 | 5 日、覆盖 58.0% <60%、<20 日 → R+AI `not_evaluated`，不扩 42 日 |
+| WS-B B4 portfolio | ✅ | R 与 G 两份；现金缩放、成本、非重叠回撤 |
+| WS-B B5 stability/功效 | ✅ | 每臂 `blocks/mde_0.5sigma/n_days/n_blocks/effective_days` |
+| WS-B B6 判定器 | ✅ | `decision=hold`、`arm=G`、`n=10`、`no_n_passes` |
+| WS-B B7 测试 | ✅ | `test_node6_v3_direct_switch.py` 10 passed |
+| D1 预注册 | ✅ | `protocol_sha256=b22f4ab…`；阈值 JSON 哈希 `659016b…` |
+| C1 A6 读数 | ✅ | G 未过胜率/CI/h10；见报告 §3 |
+| C2/C3 归属 | ⛔ 未启动 | 5 日 pilot 覆盖 58.0% <60%，未过 20 日闸门；R+AI `not_evaluated` |
+| C4 H 残差 | ⛔ 未启动 | 可选臂，默认不启动 |
+| WS-E 切换 | ⛔ 未触发 | `hold`：`GOT_NODE6_CORE` 保持 v2，`veto_pack=pending` |
+| WS-F 文档 | ✅ | 报告/verification/README/INDEX/CHANGELOG 同步 |
+
+**结论**：直接切换未通过。v3 代码保留、默认关闭；下一轮只允许在预注册范围内改评分聚合或
+Node 2 召回，不新增影子、不回 v1/v2 配对、不得事后改阈值/N/臂。

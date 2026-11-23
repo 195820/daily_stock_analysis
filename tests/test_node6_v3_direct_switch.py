@@ -250,3 +250,26 @@ def test_portfolio_stage_smoke_cash_scaled(monkeypatch):
     assert out["horizons"]["h10"]["v3_abs"]["mean"] > 0
     assert set(out["horizons"]["h5"]["cost"]) == {"0.0", "0.001", "0.002"}
     assert out["horizons"]["h5"]["cost"]["0.0"]["net_point"] > out["horizons"]["h5"]["cost"]["0.002"]["net_point"]
+
+
+def test_a6_live_not_evaluated_without_replay_files(monkeypatch, tmp_path):
+    book = audit.PriceBook({})
+    monkeypatch.setattr(audit, "A6_REPLAY_DIR", tmp_path / "none")
+    out = audit.stage_a6_live(book)
+    assert out["status"] == "not_evaluated"
+    assert out["reason"] == "no_replay_files"
+
+
+def test_attr_not_evaluated_before_20_day_gate(monkeypatch, tmp_path):
+    attr_dir = tmp_path / "attr"
+    attr_dir.mkdir()
+    (attr_dir / "2026-01-01.json").write_text(json.dumps({
+        "date": "2026-01-01", "status": "ok",
+        "coverage": {"coverage": 0.9}, "trace": {"invalid": 0, "cluster_count": 10},
+        "board_news_evidence": {},
+    }), encoding="utf-8")
+    monkeypatch.setattr(audit, "ATTR_DIR", attr_dir)
+    monkeypatch.setattr(audit, "ATTR_COMPARE", tmp_path / "none.json")
+    out = audit.stage_attr(audit.PriceBook({}))
+    assert out["status"] == "not_evaluated"
+    assert out["data"]["attr_gate"]["days_ok"] is False
