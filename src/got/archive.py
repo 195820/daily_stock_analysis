@@ -822,6 +822,8 @@ SHADOW_AMBUSH_EXIT_GRACE_ARTIFACT = "shadow_ambush_exit_grace.json"
 NEWS_RETRIEVAL_TRACE_ARTIFACT = "news_retrieval_trace.json"
 SHADOW_ATTENTION_ARTIFACT = "shadow_attention.json"
 SHADOW_SHORTLIST_QUOTA_ARTIFACT = "shadow_shortlist_quota.json"
+# Phase 1：Node 4 AI 归属 trace/响应归档（orchestrator 在归档前直写当日目录）。
+BOARD_NEWS_ATTRIBUTION_ARTIFACT = "board_news_attribution.json"
 
 # 归档前直写当日目录、必须随原子替换搬运进 tmp 的产物（单一登记点）。
 # 新增此类旁挂文件时同时登记于此，否则同日后跑一次就会被删除（2026-10-30 实锤：
@@ -833,6 +835,7 @@ PRE_ARCHIVE_ARTIFACTS = (
     SHADOW_LOW_EVENTS_ARTIFACT,
     SHADOW_AMBUSH_EXIT_GRACE_ARTIFACT,
     NEWS_RETRIEVAL_TRACE_ARTIFACT,
+    BOARD_NEWS_ATTRIBUTION_ARTIFACT,
     SHADOW_ATTENTION_ARTIFACT,
     SHADOW_SHORTLIST_QUOTA_ARTIFACT,
     "agent_run.json",

@@ -15,7 +15,8 @@
 改名复用会把风险状态天数当成行情年龄，故新建本模块。
 
 时间权重只在此处定义一次（`lifecycle_weight`）；Node 6 与 Phase 2 不再另乘
-`_wave_coeff` / 旧 phase ±分，避免同一板块年龄被重复降权。
+旧波次折扣（`_wave_coeff` 已于 2026-11-18 作为无调用点死代码删除），避免同一板块
+年龄被重复降权。
 """
 
 from __future__ import annotations

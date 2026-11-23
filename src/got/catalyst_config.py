@@ -332,6 +332,40 @@ if GOT_NEWS_READING_ARCH not in ("flat", "cluster"):
         GOT_NEWS_READING_ARCH,
     )
     GOT_NEWS_READING_ARCH = "flat"
+
+# ── Phase 1：Node 4 AI 新闻→K=30 板块归属（GOT_NODE6_V3_PLAN_20261118 §2.2/§4）──
+# 默认关：先过 Phase 1 覆盖率/精度闸门，再决定是否进 A6 输入。
+GOT_BOARD_NEWS_ATTRIBUTION = (
+    os.environ.get("GOT_BOARD_NEWS_ATTRIBUTION", "0").strip().lower() in ("1", "true", "on", "yes")
+)
+GOT_A6_BOARD_NEWS = (
+    os.environ.get("GOT_A6_BOARD_NEWS", "0").strip().lower() in ("1", "true", "on", "yes")
+)
+# attribution 启用时，默认在 review/top-k 前加独立单任务价格过滤器（+1 个过滤阶段）。
+# 回滚：GOT_ATTRIBUTION_PRICE_PREFILTER=0，回到 current prompt。
+GOT_ATTRIBUTION_PRICE_PREFILTER = (
+    os.environ.get("GOT_ATTRIBUTION_PRICE_PREFILTER", "1").strip().lower()
+    in ("1", "true", "on", "yes")
+)
+GOT_ATTRIBUTION_SHARD_CLUSTERS = _bounded_int(
+    "GOT_ATTRIBUTION_SHARD_CLUSTERS",
+    int(os.environ.get("GOT_ATTRIBUTION_SHARD_CLUSTERS", "50")), 10, 200,
+)
+GOT_ATTRIBUTION_CLUSTER_CAP = _bounded_int(
+    "GOT_ATTRIBUTION_CLUSTER_CAP", int(os.environ.get("GOT_ATTRIBUTION_CLUSTER_CAP", "6")), 1, 20,
+)
+GOT_ATTRIBUTION_REVIEW_BATCH = _bounded_int(
+    "GOT_ATTRIBUTION_REVIEW_BATCH", int(os.environ.get("GOT_ATTRIBUTION_REVIEW_BATCH", "10")), 1, 30,
+)
+GOT_ATTRIBUTION_KEEP_TOP = _bounded_int(
+    "GOT_ATTRIBUTION_KEEP_TOP", int(os.environ.get("GOT_ATTRIBUTION_KEEP_TOP", "2")), 1, 5,
+)
+GOT_ATTRIBUTION_MAX_CALLS = _bounded_int(
+    "GOT_ATTRIBUTION_MAX_CALLS", int(os.environ.get("GOT_ATTRIBUTION_MAX_CALLS", "13")), 1, 60,
+)
+GOT_ATTRIBUTION_CONCURRENCY = _bounded_int(
+    "GOT_ATTRIBUTION_CONCURRENCY", int(os.environ.get("GOT_ATTRIBUTION_CONCURRENCY", "3")), 1, 8,
+)
 # 单片刻度（簇数）：60 ≈ 一个产业形态桶的典型规模；范围 20–80 防单片过长/过碎
 GOT_NEWS_READ_SHARD_SIZE = _bounded_int(
     "GOT_NEWS_READ_SHARD_SIZE", int(os.environ.get("GOT_NEWS_READ_SHARD_SIZE", "60")), 20, 80,

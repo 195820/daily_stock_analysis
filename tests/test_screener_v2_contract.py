@@ -20,7 +20,7 @@ def _screener() -> StockScreenerPipeline:
     return node
 
 
-def _ctx(features, *, universe=None, actionable=None) -> dict:
+def _ctx(features, *, universe=None, actionable=None, policy_version="v2") -> dict:
     return {
         "sector_context": {
             "schema_version": "node2.v2",
@@ -30,6 +30,7 @@ def _ctx(features, *, universe=None, actionable=None) -> dict:
             ],
         },
         "actionable_names": actionable,
+        "unified_context": {"node6_policy_version": policy_version},
     }
 
 
@@ -124,3 +125,36 @@ def test_universe_dedupes_across_sectors():
     ):
         universe = screener._extract_got_universe(ctx)
     assert len(universe) == 1
+
+
+def test_v3_qualification_uses_actionable_not_lane():
+    """v3：非 mainline/ambush 的 actionable 板块不得在 screener 被 lane 门二次丢弃。"""
+    screener = _screener()
+    ctx = _ctx(
+        [
+            _feature("BK01", "主线甲", "mainline"),
+            _feature("BK02", "中性丙", "neutral"),
+        ],
+        actionable=["中性丙"],
+        policy_version="v3",
+    )
+    with patch.object(
+        StockScreenerPipeline, "_get_sector_constituents_filtered",
+        side_effect=lambda name, lane: [{"code": f"C-{name}", "name": name}],
+    ):
+        universe = screener._extract_got_universe(ctx)
+    assert [row["sector"] for row in universe] == ["中性丙"]
+
+    ctx_v2 = _ctx(
+        [
+            _feature("BK01", "主线甲", "mainline"),
+            _feature("BK02", "中性丙", "neutral"),
+        ],
+        actionable=["中性丙"],
+        policy_version="v2",
+    )
+    with patch.object(
+        StockScreenerPipeline, "_get_sector_constituents_filtered",
+        side_effect=lambda name, lane: [{"code": f"C-{name}", "name": name}],
+    ):
+        assert screener._extract_got_universe(ctx_v2) == []

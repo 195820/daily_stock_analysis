@@ -647,6 +647,22 @@ class NewsContext(BaseModel):
     reasoning: Optional[str] = None
     data_quality: DataQuality = Field(default_factory=DataQuality)
     catalyst_calendar: Optional[CatalystCalendar] = Field(default=None, description="板块级催化剂日历（P1 新增）")
+    # ── Phase 1：AI 新闻→短名单板块归属（GOT_NODE6_V3_PLAN_20261118 §2.2）──
+    board_news_evidence: dict[str, list[dict]] = Field(
+        default_factory=dict,
+        description="板块证据：{board_code: [{cluster_id, title, direction, impact, confidence, "
+                    "relevance, match_method, match_confidence, reviewed}]}。"
+                    "只在 GOT_BOARD_NEWS_ATTRIBUTION=1 时由 news_attribution 填充；"
+                    "A6 仅在 GOT_A6_BOARD_NEWS=1 时读取",
+    )
+    board_attribution_coverage: Optional[dict] = Field(
+        default=None,
+        description="归属覆盖率 {boards, covered, coverage, covered_codes, missing_codes}",
+    )
+    attribution_trace: Optional[dict] = Field(
+        default=None,
+        description="归属 trace（cluster/shard/llm_calls/prompt_hash/unread_clusters/day_void）",
+    )
 
 
 # =============================================================================
@@ -903,6 +919,41 @@ class SectorIntel(BaseModel):
         description="confirmed / divergent / watch / avoid / speculative",
     )
     reasoning: str = Field(default="", description="一句话推理")
+    # ── Node 6 v3 观测字段（Phase 0，零决策改动；见 GOT_NODE6_V3_PLAN_20261118 §3）──
+    selection_source: Optional[str] = Field(
+        default=None,
+        description="候选入孔径来源：group（主线组锚点/成员）/ holdings（持仓诉求）/ "
+                    "pool（埋伏正式池）/ shortlist（短名单补足）。仅观测，不改选择",
+    )
+    shortlist_rank: Optional[int] = Field(
+        default=None, ge=1,
+        description="在 `_pre_rank_features` 短名单中的 1-based 名次；不在短名单=null",
+    )
+    ma60_bias: Optional[float] = Field(
+        default=None,
+        description="Node 2 60 日乖离原始值（指标键 ma60_bias）；只作孔径排序，不参与评分",
+    )
+    policy_version: str = Field(
+        default="v2",
+        description="产出该行的 Node 6 policy 版本（v2 / v3）；Phase 0 恒 v2",
+    )
+    # ── Node 6 v3 评分/否决字段（Phase 2；v2 路径为 null）──
+    evidence_score: Optional[float] = Field(
+        default=None, ge=0.0, le=1.0,
+        description="v3 单一证据评分（0-1）；v3 下 composite_score = evidence_score×100",
+    )
+    score_contributions: dict[str, float] = Field(
+        default_factory=dict,
+        description="v3 逐项贡献 {capital/catalyst/sentiment/a6_strength/a6_residual: value/denominator}",
+    )
+    selection_rank: Optional[int] = Field(
+        default=None, ge=1,
+        description="v3 选中排名（1-based）；未选中/持仓/watch=null",
+    )
+    veto_reason: Optional[str] = Field(
+        default=None,
+        description="v3 否决原因（分号分隔）；未否决=null",
+    )
     # ── 过热降权字段（Part 1: 过热评分降权）──
     overheat_severity: Optional[float] = Field(
         default=None, ge=0.0, le=1.0,
@@ -1154,6 +1205,27 @@ class UnifiedContext(BaseModel):
     glue_status: Optional[str] = Field(
         default=None,
         description="当日 glue 产物状态（ok / S1_* / S2_* / S6_disabled / replay_mode），供归档回溯",
+    )
+
+    # ── Node 6 v3 观测/身份归档（Phase 0，零决策改动）──
+    node6_policy_version: str = Field(
+        default="v2",
+        description="本次聚合生效的 Node 6 policy 版本（v2 / v3）；缺省 v2，GOT_NODE6_CORE=v3 启用 v3 核心",
+    )
+    node6_v3_meta: Optional[dict] = Field(
+        default=None,
+        description="v3 选择核心元信息（mode/aperture/n_used/provisional_n/vetoed/evidence_missing_terms）；v2=null",
+    )
+    board_identity: list[dict] = Field(
+        default_factory=list,
+        description="板块身份表 [{code, name, aliases, family, match_sources}]；"
+                    "canonical ID = Node 2 SectorDetail.code。Phase 0 由短名单生成，"
+                    "Phase 2 identity.py 接管匹配级联",
+    )
+    unmatched_evidence: list[dict] = Field(
+        default_factory=list,
+        description="未命中板块身份的新闻证据留痕（Phase 1 AI 归属接入后填充）；"
+                    "仅诊断，不进评分",
     )
 
     # ── 板块情报（Level 1 板块 mini GOT 输出，替代旧 confirmed_sectors） ──

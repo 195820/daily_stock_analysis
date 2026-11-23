@@ -102,6 +102,8 @@ from src.got.persistence import (
     EMA_WARMUP_SAMPLES,
 )
 from src.got.indicators import clip
+from src.got.node6.policy import resolve_policy_version, load_node6_policy
+from src.got.node6.engine import build_v3_selection
 from src.got.node2.constants import (
     PRE_RANK_FACTORS,
     PRE_RANK_PRIMARY_FACTOR,
@@ -139,18 +141,6 @@ SYSTEMIC_KEYWORDS = [
     "印花税", "暂停", "熔断", "救市", "护盘",
 ]
 
-# ── 波次生命周期折扣系数（v3.5 S3：老波折扣，纠正动量偏见）──
-# 决策 5：不做 fresh boost，只做老波折扣（先靠折扣纠正倒挂，boost 待校准数据到位再评估）
-# 决策 6：不叠加过热系数（Phase 2 _compute_overheat_penalty 已有，避免双重惩罚）
-WAVE_LIFECYCLE_COEFF = {
-    "fresh_cap": 5,        # wave_days ≤ 5 视为新鲜期，系数 1.0（不折扣）
-    "aging_start": 6,      # wave_days 6 开始折扣
-    "aging_coeff": 0.90,   # wave_days 6-7 → ×0.90
-    "late_start": 8,       # wave_days 8 进入晚期
-    "late_coeff": 0.85,    # wave_days ≥8 → ×0.85
-}
-
-
 # ── node2.v2 特征消费参数（Node 6 自持；禁止从 Node 2 传入，避免契约回流）──
 PRE_RANK_K = 30            # 特征短名单容量（同日横截面多因子等权百分位）
 MAX_GLUE_CANDIDATES = 40   # A6 prompt / mini GOT 候选硬上限
@@ -184,24 +174,6 @@ def _ma60_ranking_enabled() -> bool:
     """
     raw = os.getenv("GOT_NODE2_MA60_RANKING", "1").strip().lower()
     return raw not in {"0", "false", "off", "no"}
-
-
-def _wave_coeff(wave_days: Optional[int]) -> float:
-    """计算波次生命周期折扣系数（v3.5 S3）。
-
-    Args:
-        wave_days: 当前波次持续天数，None 或非主线 → 返回 1.0（不折扣）
-
-    Returns:
-        折扣系数（0.85 / 0.90 / 1.0）
-    """
-    if wave_days is None:
-        return 1.0
-    if wave_days >= WAVE_LIFECYCLE_COEFF["late_start"]:
-        return WAVE_LIFECYCLE_COEFF["late_coeff"]
-    if wave_days >= WAVE_LIFECYCLE_COEFF["aging_start"]:
-        return WAVE_LIFECYCLE_COEFF["aging_coeff"]
-    return 1.0
 
 
 # 仓位日限幅
@@ -244,6 +216,8 @@ class AggregatorNode:
     def __init__(self, use_mock: bool = True, got_runtime=None):
         self.use_mock = use_mock
         self.got_runtime = got_runtime
+        # Phase 0 观测：v3 核心未实现时恒为 v2（GOT_NODE6_CORE=v3 会告警降级）
+        self._node6_policy_version = resolve_policy_version()
 
     async def run(
         self,
@@ -313,16 +287,26 @@ class AggregatorNode:
             f"dwell_days={regime.dwell_days}"
         )
 
-        # ── Agent 语义粘合层（docs/got/archive/agent_glue_plan_0903.md §5.4 时序修订）──
-        # 时序前置到 _build_ambush_channel 之前（2026-09-30 全流程实测修正）：
-        # 埋伏名单日间轮换几乎不相交，前日归档 relations 对当日名单覆盖实测为 0，
-        # 补挂须消费当日 in-memory glue。环险排除：_collect_sector_candidates 的
-        # 埋伏支路直接消费 Node 2 的 lane_hint="ambush" 特征行（Node 2 输入，不依赖池产出），
-        # 环仅来自池外补入支路——此处以 ambush_pool=None 收集，通道后用完整池重收集补齐。
+        # ── Node 6 v3：孔径前置（短名单 K ∪ 持仓），A6 与选择共用同一超集 ──
+        v3_mode = self._node6_policy_version == "v3"
+        self._v3_result = None
         _attack_power = self._attack_power_of(market)
-        candidates_for_glue, member_to_group_glue = self._collect_sector_candidates(
-            sector, None, attack_power=_attack_power,
-        )
+        if v3_mode:
+            candidates_for_glue = self._collect_v3_candidates(sector)
+            member_to_group_glue = {}
+            logger.info(
+                "[Node 6][v3] 孔径候选 %d（短名单 + 持仓；无全量 lane 扫描）",
+                len(candidates_for_glue),
+            )
+        else:
+            # 时序前置到 _build_ambush_channel 之前（2026-09-30 全流程实测修正）：
+            # 埋伏名单日间轮换几乎不相交，前日归档 relations 对当日名单覆盖实测为 0，
+            # 补挂须消费当日 in-memory glue。环险排除：_collect_sector_candidates 的
+            # 埋伏支路直接消费 Node 2 的 lane_hint="ambush" 特征行（Node 2 输入，不依赖池产出），
+            # 环仅来自池外补入支路——此处以 ambush_pool=None 收集，通道后用完整池重收集补齐。
+            candidates_for_glue, member_to_group_glue = self._collect_sector_candidates(
+                sector, None, attack_power=_attack_power,
+            )
         glue = await self._agent_semantic_glue(
             candidates_for_glue, news, capital, sentiment,
         )
@@ -369,17 +353,23 @@ class AggregatorNode:
         )
 
         # ── Level 1: 板块 mini GOT（主线/降温走 TOP-N，埋伏按通道结果拆分消费）──
-        # 重收集（含池外补入）：蓄水池升格/近失入池的板块可能不在 Node 2 名单，
-        # 须补入候选才能拿 SectorIntel（与前置收集同一规则函数，幂等）
-        candidates_for_glue, member_to_group_glue = self._collect_sector_candidates(
-            sector, ambush_pool, attack_power=_attack_power,
-        )
-        sector_intels = self._build_sector_intel(
-            sector, capital, news, sentiment,
-            ambush_pool=ambush_pool, ambush_reservoir=ambush_reservoir,
-            glue=glue,
-            candidates=candidates_for_glue, member_to_group=member_to_group_glue,
-        )
+        # ── Level 1: 板块选择（v3=短名单孔径；v2=主线组 + 埋伏漏斗 + strength 竞争）──
+        if v3_mode:
+            sector_intels = self._build_sector_intel_v3(
+                sector, capital, news, sentiment, glue, market, regime, as_of=today,
+            )
+        else:
+            # 重收集（含池外补入）：蓄水池升格/近失入池的板块可能不在 Node 2 名单，
+            # 须补入候选才能拿 SectorIntel（与前置收集同一规则函数，幂等）
+            candidates_for_glue, member_to_group_glue = self._collect_sector_candidates(
+                sector, ambush_pool, attack_power=_attack_power,
+            )
+            sector_intels = self._build_sector_intel(
+                sector, capital, news, sentiment,
+                ambush_pool=ambush_pool, ambush_reservoir=ambush_reservoir,
+                glue=glue,
+                candidates=candidates_for_glue, member_to_group=member_to_group_glue,
+            )
         # 将埋伏通道结果回写到 SectorIntel（供 reasoning.md 和 Phase 2 消费）
         self._enrich_ambush_sector_intel(sector_intels, ambush_pool, ambush_reservoir)
 
@@ -431,21 +421,25 @@ class AggregatorNode:
             code_to_name=code_to_name,
         )
 
-        # ── 确定性提升兜底（LLM 概率上调之外的硬规则保障）──
-        promoted_n = self._deterministic_catalyst_promotion(
-            sector_intels, ambush_pool, refine_events_map,
-        )
+        # ── 确定性提升兜底（仅 v2；v3 的 N/家族上限不得被旁路）──
+        if v3_mode:
+            promoted_n = 0
+        else:
+            promoted_n = self._deterministic_catalyst_promotion(
+                sector_intels, ambush_pool, refine_events_map,
+            )
         if promoted_n:
             logger.info(f"[Node 6] 确定性提升: {promoted_n} 个埋伏板块上调为 actionable")
 
         # ── Level 2: 组合决策 ──
-        position_limit = self._compute_position_from_regime(regime, sector_intels)
+        if v3_mode and self._v3_result is not None:
+            position_limit = self._v3_result.position_limit
+        else:
+            position_limit = self._compute_position_from_regime(regime, sector_intels)
         unified_signal = self._determine_unified_signal(regime, sector_intels)
 
-        # B3 注释修正：实际只有两层（状态缩放 + 回撤保护）
-        # 波动率调整（Node 1 position_limit）当前未接入 final_position_limit
-        # 旧版日限幅 bug：当 market.position_limit=0.0 时，clip 到 [−0.2, 0.2] 导致锁死 20%
-        # 参考：Moreira & Muir (2017), AlgoKing "Dynamic Position Sizing with Kelly + Regime"
+        # B3 注释修正：v2 = 两层（状态缩放 + 回撤保护）；v3 = Node 1 position_limit 接线
+        # （见 §2.1 H3，删除 actionable 计数/avg_confidence，不乘 Node 6 dwell）
         final_position = position_limit
 
         # ── 辅助信息 ──
@@ -632,6 +626,9 @@ class AggregatorNode:
         # 它观测的 E14「ambush→neutral」边在 node2.v2 相位机下不再存在，继续运行只会
         # 恒落 not_applicable 产物（历史归档的 shadow_ambush_exit_grace.json 仍可渲染）。
 
+        # ── Phase 0 观测：身份表（canonical code 去重）+ policy 版本，零决策改动 ──
+        board_identity = self._build_board_identity(sector, sector_intels, holdings_intel)
+
         unified = UnifiedContext(
             status="manual_review_required" if self._has_critical(temporal) else "normal",
             unified_signal=unified_signal,
@@ -672,6 +669,9 @@ class AggregatorNode:
             # A6 接线可观测性：glue 实际是否进入 SectorIntel 下游，供归档回溯
             glue_consumed=any(getattr(s, "reasoning", "").find("[A6-glue") >= 0 for s in sector_intels),
             glue_status=glue.status,
+            node6_policy_version=self._node6_policy_version,
+            node6_v3_meta=(self._v3_result.meta if self._v3_result is not None else None),
+            board_identity=board_identity,
             market_theme_shadow=market_theme_shadow_dict,
             market_theme=market_theme_ctx,
             conflict_summary_shadow=conflict_summary_shadow_dict,
@@ -1566,6 +1566,8 @@ class AggregatorNode:
                     confidence=0.3,
                     classification="watch",
                     reasoning=f"{wish}: 持仓补入（仅强度，无生命周期）",
+                    selection_source="holdings",
+                    policy_version=self._node6_policy_version,
                 ))
                 continue
             results.append(SectorIntel(
@@ -1593,12 +1595,135 @@ class AggregatorNode:
                 frame_group=getattr(detail, "frame_group", None),
                 momentum_state=getattr(detail, "momentum_state", None),
                 rs_mom_decay_2d=getattr(detail, "rs_mom_decay_2d", None),
+                selection_source="holdings",
+                ma60_bias=self._ma60_bias_of(detail),
+                policy_version=self._node6_policy_version,
             ))
         return results
+
+    @staticmethod
+    def _build_board_identity(
+        sector_context: SectorContext,
+        sector_intels: list[SectorIntel],
+        holdings_intel: Optional[list[SectorIntel]] = None,
+    ) -> list[dict]:
+        """Phase 0 板块身份归档（canonical ID = Node 2 `SectorDetail.code`）。
+
+        合并 confirmed_sectors 与 holdings_intel，按 code 去重；别名取 board_aliases
+        双向表，family 取 SectorIntel.frame_group（缺失回退 Node 2 frame_group_lookup）。
+        仅凭名称、没有 code 的行不入表（§2.3：不允许仅凭名称新建板块）。
+        Phase 2 `node6/identity.py` 接管匹配级联后，本函数只保留归档职责。
+        """
+        from src.got.board_aliases import sector_name_variants
+
+        family_lookup = getattr(sector_context, "frame_group_lookup", None) or {}
+        by_code: dict[str, dict] = {}
+        for intel in list(sector_intels or []) + list(holdings_intel or []):
+            code = (intel.sector_code or "").strip()
+            if not code:
+                continue
+            variants = sector_name_variants(intel.sector_name)
+            family = intel.frame_group or family_lookup.get(intel.sector_name)
+            entry = by_code.get(code)
+            if entry is None:
+                by_code[code] = {
+                    "code": code,
+                    "name": intel.sector_name,
+                    "aliases": sorted(variants),
+                    "family": family,
+                    "match_sources": ["node2"],
+                }
+                continue
+            entry["aliases"] = sorted(set(entry["aliases"]) | variants)
+            if not entry.get("family") and family:
+                entry["family"] = family
+        return [by_code[code] for code in sorted(by_code)]
 
     # =========================================================================
     # Level 1: 板块 mini GOT
     # =========================================================================
+
+    def _collect_v3_candidates(
+        self,
+        sector: SectorContext,
+    ) -> list[tuple[str, Optional[SectorDetail], dict]]:
+        """v3 孔径候选：短名单 ∪ 持仓（不读 `features` 全量、不按 lane 过滤）。"""
+        from src.got.node6.aperture import build_aperture
+
+        shortlist = self._pre_rank_features(
+            list(getattr(sector, "features", None) or []),
+            universe=list(getattr(sector, "candidate_universe", None) or []),
+        )
+        aperture = build_aperture(shortlist, list(getattr(sector, "holdings_sectors", None) or []))
+        from src.got.node6.output import role_for_lane
+
+        candidates: list[tuple[str, Optional[SectorDetail], dict]] = []
+        for entry in aperture.entries:
+            lane = getattr(entry.detail, "lane_hint", None)
+            role = role_for_lane(lane, entry.source)
+            quality = "weak" if role == "cooling" else None
+            phase_age = None
+            lifecycle = getattr(entry.detail, "lifecycle", None)
+            if lifecycle is not None:
+                phase_age = lifecycle.days_since_launch
+            candidates.append((
+                entry.name,
+                entry.detail,
+                {
+                    "role": role,
+                    "tier": getattr(entry.detail, "tier_hint", None),
+                    "quality": quality,
+                    "mainline_days": phase_age,
+                    "entry_role": "backstop" if lane == "launch" else None,
+                    "selection_source": entry.source,
+                    "shortlist_rank": entry.shortlist_rank,
+                },
+            ))
+        return candidates
+
+    def _build_sector_intel_v3(
+        self,
+        sector: SectorContext,
+        capital: CapitalContext,
+        news: NewsContext,
+        sentiment: SentimentContext,
+        glue: Optional[SemanticGlueResult],
+        market: MarketContext,
+        regime: MarketRegime,
+        *,
+        as_of: date,
+    ) -> list[SectorIntel]:
+        """v3 选择核心（孔径/证据/否决/评分/选择），结果缓存到 `self._v3_result`。"""
+        shortlist = self._pre_rank_features(
+            list(getattr(sector, "features", None) or []),
+            universe=list(getattr(sector, "candidate_universe", None) or []),
+        )
+        policy = load_node6_policy()
+        result = build_v3_selection(
+            shortlist=shortlist,
+            holdings_sectors=list(getattr(sector, "holdings_sectors", None) or []),
+            sector=sector,
+            capital=capital,
+            news=news,
+            sentiment=sentiment,
+            glue=glue,
+            market=market,
+            regime=regime,
+            as_of=as_of,
+            policy=policy,
+        )
+        self._v3_result = result
+        actionables = [
+            intel.sector_name for intel in result.intels if intel.classification == "actionable"
+        ]
+        logger.info(
+            "[Node 6][v3] 孔径=%d 候选, mode=%s, N=%d%s, actionable=%d %s, veto=%d, position=%.0f%%",
+            result.meta.get("aperture_size", 0), result.meta.get("mode"),
+            result.meta.get("n_used", 0), "（provisional）" if result.meta.get("provisional_n") else "",
+            len(actionables), actionables[:12], result.meta.get("vetoed", 0),
+            result.position_limit * 100,
+        )
+        return result.intels
 
     def _collect_sector_candidates(
         self,
@@ -1626,8 +1751,22 @@ class AggregatorNode:
         seen_names: set[str] = set()
         member_to_group: dict[str, str] = {}
 
-        def _role_info(detail: Optional[SectorDetail], role: str, *, tier: Optional[str] = None,
-                       quality: Optional[str] = None) -> dict:
+        # Phase 0 观测：短名单只算一次，rank 供 SectorIntel 归档；选择顺序零改动。
+        shortlist = self._pre_rank_features(
+            list(getattr(sector, "features", None) or []),
+            universe=list(getattr(sector, "candidate_universe", None) or []),
+        )
+        shortlist_rank = {detail.name: idx + 1 for idx, detail in enumerate(shortlist)}
+
+        def _role_info(
+            name: str,
+            detail: Optional[SectorDetail],
+            role: str,
+            *,
+            tier: Optional[str] = None,
+            quality: Optional[str] = None,
+            selection_source: Optional[str] = None,
+        ) -> dict:
             phase_age = None
             if detail is not None and detail.lifecycle is not None:
                 phase_age = detail.lifecycle.days_since_launch
@@ -1637,6 +1776,8 @@ class AggregatorNode:
                 "quality": quality,
                 "mainline_days": phase_age,
                 "entry_role": "backstop" if role == "mainline" and getattr(detail, "lane_hint", None) == "launch" else None,
+                "selection_source": selection_source,
+                "shortlist_rank": shortlist_rank.get(name),
             }
 
         mandatory: list[tuple[str, Optional[SectorDetail], dict]] = []
@@ -1650,7 +1791,9 @@ class AggregatorNode:
         for group in groups:
             best_member = max(group.members, key=self._rank_score_of) if group.members else None
             role_info = _role_info(
-                best_member, "mainline", tier=group.tier, quality=group.mainline_quality,
+                group.group_name, best_member, "mainline",
+                tier=group.tier, quality=group.mainline_quality,
+                selection_source="group",
             )
             mandatory.append((group.group_name, best_member, role_info))
             seen_names.add(group.group_name)
@@ -1661,7 +1804,11 @@ class AggregatorNode:
                 mandatory.append((
                     member.name,
                     member,
-                    _role_info(member, "mainline", tier=group.tier, quality=group.mainline_quality),
+                    _role_info(
+                        member.name, member, "mainline",
+                        tier=group.tier, quality=group.mainline_quality,
+                        selection_source="group",
+                    ),
                 ))
                 seen_names.add(member.name)
                 member_to_group[member.name] = group.group_name
@@ -1669,7 +1816,10 @@ class AggregatorNode:
         # 2) 持仓诉求板块（role=holding：只给 lifecycle/强度事实，不进选股通道）
         for detail in (getattr(sector, "holdings_sectors", None) or []):
             if detail and detail.name and detail.name not in seen_names:
-                mandatory.append((detail.name, detail, _role_info(detail, "holding")))
+                mandatory.append((
+                    detail.name, detail,
+                    _role_info(detail.name, detail, "holding", selection_source="holdings"),
+                ))
                 seen_names.add(detail.name)
 
         # 3) 埋伏正式池中不在候选集的板块（蓄水池升格 / 近失入池来源）
@@ -1678,7 +1828,9 @@ class AggregatorNode:
                 continue
             detail = self._resolve_pool_sector_detail(sector, candidate)
             mandatory.append((
-                candidate.sector_name, detail, _role_info(detail, "ambush", quality=None),
+                candidate.sector_name, detail,
+                _role_info(candidate.sector_name, detail, "ambush", quality=None,
+                           selection_source="pool"),
             ))
             seen_names.add(candidate.sector_name)
             logger.info(
@@ -1690,10 +1842,6 @@ class AggregatorNode:
         candidates.extend(mandatory)
 
         # 4) 短名单补足（v2：候选池 = candidate_universe 多因子融合，lane 不参与过滤）
-        shortlist = self._pre_rank_features(
-            list(getattr(sector, "features", None) or []),
-            universe=list(getattr(sector, "candidate_universe", None) or []),
-        )
         for detail in shortlist:
             if len(candidates) >= MAX_GLUE_CANDIDATES:
                 break
@@ -1711,7 +1859,11 @@ class AggregatorNode:
                 # exhausted / defensive / neutral / launch：只进 A6 语义聚合，
                 # 不参与 actionable 竞争（launch 2026-11-16 起降级观察）
                 role, quality = "watch", "weak"
-            candidates.append((detail.name, detail, _role_info(detail, role, quality=quality)))
+            candidates.append((
+                detail.name, detail,
+                _role_info(detail.name, detail, role, quality=quality,
+                           selection_source="shortlist"),
+            ))
             seen_names.add(detail.name)
 
         if len(candidates) > MAX_GLUE_CANDIDATES:
@@ -1814,6 +1966,17 @@ class AggregatorNode:
                 "lifecycle_state": getattr(me, "lifecycle_state", None),
             })
 
+        # ── Phase 1 板块新闻证据（GOT_A6_BOARD_NEWS=1 才进 prompt；默认 0）──
+        board_news_block = ""
+        if os.environ.get("GOT_A6_BOARD_NEWS", "0") == "1":
+            board_evidence = getattr(news, "board_news_evidence", None) or {}
+            if board_evidence:
+                board_news_block = (
+                    f"\n## 板块新闻证据（AI 归属，{len(board_evidence)} 个板块）\n"
+                    + json.dumps(board_evidence, ensure_ascii=False, default=str)
+                    + "\n> 这是任务1 `news_read` 的补充证据；board_code 仍只能用上方候选白名单。"
+                )
+
         # ── 资金流 3d（§5.2：全量嗂，不按位置截断）──
         flow_3d = {}
         sf = capital.evidence.sector_flow if capital and capital.evidence else None
@@ -1894,6 +2057,7 @@ class AggregatorNode:
 
 ## 重大事件（{len(major_events)} 条）
 {json.dumps(major_events, ensure_ascii=False, default=str)}
+{board_news_block}
 
 > 归属口径（任务3）：**催化事件与重大事件都可以归属**，relations.event_id 必须原样引用
 > 上方给出的 event_id；重大事件的 id 以 `major_` 开头，未给出 id 的条目不得编造归属。
@@ -2994,6 +3158,20 @@ class AggregatorNode:
             ))
         return patched
 
+    @staticmethod
+    def _ma60_bias_of(detail: Optional[SectorDetail]) -> Optional[float]:
+        """Node 2 60 日乖离原始值（审计键 c_ma60_bias 的运行时同名指标）。"""
+        if detail is None:
+            return None
+        raw = (detail.indicators or {}).get(PRE_RANK_PRIMARY_FACTOR)
+        if raw is None:
+            return None
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return None
+        return value if math.isfinite(value) else None
+
     def _build_sector_intel_from_scores(
         self,
         name: str,
@@ -3055,6 +3233,10 @@ class AggregatorNode:
             frame_group=frame_group,
             momentum_state=getattr(detail, "momentum_state", None) if detail else None,
             rs_mom_decay_2d=getattr(detail, "rs_mom_decay_2d", None) if detail else None,
+            selection_source=role_info.get("selection_source"),
+            shortlist_rank=role_info.get("shortlist_rank"),
+            ma60_bias=self._ma60_bias_of(detail),
+            policy_version=self._node6_policy_version,
         )
 
     def _classify_all_sectors(

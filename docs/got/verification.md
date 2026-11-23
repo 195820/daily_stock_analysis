@@ -3,6 +3,90 @@
 
 ---
 
+## 2026-11-18 Node 6 v3 预注册回测（Phase 3）：未过离线总闸，不冻结参数
+
+**性质**：预注册离线回测（非影子期）。预注册
+[`plans/GOT_NODE6_V3_PREREGISTRATION_20261118.md`](plans/GOT_NODE6_V3_PREREGISTRATION_20261118.md)
+（`protocol_sha256=e5b0e9ad…`），报告
+[`plans/GOT_NODE6_V3_BACKTEST_REPORT_20261118.md`](plans/GOT_NODE6_V3_BACKTEST_REPORT_20261118.md)，
+产物 `data/_replay/node6_v3_{n,veto,a6,compare}.json`。
+
+- **N（价格层 517/512 日）**：N∈{3,5,8,10,12,15,20,30} 的 h5/h10 超额 CI95 **全部跨 0**
+  （N=30 最高 +0.02%/−0.08%）→ 按规则 4 **不选 N**；top-N vs N=30 无显著差异，
+  不继承 v1 TOP-N protective 结论。
+- **否决集（证据层 36 日）**：7 项全部 `insufficient_power`（G1/数据无效 0 日、过热 12 日、
+  拥挤 8 日、防买顶 3 日、硬拒绝 6 日；贴高未归档）。**数据不处置**；§9 第 2/3 项未签字
+  → 全部保留。
+- **A6（35 日）**：覆盖率均值 **42.1%**，28/35 日 <60% 按预注册剔除，剩 7 日 <10 日门槛
+  → R/G/G−R 均 `insufficient_power`；默认形态保持 **R**。
+- **总闸**：v3−B0 h5 −0.16pp [−0.69,+0.37] `null`、h10 `insufficient_power` → **未过闸**；
+  `GOT_NODE6_CORE` 保持 `v2`，不进入 Phase 5。
+- **后续**：Phase 1 AI 归属 20 日 LLM 闸门未跑（需预算）；Phase 4 需 ≥10 个新 v2 交易日
+  做 v2/v3 双跑，是证据层唯一真实 OOS。
+
+---
+
+## 2026-11-18 Node 6 闸门消融（Phase 3）：0 个闸门达退役线，删除波次折扣死代码
+
+**性质**：闸门消融审计 + 死代码清理（非影子期）。上游：6f `stop_6f1`、Node 2 主键已转正
+`ma60_bias`。清单与口径冻结见
+[`plans/GOT_NODE6_GATE_ABLATION_PREREGISTRATION_20261118.md`](plans/GOT_NODE6_GATE_ABLATION_PREREGISTRATION_20261118.md)
+（`protocol_sha256=dde689130dce…`，先于正式运行落盘），读数与判定见
+[`plans/GOT_NODE6_GATE_ABLATION_REPORT_20261118.md`](plans/GOT_NODE6_GATE_ABLATION_REPORT_20261118.md)。
+
+- **数据面（时代边界，先读）**：51 个「v2 classification 词表」交易日，按架构分层
+  = **v1 桶时代 50 日 + v2 lane 架构 1 日（20261116，候选 1 个）**；1083 个候选行。
+  因此本批读数是 **v1 桶时代的历史读数，不得迁移到当前 v2 代码**；v2 侧判定为
+  「归档不足」，待 ≥10 个 v2 交易日用同一脚本重跑（JSON `schema_era_days` +
+  `by_era` 分层）。板块前向 T+1 open → T+5 close（次口径 T+10），基准=当日 358 板等权；
+  日配对差 Δ=压制−保留 + 日期簇 bootstrap CI95（2000, seed=42）。
+- **判定规则（冻结）**：`Δ CI95 下界>0` → 退役候选；`上界<0` → 保护性；跨 0 → null
+  保留；`n<5` 或覆盖日<10 只报描述性；`n=0` → inert。
+- **读数（T+5，括号为 T+10 稳健性）**：
+  - 主线 TOP-N=12+score≥50 截断：**protective** −1.12pp [−2.22,−0.14]（T+10 −1.45pp [−2.79,−0.11]）→ 保留；
+  - 主线过热准入 >0.3：**null** −0.49pp [−2.18,+1.13]，两段符号翻转（+0.87 → −1.86）→ 保留；
+  - 主线低分 <50：insufficient_power −1.93pp [−4.14,+0.08]；硬拒绝：insufficient_power −0.74pp [−6.06,+4.32]；
+  - 埋伏 G4 吸筹：**null** +0.19pp [−1.33,+1.68]，两段翻转（−0.86 → +1.24）→ 保留；
+  - 埋伏 G3：insufficient_power +0.90pp；G2：insufficient_power −0.92pp；
+  - 埋伏 G1 利空：**inert**（69 日归档 0 次）→ 风控闸门保留、登记空转；
+  - cooling 风险标注：null −0.23pp [−1.79,+1.43] → hold/reduce 职能保留、零改动；
+  - **保留集绝对超额 −0.49pp [−1.09,+0.17]**（48 日）→ 主线选出的板块整体不跑赢基准，
+    属上游排序键/召回问题，不能靠删闸门修复（删只会并入同样为负的 caution 桶）。
+- **新发现（池准入层，非单一闸门）**：`ambush/pool_admission`（未进正式池的埋伏候选：
+  蓄水池 `no_catalyst`/`data_missing`、容量驱逐、排队/名字漂移）T+10 **+2.42pp [+0.87,+3.84]**、
+  T+5 +1.06pp [−0.01,+2.08]；post-hoc 分解蓄水池行 **h5 +1.30pp [+0.09,+2.53]、h10 +2.98pp
+  [+1.32,+4.59]**（122 行/21 日）为驱动项，「其他未准入」不显著。方向：无合格催化→蓄水池
+  的准入在 T+10 排除了后续跑赢的板块；该分解为 post-hoc，**不据此改代码**，转 §6c 完整
+  6 维 v2+蓄水池侧门探针独立预注册。早期 v2 日 pool/veto/reservoir 全空者按
+  `ambush_artifacts_ok=False` 剔除；名字剥离 `\x00`/空白后匹配未解析为 0。
+- **结构前提（回答「K=30 直出后 node6 双线哪来」）**：Node 6 候选三支——主线组
+  `_build_groups_from_features(sector.features)`（全量 mainline 行，不受 K=30 约束）、
+  埋伏 `_lane_details(sector,"ambush")`（全量 ambush 行，不受 K=30 约束）、补足
+  `_pre_rank_features` K=30（只补 cooling/watch 等行，总候选 `MAX_GLUE_CANDIDATES=40` 封顶）。
+  双线是 Node 6 按 `lane_hint` 的角色分派，不是 Node 2 分桶；若要让 Node 6 只判 K=30，
+  需改 `_collect_sector_candidates` 两处全量扫描（契约级变更，登记待裁决、本批不做）。
+  外部效度：主线组/埋伏候选与 `ma60_bias` 无关（读数可迁移）；补足短名单的 cooling/watch
+  行仍是 2026-11-18 前老键排序（仅 20261116 一日有全量 features 可复核）。
+- **代码清理（仅死代码）**：删除 `src/got/nodes/aggregator.py` 的
+  `WAVE_LIFECYCLE_COEFF` + `_wave_coeff`（全仓零调用点，连续相位 `lifecycle_weight`
+  已取代）与 `scripts/calibrate_wave_coeff.py`（唯一用途是给该常量出建议值）；同步订正
+  `sector_lifecycle.py` 头注释、`node2/persistence.py` 埋点 docstring、`docs/got/README.md`、
+  `plans/ambush_split_plan.md` S3/S5、`backlog.md` §1.G。**未退役任何筛选/风控闸门**
+  （预注册规则要求 CI95 下界>0，本批 0 个达标；禁止用点估计退役）。
+- **未判定（登记）**：Phase 2 过热降权 `_compute_overheat_penalty`（个股缓存+候选池标签
+  ≤10 日，覆盖不足）、分道预算 D3（沿用 `backtest_lane_budget.py` 的 ≥20 日门槛未达）、
+  `attack_power` 5 档裁剪与组拥挤/成员继承（组结构未归档，压制行并入过热/截断桶）。
+- **T1 审查层（登记不动）**：`AGENT_STOCK_REVIEW_SHADOW` 已是 `retire_pending`
+  （2026-11-04 reject T+5 反而好于 keep-side），退役归 T1 线在 2026-12-15 前裁决，
+  不在本批范围。
+- **验证**：新增 `scripts/audit_node6_gate_ablation.py`（只读，7.4s）+
+  `tests/test_node6_gate_ablation.py` **14 passed**（分桶互斥/边界 sev=0.3/否决归类/
+  解析/判定表/quiet8 阈值与暴涨排除）；node6 相关 9 文件 **305 passed**
+  （含 `test_node2_golden_diff.py`、`test_node6_feature_consumption.py`、
+  `test_aggregator_run_smoke.py`）；`check_shadow_registry.py --fail-on-expired` OK。
+
+---
+
 ## 2026-11-18 Node 2 短名单主键转正：c_ma60_bias（用户裁决，直接生效）
 
 **性质**：生产排序键变更（非影子）。用户 2026-11-18 裁决「6f 停止，按之前最优解

@@ -372,7 +372,8 @@ class PersistenceMixin:
         """写入波次校准埋点到 JSONL（v3.5 S2）。
 
         格式：每行 {date, sector_code, sector_name, lane_hint, wave_days, strength, wave_peak}
-        次日运行由 calibrate_wave_coeff.py 补齐涨跌幅后消费。
+        埋点保留作历史回放/人工对表；配套校准脚本已随波次折扣系数退役删除
+        （`_wave_coeff` 无调用点，2026-11-18），不再有自动消费方。
         """
         import json
         from pathlib import Path

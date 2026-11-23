@@ -132,7 +132,7 @@
 
 ### 1.G v3.5 波次化计划的未落地尾巴（2026-10-10 核实状态头时发现）
 
-【计划】[`plans/ambush_split_plan.md`](plans/ambush_split_plan.md) 内嵌的 v3.5 节原挂「设计收口，待实施」，与同文件文首「主体已实施」矛盾——**两边都不对**：S2–S5 核心已在线（`decide_wave_days` / `_wave_coeff` / `MainlineEndurance` 全链路 / `calibrate_wave_coeff.py` 均在库），但其中**两项子设计当时从未落地**（已逐条 grep 实测，不是标注过期）——**【2026-10-12 收口：两项均已结，① 已实施、② 负责人裁决作废】**，下表保留原判定供追溯：
+【计划】[`plans/ambush_split_plan.md`](plans/ambush_split_plan.md) 内嵌的 v3.5 节原挂「设计收口，待实施」，与同文件文首「主体已实施」矛盾——**两边都不对**：S2–S5 核心已在线（`decide_wave_days` / `_wave_coeff` / `MainlineEndurance` 全链路 / `calibrate_wave_coeff.py` 均在库），但其中**两项子设计当时从未落地**（已逐条 grep 实测，不是标注过期）——**【2026-10-12 收口：两项均已结，① 已实施、② 负责人裁决作废】**，下表保留原判定供追溯：〔2026-11-18 追记：`_wave_coeff` + `WAVE_LIFECYCLE_COEFF` 已确认全仓无调用点、`calibrate_wave_coeff.py` 随之删除，见 CHANGELOG 同日条〕
 
 | 项 | 出处 | 事实 | 处置 |
 |---|---|---|---|

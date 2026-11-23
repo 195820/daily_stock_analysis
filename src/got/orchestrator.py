@@ -11,9 +11,11 @@ GOT 编排器
 """
 
 import asyncio
+import json
 import logging
 import os
 from datetime import datetime, date
+from pathlib import Path
 from typing import Optional
 
 from src.got.schemas import UnifiedContext
@@ -219,6 +221,83 @@ class GOTOrchestrator:
 
         market_ctx, sector_ctx, capital_ctx = tech_result
         news_ctx, sentiment_ctx = data_result
+
+        # Step 2.2（Phase 1）：Node 4 AI 新闻→K=30 板块归属（Node 2 后、Node 6/A6 前）
+        # 默认关；供数旁路，失败 fail-open。证据只写 NewsContext，不改任何决策字段。
+        from src.got.catalyst_config import GOT_BOARD_NEWS_ATTRIBUTION
+        if GOT_BOARD_NEWS_ATTRIBUTION and not self.use_mock:
+            try:
+                from src.got.archive import BOARD_NEWS_ATTRIBUTION_ARTIFACT
+                from src.got.catalyst_config import (
+                    GOT_ATTRIBUTION_CLUSTER_CAP,
+                    GOT_ATTRIBUTION_CONCURRENCY,
+                    GOT_ATTRIBUTION_KEEP_TOP,
+                    GOT_ATTRIBUTION_MAX_CALLS,
+                    GOT_ATTRIBUTION_PRICE_PREFILTER,
+                    GOT_ATTRIBUTION_REVIEW_BATCH,
+                    GOT_ATTRIBUTION_SHARD_CLUSTERS,
+                    LLM_CALL_TIMEOUT_S,
+                )
+                from src.got.news_attribution import load_raw_news, run_attribution
+
+                shortlist = self.aggregator._pre_rank_features(
+                    list(getattr(sector_ctx, "features", None) or []),
+                    universe=list(getattr(sector_ctx, "candidate_universe", None) or []),
+                )
+                raw_news = await asyncio.to_thread(load_raw_news, target_date)
+                artifact_path = (
+                    Path("data/got_daily") / target_date.strftime("%Y%m%d")
+                    / BOARD_NEWS_ATTRIBUTION_ARTIFACT
+                )
+
+                def _sink(payload: dict) -> None:
+                    artifact_path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = artifact_path.with_suffix(".json.tmp")
+                    tmp.write_text(
+                        json.dumps(payload, ensure_ascii=False, indent=2, default=str),
+                        encoding="utf-8",
+                    )
+                    tmp.replace(artifact_path)
+
+                async def _attribution_llm(task_id: str, prompt: str, max_tokens: int) -> str:
+                    runtime = self.got_runtime
+                    if runtime is None:
+                        return ""
+                    step = await runtime.call_text(
+                        task_id=task_id, prompt=prompt, temperature=0.0,
+                        max_tokens=max_tokens, timeout=float(LLM_CALL_TIMEOUT_S),
+                    )
+                    if step.status == "ok" and isinstance(step.output, str):
+                        return step.output.strip()
+                    return ""
+
+                attribution = await run_attribution(
+                    raw_news, shortlist, target_date, _attribution_llm,
+                    cluster_cap=GOT_ATTRIBUTION_CLUSTER_CAP,
+                    shard_clusters=GOT_ATTRIBUTION_SHARD_CLUSTERS,
+                    review_batch_boards=GOT_ATTRIBUTION_REVIEW_BATCH,
+                    keep_top=GOT_ATTRIBUTION_KEEP_TOP,
+                    max_llm_calls=GOT_ATTRIBUTION_MAX_CALLS,
+                    concurrency=GOT_ATTRIBUTION_CONCURRENCY,
+                    prompt_variant=(
+                        "price_prefilter" if GOT_ATTRIBUTION_PRICE_PREFILTER else "current"
+                    ),
+                    response_sink=_sink,
+                )
+                news_ctx.board_news_evidence = attribution.board_news_evidence
+                news_ctx.board_attribution_coverage = attribution.board_attribution_coverage
+                news_ctx.attribution_trace = attribution.attribution_trace
+                logger.info(
+                    "[GOT] 板块新闻归属: status=%s, boards=%d, covered=%d, clusters=%d, calls=%d, variant=%s",
+                    attribution.attribution_trace.get("status"),
+                    attribution.board_attribution_coverage.get("boards", 0),
+                    attribution.board_attribution_coverage.get("covered", 0),
+                    attribution.attribution_trace.get("cluster_count", 0),
+                    attribution.attribution_trace.get("llm_calls", 0),
+                    attribution.attribution_trace.get("prompt_variant", "current"),
+                )
+            except Exception as exc:  # noqa: BLE001 — 供数旁路失败不得阻断 GOT
+                logger.warning("[GOT] 板块新闻归属失败（已忽略）: %s", exc)
 
         # Step 2.4: 窄身份 Agent（Node 2/4 完成后、Node 6 前）
         # 产物只作证据：不改 sector_role/classification/ambush gate/仓位。

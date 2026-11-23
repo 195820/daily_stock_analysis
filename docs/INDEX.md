@@ -101,7 +101,7 @@
 
 | 计划 | 状态 | 开工前置 |
 | --- | --- | --- |
-| [plans/ambush_split_plan.md](got/plans/ambush_split_plan.md) | **合稿两份计划**（v3 埋伏分支 + v3.5 波次化生命周期），**两块主体均已实施**（v3：09-28 核实｜v3.5 S2–S5：10-10 核实；S5 校准脚本在库，首跑待埋点满 40 交易日） | 实施前先对账，勿重复；原残留两项均已收口（NUL 幽灵行清理 ✅ 10-10 实施；`wave_days` 回填 ✅ 10-12 裁决作废）⇒ **无待实施尾巴** |
+| [plans/ambush_split_plan.md](got/plans/ambush_split_plan.md) | **合稿两份计划**（v3 埋伏分支 + v3.5 波次化生命周期），**两块主体均已实施**（v3：09-28 核实｜v3.5 S2–S5：10-10 核实；**2026-11-18：S3 折扣系数与 S5 校准脚本已删（零调用点死代码）**） | 实施前先对账，勿重复；原残留两项均已收口（NUL 幽灵行清理 ✅ 10-10 实施；`wave_days` 回填 ✅ 10-12 裁决作废）⇒ **无待实施尾巴** |
 | [plans/win_rate_optimization_plan.md](got/plans/win_rate_optimization_plan.md) | **已实施**（2026-09-17，4 步 + `GOT_WINRATE_*` 开关） | 待回测复验胜率改善 |
 | [plans/入场分道与持仓延续性_总计划_20260930.md](got/plans/%E5%85%A5%E5%9C%BA%E5%88%86%E9%81%93%E4%B8%8E%E6%8C%81%E4%BB%93%E5%BB%B6%E7%BB%AD%E6%80%A7_%E6%80%BB%E8%AE%A1%E5%88%92_20260930.md) | 工作流 A/B/C **已合入**（`4be371b`）｜ **A 已判完成**（10-10 裁决：冻结机制实测生效，`final_pool>0` 不属 A 的责任边界，已移出）｜ B 行为面正常（拦单留痕真缺口已于 **2026-10-14 修法②收口**（tombstone + FXG 基线子块，backlog §1.H）；非 bear 日对照＝等条件，「埋伏被放行」归 A-2 线；非 bear 日两路合并排序缓析待分析）｜ C **已终结**（2026-10-10 裁，转持仓模块文档）｜ 下游两条已登 [backlog §1.H](got/backlog.md)；详见下行分析稿 |
 | [plans/持仓模块重构_待分析与待实施清单_20261010.md](got/plans/%E6%8C%81%E4%BB%93%E6%A8%A1%E5%9D%97%E9%87%8D%E6%9E%84_%E5%BE%85%E5%88%86%E6%9E%90%E4%B8%8E%E5%BE%85%E5%AE%9E%E6%96%BD%E6%B8%85%E5%8D%95_20261010.md) | **待分析 + 待实施清单，未批准实施**；持仓侧问题的唯一归集点（以已终结的工作流 C 为开头） | 最硬一条：近似 HWM 下「曾盈利≥10%」形同恒真（实测 P&L −17.6% 却反推高点收益 +176%）⇒ **WI-P-1 修完前不得开 `GOT_TRAILING_STOP_ENABLED`**；快照地基近乎空（1 行 / 0 行）；挂号于 backlog §1.I |
@@ -142,6 +142,12 @@
 | [plans/GOT_NODE2_FACTOR_HORIZON_PREREGISTRATION_20261117.md](got/plans/GOT_NODE2_FACTOR_HORIZON_PREREGISTRATION_20261117.md) | factor×horizon 预注册（52 因子×5 horizon；θ_N=8%×√(N/5)；abs_N 主标签；260 假设联合 BH） |
 | [plans/GOT_NODE2_FACTOR_HORIZON_REPORT_20261117.md](got/plans/GOT_NODE2_FACTOR_HORIZON_REPORT_20261117.md) | factor×horizon 探针（0/260 三条件过闸；39 个 q<0.10/42 个召回 CI+，0 个 top5 超额 CI+）。**2026-11-18 后续**：`c_ma60_bias` 按 Node 2-only 召回口径（q+ΔCI）转正为短名单主键；绝对召回仍 <80%，top5 alpha 归 Node 6 |
 | [plans/GOT_NODE2_MA60_RANKING_PROMOTION_20261118.md](got/plans/GOT_NODE2_MA60_RANKING_PROMOTION_20261118.md) | **转正报告（2026-11-18）**：`c_ma60_bias` 单因子主键、缺失回退、`GOT_NODE2_MA60_RANKING=0` 回滚；Node 2-only 闸通过但绝对 80% 未达，top5 alpha 归 Node 6；含设计偏离/影子纪律/风险登记 |
+| [plans/GOT_NODE6_GATE_ABLATION_PREREGISTRATION_20261118.md](got/plans/GOT_NODE6_GATE_ABLATION_PREREGISTRATION_20261118.md) | Node 6 闸门消融预注册（17 项清单/压制-保留配对差/日期簇 CI/判定规则/可测性边界，运行前冻结） |
+| [plans/GOT_NODE6_GATE_ABLATION_REPORT_20261118.md](got/plans/GOT_NODE6_GATE_ABLATION_REPORT_20261118.md) | 闸门消融（**v1 桶时代历史读数，v2 仅 1 日未测**；0 个达退役线；主线截断 protective；过热/G4 null；G1 inert；保留集绝对 −0.49pp；池准入缺口 +2.42pp@T+10（蓄水池 +2.98pp）；删波次折扣死代码） |
+| [plans/GOT_NODE6_V3_PLAN_20261118.md](got/plans/GOT_NODE6_V3_PLAN_20261118.md) | Node 6 v3 整体变革计划（短名单孔径 K=30 / Node 4 AI 归属 / R-G-H 互斥 / 回测定否决集·A6 形态·N / 仓位公式替换）；Phase 0–3 已实施，Phase 3 未过闸、不切生产；签字 2/3 未签按保留 |
+| [plans/GOT_NODE6_V3_PREREGISTRATION_20261118.md](got/plans/GOT_NODE6_V3_PREREGISTRATION_20261118.md) | v3 预注册（逐层 OOS、MDE≈0.50σ_d、否决/ A6 / N 判定式、BH 家族、停止规则；冻结时签字状态与默认保留） |
+| [plans/GOT_NODE6_V3_BACKTEST_REPORT_20261118.md](got/plans/GOT_NODE6_V3_BACKTEST_REPORT_20261118.md) | v3 Phase 3 回测（N 全网格 CI 跨 0；否决集全部 insufficient_power；A6 覆盖率 42.1%；v3−B0 null/insufficient → 不冻结参数、不切生产） |
+| [plans/GOT_NODE6_V3_DIRECT_SWITCH_IMPL_20261123.md](got/plans/GOT_NODE6_V3_DIRECT_SWITCH_IMPL_20261123.md) | **直接切换实施计划（2026-11-23，待实施）**：v2 不作基准、删除 Phase 4 影子；12 项契约修复 + K30 否决/组合回测 + A6 36 calls/归属 20 日闸门 + 预注册一次性 `switch/hold`；当前 v3 未达切换线 |
 
 > ℹ️ **MEG / FTS / FXG 三道买入侧闸门无独立计划文档**（判据在 [verification.md](got/verification.md)，设计与回测在 `plans/加速末期识别缺陷分析_20261008.md` §七）。新计划一律写入 `docs/got/plans/`，**仓库根目录不留 PLAN 稿**（见 [AGENTS.md](AGENTS.md) 文档治理条款）。
 

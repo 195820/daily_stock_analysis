@@ -975,6 +975,7 @@ class StockScreenerPipeline:
             "zero_pick_sectors": zero_pick,
             "zero_pick_rate": round(len(zero_pick) / len(actionable), 3) if actionable else 0.0,
             "round_survival_counts": trace,
+            "screener_drop_by_lane": dict(getattr(self, "_last_universe_drop_by_lane", {}) or {}),
             "note": "4d/D-3 基线观测，攒 ≥10 交易日后固化归零率基线值（不进选股判定）",
         }
 
@@ -1123,23 +1124,44 @@ class StockScreenerPipeline:
         features = sector_ctx.get("features") or []
         actionable = got_context.get("actionable_names")
         universe_codes = set(sector_ctx.get("candidate_universe") or [])
+        # v3：资格只认 actionable_names（lane_hint 仅决定 DDE 策略），防止 v3 选中的
+        # 非 mainline/ambush 板块在 screener 被二次丢弃。v2 保持既有 lane 门不变。
+        unified_ctx = got_context.get("unified_context") or {}
+        v3_selection = str(unified_ctx.get("node6_policy_version") or "") == "v3"
+
+        # Phase 0 观测：按 lane 记录选股池丢弃，零决策改动（GOT_NODE6_V3_PLAN_20261118 §3）
+        drop_by_lane: Dict[str, Any] = {
+            "lane_filtered": {},
+            "not_actionable": 0,
+            "outside_universe": 0,
+        }
+
+        def _drop_lane(lane_name: str) -> None:
+            lane_filtered = drop_by_lane["lane_filtered"]
+            lane_filtered[lane_name] = lane_filtered.get(lane_name, 0) + 1
 
         selected: List[Dict] = []
         for item in features:
             name = item.get("name") or ""
             lane = item.get("lane_hint") or "neutral"
-            # 只有主线道（mainline）与埋伏道进选股池；launch 仅观察，其余车道仅作描述
-            if lane == "launch":
-                continue
-            if lane not in MAINLINE_LANES and lane != AMBUSH_LANE:
-                continue
+            # v2：只有主线道（mainline）与埋伏道进选股池；launch 仅观察，其余车道仅作描述
+            if not v3_selection:
+                if lane == "launch":
+                    _drop_lane(lane)
+                    continue
+                if lane not in MAINLINE_LANES and lane != AMBUSH_LANE:
+                    _drop_lane(lane)
+                    continue
             if actionable is not None and name not in actionable:
+                drop_by_lane["not_actionable"] += 1
                 continue
             if universe_codes and item.get("code") not in universe_codes:
                 # 候选宇宙未覆盖（数据不足/相位未知）→ 不造候选
+                drop_by_lane["outside_universe"] += 1
                 logger.info(f"[选股池] {name}({lane}) 不在候选宇宙，跳过")
                 continue
             selected.append(item)
+        self._last_universe_drop_by_lane = drop_by_lane
 
         universe: List[Dict] = []
         identity_index = self._identity_index(got_context)
