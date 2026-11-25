@@ -81,6 +81,26 @@ INDEX_MEMBER_SUFFIXES = ("成份", "成分", "_")
 _INDEX_BOARD_PATTERN = re.compile(r"^(上证|深证|中证|沪深|创业板|科创|国证|央视)\d{2,4}R?$")
 
 
+# 风格/因子/持仓标签类伪板块（东财概念表混入：科技风格 / 高成长股 / 题材股 / 百日新高 /
+# 证金持股 …）不是产业概念，同样只会在 overlapping 桶里抢排序位。按后缀收口：
+# 这些后缀不会出现在真实产业概念名上（`5G概念`/`固态电池`/`低空经济` 均不受影响）。
+STYLE_BOARD_SUFFIXES = (
+    "风格", "股", "成长", "价值", "新高", "新低", "重仓", "持股", "标的",
+    "预增", "预升", "预降", "扭亏", "转亏", "摘帽", "解禁",
+)
+# 市值风格板：大盘成长 / 中盘价值 / 小盘成长 …
+_STYLE_BOARD_PATTERN = re.compile(r"^(大盘|中盘|小盘|大中小盘)(成长|价值)$")
+
+
+def is_style_board(name: str) -> bool:
+    text = (name or "").strip()
+    if not text:
+        return False
+    if _STYLE_BOARD_PATTERN.match(text):
+        return True
+    return text.endswith(STYLE_BOARD_SUFFIXES)
+
+
 def is_index_membership_board(name: str) -> bool:
     text = (name or "").strip()
     if not text:
@@ -262,7 +282,8 @@ def load_board_map(
             if code.startswith(NON_A_PREFIXES):
                 skipped_non_a += 1
                 continue
-            if is_noise_board(board) or is_index_membership_board(board):
+            if (is_noise_board(board) or is_index_membership_board(board)
+                    or is_style_board(board)):
                 skipped_noise.add(board)
                 continue
             type_col = _find_column(columns, TYPE_COLUMNS)

@@ -248,6 +248,28 @@ def test_index_membership_boards_filtered(tmp_path, monkeypatch):
     assert board_map["meta"]["skipped_noise_boards"] == 2
 
 
+def test_style_boards_filtered(tmp_path, monkeypatch):
+    """科技风格/高成长股/题材股/百日新高/证金持股 不是产业概念 → 剔除。"""
+    for name in ("科技风格", "高成长股", "题材股", "百日新高", "证金持股", "基金重仓",
+                 "大盘成长", "小盘价值", "中盘成长"):
+        assert bc.is_style_board(name), name
+    for name in ("5G概念", "固态电池", "低空经济", "半导体", "一带一路", "中特估"):
+        assert not bc.is_style_board(name), name
+    (tmp_path / "concept_em.csv").write_text(
+        "板块名称,股票代码,板块类型\n"
+        "低空经济,300750,概念\n"
+        "科技风格,300750,概念\n"
+        "高成长股,600000,概念\n",
+        encoding="utf-8")
+    monkeypatch.setattr(bc, "DISCOVERY_DIR", tmp_path)
+    monkeypatch.setattr(bc, "CANONICAL_PATH", tmp_path / "none.csv")
+    monkeypatch.setattr(bc, "FALLBACK_PATHS", ())
+    bc._CACHE.clear()
+    board_map = bc.load_board_map()
+    assert set(board_map["board_types"]) == {"低空经济"}
+    assert board_map["meta"]["skipped_noise_boards"] == 2
+
+
 def test_industry_level_prefers_second_level(tmp_path, monkeypatch):
     """Ⅲ 级碎片化（4-6 只）不适合方位聚合 → 优先取 Ⅱ，再次取 Ⅰ，最后才 Ⅲ。"""
     (tmp_path / "industry_em.csv").write_text(
