@@ -360,9 +360,15 @@ S≥5, A≥3, B<3 → `SectorDetail.tier_hint`（只对主线风险状态有意�
 
 ## 4. Node 3: 资金面分析
 
-**文件**: `src/got/nodes/capital_analysis.py` (710 行)
+**文件**: `src/got/nodes/capital_analysis.py` (783 行) + `capital_flow_metrics.py` (325) + `capital_position.py` (678) + `board_constituents.py` (494) + `scripts/fetch_board_constituents.py` (382)
 
-**职责**: 3 维资金面评分 + 降级机制 + 多日时序扩展
+**职责**: 资金面的三轴产出 —— 流向（板块间净额结构）、位置（谁的钱在进出）、板块方位（类型 × 板块聚合）；评分链路仍是单维 `sector_flow`，位置轴与方位为纯证据层
+
+| 轴 | 落地 | 是否进 `institutional_score` |
+|---|---|---|
+| 流向 | `capital_flow_metrics.compute_flow_block` → `evidence.sector_flow` | ✅（v2 基础分 + 主线加分） |
+| 位置 | `capital_position.compute_position_block` → `evidence.position` | ❌（证据层，`GOT_NODE3_POSITION_ENABLED=0` 关闭） |
+| 板块方位 | `board_constituents.rollup_positions` → `position.boards` | ❌（同上） |
 
 **输入**: MarketContext + SectorContext  
 **输出**: `CapitalContext`
@@ -371,7 +377,7 @@ S≥5, A≥3, B<3 → `SectorDetail.tier_hint`（只对主线风险状态有意�
 
 | 维度 | 权重 | 数据源 | 评分 |
 |------|------|--------|------|
-| 板块资金流 | 0.50 | akshare 概念+行业资金流（实时） | 概念 Top20 均/200 亿×0.65 + 行业 Top10 均/100 亿×0.35 |
+| 板块资金流 | 0.85 | akshare 概念+行业资金流（实时） | v2: 概念 Top20 均/200 亿×0.65 + 行业 Top10 均/100 亿×0.35 + 0.2×(宽度−0.5)（剔通道项）；v1 旧口径见 §4.2.1 |
 | DDE | 0.35 | DdeFetcher（Playwright→东财） | total_net/1e11, clip(-1,1) |
 | 北向实时 | 0.15 | akshare stock_hsgt_fund_min_em | cumulative/500000 + trend_bonus |
 
@@ -394,9 +400,114 @@ S≥5, A≥3, B<3 → `SectorDetail.tier_hint`（只对主线风险状态有意�
 - 主线加分: 百分位×一致性×0.02，上限 0.15
 - 回退开关: `DISABLE_NODE3_MULTIDAY=true`
 
+### 4.2.1 资金流结构指标（「流向」轴，2026-11-24）
+
+**文件**: `src/got/capital_flow_metrics.py`（零 LLM、零 IO）。`_score_sector_flow` 不再自带列定位与净额排序，改为调用 `compute_flow_block(concept_df, industry_df)`。
+
+`evidence.sector_flow` 新增字段：
+
+| 字段 | 口径 |
+|---|---|
+| `sector_flow_metrics[name]` | `net` / `gross`(流入+流出) / `flow_ratio`(net/gross) / `participation`(流入/gross) / `per_stock`(net/家数) / `change_pct` / `divergence`(pct_rank(net)−pct_rank(涨跌幅)) / `source` |
+| `market_flow` | `boards` / `breadth`(净流入板块占比) / `total_net` / `total_gross` / `net_to_gross` / `channels`(通道聚合项读数：两融/沪深股通当日净额与总量，**不计入** 板块总量与排名) |
+| `channels_excluded` | 被剔除的通道聚合项（融资融券/沪深股通等），与 `src/got/board_filter.CAPITAL_CHANNEL_TERMS` 同源 |
+| `score_v1` / `score_v2` / `score_basis` | 双版本基础分（未含 mainline bonus）；v2 = 剔通道 + 资金宽度微调，v1 = 旧口径（含通道、无宽度） |
+
+- 通道项：`CAPITAL_CHANNEL_TERMS` 已从 `AggregatorNode` 类属性下沉到 `src/got/board_filter.py`，Node 3（打分/排名/`sector_flow_all`/3d/5d）与 Node 6（家族资金错位比对）共用一份名单。通道项**不进** `sector_flow_all`/`sector_flow_metrics`/`top_*`/`total_net`/`breadth`，但读数保留在 `market_flow.channels`——它们不是板块（家数 1652~3895 ≈ 全 A），而是「资金类型总量」（融资融券=杠杆盘、沪深股通=北向通道），与「板块方位」正交。
+- `_fallback_reasoning` 两个方向分开报背离：正向只在 `net>0` 时才算「吸筹未涨」（净流出板的 +div 是「跌得多但流出较少」的相对位置差，非流入信号），负向报「价涨资金撤」；另报「资金类型净额」（两融/北向通道当日净进出）。
+- 同名板块（概念/行业重复）按 `gross` 大者归并；两侧 `gross` 皆缺时按 `|net|` 大者。
+- 列缺失（上游改版）时逐项降级为 `None`，不抛错阻断 Node 3；`breadth` 只需净额即可算。
+- 回滚：`GOT_NODE3_FLOW_SCORE_V1=1` 恢复旧基础分（evidence 新字段保留）。选股 R2 侧回滚：`GOT_SCREENER_CAPITAL_RATIO=0`（板块内排名回退绝对净额）。
+
+**开关一览（Node 3 相关）**
+
+| 开关 | 缺省 | 作用 |
+|---|---|---|
+| `GOT_NODE3_FLOW_SCORE_V1` | `0` | `1` → 板块资金流基础分回旧口径（含通道、无资金宽度） |
+| `DISABLE_NODE3_MULTIDAY` | 未设 | `true` → 停用 3d/5d 归档回读与加速度 |
+| `GOT_NODE3_POSITION_ENABLED` | `1` | `0` → 关闭位置轴整块（杠杆/机构/游资/大宗） |
+| `GOT_NODE6_CAPITAL_POSITION_IN_PROMPT` | `0` | `1` → 把「资金类型方位」注入 A6 prompt（默认不进，防 prompt 漂移） |
+| `GOT_SCREENER_CAPITAL_RATIO` | `1` | `0` → 选股 R2 板块内排名回退绝对净额 |
+
+### 4.2.2 资金位置轴（「谁的钱」，2026-11-24）
+
+**文件**: `src/got/capital_position.py`（零 LLM）。`evidence.position` 按资金类型拆四类，全部为个股级净进出：
+
+| 类型 | 数据源 | 字段 | 披露时点 |
+|---|---|---|---|
+| `leverage` 杠杆盘 | `ak.stock_margin_detail_sse/szse` | `net`(Δ融资余额)、`balance`、`buy` | T+1（滞后一日） |
+| `institution` 机构 | `ak.stock_lhb_jgmmtj_em` | `net`/`buy`/`sell`/`buy_seats`/`sell_seats` | 当日（收盘后） |
+| `hot_money` 游资 | 龙虎榜 − 机构 | `net`(=龙虎榜净买额−机构净买)、`lhb_net`、`reason_count` | 当日 |
+| `block_trade` 大宗 | `ak.stock_dzjy_mrtj` | `amount`、`discount`(成交额加权折溢率)、`deals` | 当日 |
+
+- 单位统一为 **亿**（两融/龙虎榜输入为元，大宗输入为万元）。`summary` 给四类合计（缺失类型为 `null` 而非 0）与 `stocks` 只数，`coverage` 给各类覆盖只数 + `fund_excluded`（剔除 ETF/LOF/转债，两融明细含 ~600 只基金标的）+ `truncated`。
+- `hot_money` 只在龙虎榜与机构统计**同一交易日**时计算（异日返回 None，不跨日相减）。
+
+#### 跨日契约（`alignment`，核心不变式）
+
+两融是 T+1 披露，而板块净额是当日快照 —— 两者天生不同日，**不得并列对读**。因此 evidence 显式分层：
+
+| 层 | 字段 | 日期 | 语义 |
+|---|---|---|---|
+| 位置层 | `leverage.balance`（收盘存量）、`leverage.net`（当日增量） | `position_date` = 上一交易日 | `board_flow_date` 开盘时的杠杆**起点** |
+| 流量层 | `institution` / `hot_money` / `block_trade` | `flow_dates[类型]`；同日时 `flow_layer_date` | 各类型**当日**成交口径流量 |
+| 板块流向 | `sector_flow.market_flow` | `board_flow_date`（运行日） | 板块净额 |
+
+`alignment` 落 `{position_date, board_flow_date, flow_dates, flow_layer_date, lag_trading_days, flow_lag_trading_days, comparable_layers, rule}`，`rule` 明文禁止位置层与流向层相减/相加。
+
+- 日期**从数据取**而非假定运行日：efinance 龙虎榜只返回「最近一次披露」的榜单（读 `上榜日期` 列取最大）；机构/大宗当日取空自动回落上一交易日，并逐类型记录实际 `as_of` —— 避免把 T-1 的流量贴上 T 的标签。
+- `positions.leverage`：杠杆存量方位（`total_balance` + `top[20]` 含 `share`），按融资余额降序，**不受 `MAX_STOCKS=120` 截断影响**（先算再截断个股明细）。
+- 实测 2026-11-25 运行：`position_date=11-24`、`board_flow_date=11-25`、`flow_layer_date=11-24`（11-25 机构/大宗未披露，已回落）、`lag_trading_days=1`、`flow_lag_trading_days=1`；融资余额合计 **19790.53 亿**（≈1.98 万亿，量级核对通过），11-24 杠杆增量 +14.35 亿。
+- 板块方位实测（industry 487 板 + concept 部分并入 ≈ 442 板 / 5519 股）：两融个股覆盖率 **99.2%**（3509/3543）；`boards.exclusive` 杠杆存量合计 **8377.30 亿 ≤ 全市场 19790.53 亿**（加总不变式成立）；Top 行业板 `数字芯片设计` 52 只/937.0 亿、`银行Ⅱ` 40 只/597.3 亿、`证券Ⅱ` 48 只/1180.7 亿；concept 只进 `boards.overlapping` 供家族命中。
+
+- 落盘上限 `MAX_STOCKS=120`：**先保所有有机构/游资/大宗读数的票**（数十只），剩余额度按活跃度补两融-only 票——否则按活跃度截断会把稀缺类型挤掉。
+
+#### 个股→板块成分表（一次性导入，`src/got/board_constituents.py`）
+
+自动源全部不可用（东财 `stock_board_industry_cons_em` 走 push2 被封、本版 akshare 无 THS 成分接口、`get_board_constituents()` 只返回板块列表不含成员），改为**人工导入一次、本地缓存复用**：
+
+| 项 | 约定 |
+|---|---|
+| 首选路径 | `data/board_constituents/` **目录下所有 `*.csv`/`*.json` 自动发现并合并**（跳过 `.progress_*` 等隐藏文件）；无任何东财 CSV 时才用 `data/_tdx_block_gn.csv` 兜底 |
+| 必需列 | 板块名 + 股票代码（中英文列名模糊匹配） |
+| 可选列 | `板块类型`（概念/行业）、`股票名称` |
+| 类型兜底 | 无类型列时按文件名判型：`industry_*.csv`/`*行业*` → industry，`concept_*.csv`/`*概念*` → concept |
+| 有效期 | 无过期机制，仅 `stale_days > 30` 告警（板块归属漂移慢） |
+| 过滤 | 非 A 股代码段（B 股 200/900、板块指数 880/399）跳过；`is_noise_board` 噪声板（昨日涨停/ST板块…）与**指数/上市属性板**跳过（三层判定：显式名单 `AH股/B股/含H股/MSCI中国…`、指数名模式 `^(上证|深证|中证|沪深|创业板|科创|国证|央视)\d{2,4}R?$` 覆盖 `深证100R`/`沪深300`、后缀 `成份|成分|_` 覆盖 `创业成份`/`上证50_`；**不用裸后缀收口**以免误杀正当概念）；均计数进 `meta.skipped_non_a` / `meta.skipped_noise_boards` |
+| 行业层级 | 东财行业分 I/II/III（`银行` 与 `银行Ⅱ` 成员相同）→ **每股只保留一个行业板，优先级 Ⅱ > Ⅰ > Ⅲ**（Ⅲ 只有 4-6 只成分，聚合后全是小样本噪声；Ⅰ 过粗且与 Ⅱ 成员重复），同层级再按名称长度兜底；`meta.industry_hierarchy_trimmed` 记录被裁股数；不变式：`exclusive` 桶杠杆存量合计 ≤ 全市场合计 |
+| 校验 | `python -m src.got.board_constituents`（缺省按目录自动发现；只读：行/股票/板块/类型分布 + 源文件列表 + 样本） |
+| 获取 | `python scripts/fetch_board_constituents.py --kinds industry,concept`（东财 push2，多主机退避重试 + 逐板块增量落盘 + 断点续抓；实测 push2 是**时通时断**非硬封锁，`b:BKxxxx` 成分端点稳定可用） |
+| 手动兜底 | `--urls` 打印浏览器可用 URL（板块列表 `fs=m:90+t:2/t:3`、成分 `fs=b:BKxxxx`）；浏览器存下的响应放同目录 → `--from-saved <dir>` 解析 |
+
+聚合语义（`position.boards`）：
+
+| 桶 | 类型 | 能否加总 |
+|---|---|---|
+| `boards.exclusive` | `industry`（一股一行业） | ✅ 金额直接加总 |
+| `boards.overlapping` | `concept` / `unknown`（一股多板） | ❌ 会重复计数，标 `overlapping=True`，只用于排序/命中 |
+
+无表时 `boards=null`、`board_mapping=unavailable`，Node 3 照常运行（已验证），板块归属仍可由 Phase 2 用候选/持仓 `sector` join 兜底。
+- 纯证据层：**不进** `institutional_score`；`GOT_NODE3_POSITION_ENABLED=0` 关闭整轴，任一源失败只降级该类型。
+
+#### Node 6 消费视图（2026-11-25 接线）
+
+`AggregatorNode._build_capital_position_context(capital)` 把 `evidence.position` 压成紧凑视图，写入 `UnifiedContext.capital_position`：
+
+| 字段 | 内容 |
+|---|---|
+| `position_date` / `board_flow_date` / `lag_trading_days` | 原样透出跨日契约，避免下游相减 |
+| `summary` | 四类合计（缺失类型为 null） |
+| `boards_exclusive[8]` | 行业板（可加总）按活跃度降序 |
+| `boards_overlapping[5]` | 概念板（会重复计数） |
+| `stocks[8]` | 个股按 `activity`=Σ\|四类读数\| 降序，含 `activity` 字段便于核对排序 |
+| `coverage` / `note` | 覆盖与「禁止相减 / overlapping 不可加总」提示 |
+
+- **零决策改动**：不进 regime、不进评分、不进仓位；只让 Node 6 归档与 Phase 2 不必回拆 `capital.evidence.position`。
+- A6 prompt 可选块：`GOT_NODE6_CAPITAL_POSITION_IN_PROMPT=1`（默认 0）时把 `boards_exclusive` 前 5 条注入 glue prompt，并附「与板块净额不同日、不可相减」提示；默认关闭以免静默改变 LLM 输入。
+
 ### 4.3 LLM 使用
 
-1 次调用，temp=0.3，max_tokens=300
+**零 LLM 调用**（2026-11-25 现状）。`run()` 的 reasoning 由规则函数 `_fallback_reasoning` 生成，包含：机构态度、板块资金流 Top、市场资金宽度、双向资金-价格背离、通道净额、杠杆位置/增量、资金类型合计与滞后提示。历史文档的「1 次调用」已失效。
 
 ### 4.4 DataQuality
 

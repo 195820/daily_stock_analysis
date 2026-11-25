@@ -83,6 +83,14 @@ NOISE_BOARDS: set[str] = {
     "ST板块", "承诺不减", "大基金持",
 }
 
+# 资金流中的通道/杠杆聚合项（非真实板块）：板块级打分、排名、查找一律排除。
+# 消费方：Node 3 资金流结构指标（src/got/capital_flow_metrics.py）、Node 6 家族资金错位比对。
+# 新变体（如「北向资金(实时)」）只扩本集合，不改任何计算逻辑。
+CAPITAL_CHANNEL_TERMS: frozenset[str] = frozenset({
+    "融资融券", "深股通", "沪股通", "北向资金",
+    "陆股通", "融资余额", "融券余额", "两融",
+})
+
 
 def is_noise_pattern(name: str) -> bool:
     """基于语义模式的噪声识别（精确集合之外的兜底，覆盖未来类似噪声）。"""

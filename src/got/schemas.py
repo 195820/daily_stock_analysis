@@ -537,6 +537,17 @@ class CapitalEvidence(BaseModel):
                     "只做「持仓板块是否拿到资金数据」的显式留痕，Phase 2 据此把资金维"
                     "缺失降维而非静默吞 0；不改 institutional_score 计算。无持仓时 None。",
     )
+    position: Optional[dict] = Field(
+        default=None,
+        description="资金位置轴（2026-11-24，「谁的钱」）：个股级四类读数 "
+                    "{stocks:{code→{name, leverage, institution, hot_money, block_trade}}, "
+                    "summary:{leverage_net, institution_net, hot_money_net, block_trade_amount}, "
+                    "coverage, as_of, board_mapping}。"
+                    "leverage=两融净买入(Δ融资余额)、institution=龙虎榜机构净买、"
+                    "hot_money=龙虎榜净买−机构净买、block_trade=大宗成交额+折溢率。"
+                    "各类型自带 as_of（两融/大宗 T+1）。纯证据层，不进 institutional_score；"
+                    "板块归属由消费方用候选/持仓 sector 标签 join。",
+    )
 
 
 class CapitalContext(BaseModel):
@@ -1180,6 +1191,13 @@ class UnifiedContext(BaseModel):
     key_risks: list[str] = Field(default_factory=list)
     key_opportunities: list[str] = Field(default_factory=list)
     concept_suggestions: list[dict] = Field(default_factory=list)
+    capital_position: Optional[dict] = Field(
+        default=None,
+        description="Node 3 位置轴 → Node 6 消费视图（2026-11-25 接线，纯供数）："
+                    "{alignment, summary, boards{exclusive,overlapping}, stocks, coverage, note}。"
+                    "用途：让 Node 6 / Phase 2 直接读「哪类钱在哪个板块盘踞多少」，"
+                    "无需回拆 capital.evidence.position；**不改任何 Node 6 评分**。",
+    )
     reasoning: Optional[str] = None
     data_quality: DataQuality = Field(default_factory=DataQuality)
 

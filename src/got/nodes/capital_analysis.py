@@ -18,13 +18,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from datetime import datetime
 from typing import Any, Optional
 
-import numpy as np
 import pandas as pd
 
 from data_provider.base import DataFetcherManager
+from src.got.capital_flow_metrics import compute_flow_block, is_capital_channel
 from src.got.indicators import clip
 from src.got.schemas import (
     CapitalContext,
@@ -59,11 +60,8 @@ DIMENSION_LABELS: dict[str, str] = {
 _BULLISH_THRESHOLD = 0.3
 _BEARISH_THRESHOLD = -0.3
 
-# 板块资金流评分参数
-_CONCEPT_TOP_N = 20          # 取净流入 Top N 概念板块
-_INDUSTRY_TOP_N = 10         # 取净流入 Top N 行业板块
-_CONCEPT_WEIGHT = 0.65       # 概念板块在 sector_flow 中的权重
-_INDUSTRY_WEIGHT = 0.35      # 行业板块权重
+# 板块资金流评分参数（Top N / 权重 / 归一化尺度）唯一真源：
+# src/got/capital_flow_metrics.py（CONCEPT_TOP_N / CONCEPT_WEIGHT / ...）
 
 
 # =============================================================================
@@ -99,7 +97,7 @@ class CapitalAnalysisNode:
     ) -> CapitalContext:
         """执行资金面分析。
 
-        流程：并发获取 3 维度数据 → 逐维度评分 → 加权聚合 → LLM reasoning
+        流程：并发获取维度数据 → 逐维度评分 → 加权聚合 → 位置轴供数 → 规则 reasoning
 
         holdings: H1 持仓上下文（None=无持仓诉求）。仅用于产出 `holdings_flow_index`
         （持仓板块资金流三级别名匹配留痕），**不改** institutional_score 计算。
@@ -129,12 +127,19 @@ class CapitalAnalysisNode:
             except Exception as exc:  # noqa: BLE001 — 供数留痕失败不阻断 Node 3
                 logger.warning("[Node 3] holdings_flow_index 构建失败（已忽略）: %s", exc)
 
+            # Step 2.6（位置轴）：三类资金个股级净进出（杠杆/机构/游资/大宗）。
+            # 纯证据层：不进 institutional_score，板块归属由 Phase 2 用候选/持仓 sector join。
+            try:
+                result.evidence.position = await self._fetch_position()
+            except Exception as exc:  # noqa: BLE001 — 位置轴失败不阻断 Node 3
+                logger.warning("[Node 3] position 构建失败（已忽略）: %s", exc)
+
             # Step 3: 判定失败
             if result.status == "failed":
                 logger.warning(f"[Node 3] 数据不足，分析失败: {result.missing_dimensions}")
                 return result
 
-            # Step 4: LLM 生成 reasoning
+            # Step 4: 规则 reasoning（Node 3 当前零 LLM 调用，`_fallback_reasoning` 即生产路径）
             result.reasoning = self._fallback_reasoning(result)
 
             logger.info(
@@ -191,6 +196,43 @@ class CapitalAnalysisNode:
             }
 
         return await asyncio.to_thread(_fetch)
+
+    async def _fetch_position(self) -> Optional[dict]:
+        """三类资金位置（杠杆/机构/游资/大宗），个股级。
+
+        `GOT_NODE3_POSITION_ENABLED=0` 关闭；任一源失败只降级该类型。
+        """
+        if os.getenv("GOT_NODE3_POSITION_ENABLED", "1") != "1":
+            return None
+
+        def _fetch():
+            import akshare as ak
+
+            from src.got.capital_position import compute_position_block
+
+            def _billboard():
+                import efinance as ef
+                return ef.stock.get_daily_billboard()
+
+            def _institution(ymd: str):
+                return ak.stock_lhb_jgmmtj_em(start_date=ymd, end_date=ymd)
+
+            def _block_trade(ymd: str):
+                return ak.stock_dzjy_mrtj(start_date=ymd, end_date=ymd)
+
+            return compute_position_block(
+                datetime.now().date(),
+                fetch_margin=True,
+                fetch_billboard=_billboard,
+                fetch_institution=_institution,
+                fetch_block_trade=_block_trade,
+            )
+
+        try:
+            return await asyncio.to_thread(_fetch)
+        except Exception as exc:  # noqa: BLE001 — 位置轴失败不阻断 Node 3
+            logger.warning(f"[Node 3 位置] 获取失败（已忽略）: {exc}")
+            return None
 
     async def _fetch_northbound_realtime(self, quality: DataQuality) -> Optional[pd.DataFrame]:
         """获取北向资金分钟级实时数据。
@@ -393,11 +435,12 @@ class CapitalAnalysisNode:
         """板块资金流评分（概念 + 行业）。
 
         逻辑：
-        1. 概念板块按净流入排名，Top N 均值为概念分数
-        2. 行业板块同理
-        3. 加权合并
-        4. 主线板块加分（强度×持续性，上限 0.15）
-        5. 从归档回读多日序列，计算板块级 3d/5d 日均映射
+        1. 结构化指标由 `compute_flow_block` 统一产出（净额/gross/flow_ratio/
+           参与度/人均/背离/宽度），通道聚合项（融资融券/沪深股通等）剔除
+        2. 基础分双写：v2 = 剔通道 Top N 均值 + 资金宽度微调；v1 = 旧口径
+           （含通道、无宽度）。`GOT_NODE3_FLOW_SCORE_V1=1` 一键回滚 v1
+        3. 主线板块加分（强度×持续性，上限 0.15）
+        4. 从归档回读多日序列，计算板块级 3d/5d 日均映射
         """
         if data is None:
             return None
@@ -416,83 +459,27 @@ class CapitalAnalysisNode:
                         f"[Node 3] {_label} 数据陈旧: {_fresh['detail']}"
                     )
 
-        scores = []
-        weights = []
-        top_concepts = []
-        top_industries = []
-
-        # 概念板块评分
-        if concept_df is not None and not concept_df.empty:
-            net_col = _find_column(concept_df, ["净额", "净流"])
-            name_col = _find_column(concept_df, ["行业", "板块名称", "名称"])
-            if net_col and name_col:
-                concept_df = concept_df.copy()
-                concept_df[net_col] = pd.to_numeric(concept_df[net_col], errors="coerce")
-                concept_df = concept_df.dropna(subset=[net_col])
-
-                # Top N 净流入
-                top_n = concept_df.nlargest(_CONCEPT_TOP_N, net_col)
-                avg_net_flow = float(top_n[net_col].mean())
-                # 归一化：200 亿 → score 1.0（考虑深股通/融资融券等大资金板块）
-                concept_score = clip(avg_net_flow / 200.0, -1.0, 1.0)
-                scores.append(concept_score)
-                weights.append(_CONCEPT_WEIGHT)
-
-                top_concepts = [
-                    f"{row[name_col]}({row[net_col]:.1f}亿)"
-                    for _, row in top_n.head(5).iterrows()
-                ]
-
-        # 行业板块评分
-        if industry_df is not None and not industry_df.empty:
-            net_col = _find_column(industry_df, ["净额", "净流"])
-            name_col = _find_column(industry_df, ["行业", "板块名称", "名称"])
-            if net_col and name_col:
-                industry_df = industry_df.copy()
-                industry_df[net_col] = pd.to_numeric(industry_df[net_col], errors="coerce")
-                industry_df = industry_df.dropna(subset=[net_col])
-
-                top_n = industry_df.nlargest(_INDUSTRY_TOP_N, net_col)
-                avg_net_flow = float(top_n[net_col].mean())
-                # 归一化：100 亿 → score 1.0
-                industry_score = clip(avg_net_flow / 100.0, -1.0, 1.0)
-                scores.append(industry_score)
-                weights.append(_INDUSTRY_WEIGHT)
-
-                top_industries = [
-                    f"{row[name_col]}({row[net_col]:.1f}亿)"
-                    for _, row in top_n.head(3).iterrows()
-                ]
-
-        if not scores:
+        block = compute_flow_block(concept_df, industry_df)
+        if block is None:
             return None
 
-        # 加权合并
-        total_w = sum(weights)
-        final_score = sum(s * w / total_w for s, w in zip(scores, weights))
+        sector_flow_all: dict[str, float] = block["sector_flow_all"]
 
-        # 构建全量板块名→净流入(亿)映射（~300 概念 + ~41 行业），供下游评分使用
-        sector_flow_all: dict[str, float] = {}
-        for _df in [concept_df, industry_df]:
-            if _df is None or _df.empty:
-                continue
-            _net_col = _find_column(_df, ["净额", "净流"])
-            _name_col = _find_column(_df, ["行业", "板块名称", "名称"])
-            if not _net_col or not _name_col:
-                continue
-            for _, _row in _df.iterrows():
-                _name = str(_row[_name_col]).strip()
-                _amount = pd.to_numeric(_row[_net_col], errors="coerce")
-                if pd.isna(_amount):
-                    continue
-                # 同一板块在概念/行业中重复时取较大值
-                prev = sector_flow_all.get(_name, float("-inf"))
-                sector_flow_all[_name] = round(float(_amount), 2) if _amount > prev else prev
+        # 基础分版本选择：GOT_NODE3_FLOW_SCORE_V1=1 → 旧口径（含通道、无宽度）一键回滚；
+        # 单侧无数据导致所选版本为 None 时自动落到另一版（不静默丢整维）。
+        v1_mode = os.getenv("GOT_NODE3_FLOW_SCORE_V1", "0") == "1"
+        if not v1_mode and block["score_v2"] is None:
+            v1_mode = True
+        elif v1_mode and block["score_v1"] is None:
+            v1_mode = False
+        base_score = block["score_v1"] if v1_mode else block["score_v2"]
+        if base_score is None:
+            return None
+        score_basis = "v1_legacy" if v1_mode else "v2_channels_excluded_breadth"
 
         # === v2.1 多窗口扩展：从归档回读逐日序列 ===
         # Rollback 开关：DISABLE_NODE3_MULTIDAY=true 回退到单日模式
-        import os as _os
-        _multiday_disabled = _os.environ.get("DISABLE_NODE3_MULTIDAY", "").lower() == "true"
+        _multiday_disabled = os.environ.get("DISABLE_NODE3_MULTIDAY", "").lower() == "true"
 
         sector_flow_all_3d: dict[str, float] = {}
         sector_flow_all_5d: dict[str, float] = {}
@@ -510,8 +497,10 @@ class CapitalAnalysisNode:
                 archive_sector_series = {}
 
             if archive_sector_series:
-                # 板块级 3d/5d 日均映射
+                # 板块级 3d/5d 日均映射（通道聚合项不进下游板块排名）
                 for sector_name, series in archive_sector_series.items():
+                    if is_capital_channel(sector_name):
+                        continue
                     flows = [flow for _, flow in series]
                     if len(flows) >= 3:
                         sector_flow_all_3d[sector_name] = round(
@@ -573,13 +562,19 @@ class CapitalAnalysisNode:
                 # 强度 × 持续性，上限 0.15
                 mainline_bonus = clip(avg_pct * max_consistency * 0.02, 0, 0.15)
 
-        final_score = clip(final_score + mainline_bonus, -1.0, 1.0)
+        final_score = clip(base_score + mainline_bonus, -1.0, 1.0)
 
         return final_score, {
             "score": round(final_score, 4),
-            "top_concepts": top_concepts,
-            "top_industries": top_industries,
+            "score_basis": score_basis,
+            "score_v1": block["score_v1"],
+            "score_v2": block["score_v2"],
+            "top_concepts": block["top_concepts"],
+            "top_industries": block["top_industries"],
             "sector_flow_all": sector_flow_all,
+            "sector_flow_metrics": block["sector_flow_metrics"],
+            "market_flow": block["market_flow"],
+            "channels_excluded": block["channels_excluded"],
             "sector_flow_all_3d": sector_flow_all_3d,
             "sector_flow_all_5d": sector_flow_all_5d,
             "mainline_consistency_days": mainline_consistency_days_map,
@@ -621,7 +616,7 @@ class CapitalAnalysisNode:
         }
 
     # =================================================================
-    # LLM Reasoning
+    # 规则 Reasoning（零 LLM）
     # =================================================================
 
     
@@ -635,6 +630,94 @@ class CapitalAnalysisNode:
             sf = ctx.evidence.sector_flow
             concepts = "、".join(sf.get("top_concepts", [])[:3]) or "无"
             parts.append(f"板块资金流净流入：{concepts}。")
+            market_flow = sf.get("market_flow") or {}
+            breadth = market_flow.get("breadth")
+            if isinstance(breadth, (int, float)):
+                parts.append(f"市场资金宽度 {breadth:.0%}。")
+            metrics = sf.get("sector_flow_metrics") or {}
+            # 两向分开报：正向背离只在净流入板上才是「吸筹未涨」，
+            # 净流出板的 +div 只是「跌得多但流出较少」，属相对位置差而非流入信号。
+            absorb = sorted(
+                (
+                    (name, row["divergence"])
+                    for name, row in metrics.items()
+                    if isinstance(row, dict)
+                    and row.get("divergence") is not None
+                    and row["divergence"] > 0
+                    and (row.get("net") or 0) > 0
+                ),
+                key=lambda kv: -kv[1],
+            )[:2]
+            exodus = sorted(
+                (
+                    (name, row["divergence"])
+                    for name, row in metrics.items()
+                    if isinstance(row, dict)
+                    and row.get("divergence") is not None
+                    and row["divergence"] < 0
+                ),
+                key=lambda kv: kv[1],
+            )[:2]
+            if absorb:
+                parts.append(
+                    "资金强于价格(吸筹未涨): "
+                    + "、".join(f"{name}({value:+.2f})" for name, value in absorb) + "。"
+                )
+            if exodus:
+                parts.append(
+                    "价格强于资金(价涨资金撤): "
+                    + "、".join(f"{name}({value:+.2f})" for name, value in exodus) + "。"
+                )
+            # 资金类型总量（与板块方位正交）：杠杆盘 / 北向通道当日净进出
+            channels = market_flow.get("channels") or {}
+            margin_net = (channels.get("融资融券") or {}).get("net")
+            north_net = sum(
+                (channels.get(key) or {}).get("net") or 0.0
+                for key in ("沪股通", "深股通", "陆股通")
+            )
+            type_parts = []
+            if isinstance(margin_net, (int, float)):
+                type_parts.append(f"两融标的成交净额 {margin_net:+.0f}亿")
+            if north_net:
+                type_parts.append(f"北向通道 {north_net:+.0f}亿")
+            if type_parts:
+                parts.append("通道净额(全市场聚合): " + "、".join(type_parts) + "。")
+        # 位置轴（谁的钱）：位置层(date 收盘) 与 流量层(date 当日) 分行，禁止混算
+        position = ctx.evidence.position or {}
+        summary = position.get("summary") or {}
+        alignment = position.get("alignment") or {}
+        position_date = alignment.get("position_date") or "T-1"
+        board_iso = alignment.get("board_flow_date") or "当日"
+        flow_layer = alignment.get("flow_layer_date")
+        flow_iso = flow_layer or board_iso
+        lag = alignment.get("lag_trading_days")
+        flow_lag = alignment.get("flow_lag_trading_days")
+        leverage_total = summary.get("leverage_balance_total")
+        if isinstance(leverage_total, (int, float)):
+            top_rows = ((position.get("positions") or {}).get("leverage") or {}).get("top") or []
+            tops = "、".join(f"{r.get('name', '')}({r.get('balance', 0):.0f}亿)" for r in top_rows[:3])
+            parts.append(
+                f"杠杆位置({position_date} 收盘): 融资余额合计 {leverage_total:.0f}亿"
+                + (f"，集中 {tops}" if tops else "") + "。"
+            )
+        if isinstance(summary.get("leverage_net"), (int, float)):
+            parts.append(f"杠杆增量({position_date} 当日): {summary['leverage_net']:+.2f}亿。")
+        flow_parts = []
+        if isinstance(summary.get("institution_net"), (int, float)):
+            flow_parts.append(f"机构 {summary['institution_net']:+.2f}亿")
+        if isinstance(summary.get("hot_money_net"), (int, float)):
+            flow_parts.append(f"游资 {summary['hot_money_net']:+.2f}亿")
+        if isinstance(summary.get("block_trade_amount"), (int, float)) and summary["block_trade_amount"]:
+            flow_parts.append(f"大宗成交 {summary['block_trade_amount']:.2f}亿")
+        if flow_parts:
+            parts.append(f"资金类型({flow_iso}): " + "、".join(flow_parts) + "。")
+        if isinstance(lag, int) and lag > 0:
+            parts.append(f"杠杆层(两融 T+1)比板块流向({board_iso})滞后 {lag} 个交易日，两数不可相减。")
+        if isinstance(flow_lag, int) and flow_lag > 0:
+            parts.append(
+                f"机构/游资/大宗为 {flow_layer}（滞后 {flow_lag} 个交易日），"
+                f"与板块净额({board_iso})不同日，不可同日对读。"
+            )
         if ctx.evidence.northbound_realtime:
             nb = ctx.evidence.northbound_realtime
             parts.append(f"北向资金累计 {nb['cumulative_inflow']}亿。")
@@ -677,16 +760,6 @@ class CapitalAnalysisNode:
 # =============================================================================
 # 工具函数
 # =============================================================================
-
-def _find_column(df: pd.DataFrame, candidates: list[str]) -> Optional[str]:
-    """在 DataFrame 列名中模糊匹配。"""
-    for col in df.columns:
-        col_text = str(col)
-        for candidate in candidates:
-            if candidate in col_text:
-                return col
-    return None
-
 
 def _resolve_sector_flow_key(name: str, flow_map: dict[str, float]) -> Optional[str]:
     """板块名 → sector_flow_all 真实键：精确 → 别名变体 → 归一化（与 screener 同口径）。

@@ -51,6 +51,7 @@ from src.got.schemas import (
     CONTROLLED_FAMILIES,
 )
 from src.got import family_cluster
+from src.got.board_filter import CAPITAL_CHANNEL_TERMS
 from src.got.catalyst_config import (
     IMPACT_WEIGHT,
     EVIDENCE_TIER_MULTIPLIER,
@@ -204,14 +205,9 @@ REGIME_PINNED_EXEMPT_DAYS = 3
 class AggregatorNode:
     """Node 6: 分层 GOT 聚合（全局环境 → 板块 mini GOT → 组合决策）"""
 
-    # 资金流中的通道/杠杆聚合项（非真实板块），板块级错位比对一律排除，
-    # 防止"融资融券/深股通"这类通道资金被误当成板块资金参与家族错位归并。
-    # A6 阶段 2：_parse_sector_level_flows 仍供 _detect_family_capital_mismatch 使用，
-    # 本常量随之保留（§6.1 将 #8/#9 列为「删」但审计后发现新消费者，修正为保留）。
-    _CAPITAL_CHANNEL_TERMS = frozenset({
-        "融资融券", "深股通", "沪股通", "北向资金",
-        "陆股通", "融资余额", "融券余额", "两融",
-    })
+    # 资金流中的通道/杠杆聚合项（非真实板块）见 src/got/board_filter.CAPITAL_CHANNEL_TERMS
+    # （模块级常量，Node 3 结构指标与 Node 6 家族资金错位比对共用一份名单）。
+    # A6 阶段 2：_parse_sector_level_flows 仍供 _detect_family_capital_mismatch 使用。
 
     def __init__(self, use_mock: bool = True, got_runtime=None):
         self.use_mock = use_mock
@@ -675,6 +671,8 @@ class AggregatorNode:
             market_theme_shadow=market_theme_shadow_dict,
             market_theme=market_theme_ctx,
             conflict_summary_shadow=conflict_summary_shadow_dict,
+            # Node 3 位置轴消费视图（2026-11-25）：纯供数，零评分改动
+            capital_position=self._build_capital_position_context(capital),
         )
 
         # P2-b：主题观察提醒（trace-only；GOT_THEME_LEDGER=off 缺省不产出、不改任何字段）
@@ -2011,6 +2009,9 @@ class AggregatorNode:
             evidence_lines.append(f"- {ref.evidence_id} | {ref.kind} | {ref.locator} | {label}")
         _evidence_text = "\n".join(evidence_lines)
 
+        # ── 资金类型方位（GOT_NODE6_CAPITAL_POSITION_IN_PROMPT=1 才进 prompt；默认 0）──
+        capital_position_block = self._capital_position_prompt_block(capital)
+
         # ── C-P12 变体文案区块（只替换任务1 的 unknown 行与任务3 整块，其余两版共用）──
         if variant == "b":
             t1_unknown_line = (
@@ -2065,6 +2066,7 @@ class AggregatorNode:
 ## 资金流 3d 日均（单位：亿元，全量 {len(flow_3d)} 板块）
 {json.dumps(flow_3d, ensure_ascii=False, default=str)}
 
+{capital_position_block}
 ## 情绪全局基调
 {json.dumps(sentiment_global, ensure_ascii=False, default=str)}
 
@@ -5485,6 +5487,82 @@ class AggregatorNode:
     # 辅助方法
     # =========================================================================
 
+    # ── Node 3 位置轴 → Node 6 消费视图（2026-11-25）──
+    @staticmethod
+    def _build_capital_position_context(capital: Optional[CapitalContext]) -> Optional[dict]:
+        """把 Node 3 的 `evidence.position` 压成 Node 6 可直读的紧凑视图。
+
+        纯供数：不进 regime / 评分 / 仓位，只为让下游（Node 6 归档、Phase 2、
+        A6 prompt 可选块）不必回拆 position 的原始结构。位置层与流向层日期不同，
+        这里原样透出 `lag_trading_days`，避免调用方误把它们相减。
+        """
+        position = getattr(getattr(capital, "evidence", None), "position", None)
+        if not position:
+            return None
+        summary = position.get("summary") or {}
+        alignment = position.get("alignment") or {}
+        boards = position.get("boards") or {}
+        stocks = position.get("stocks") or {}
+
+        keep = ("type", "stocks", "leverage_net", "leverage_balance",
+                "institution_net", "hot_money_net", "block_trade_amount")
+
+        def _board_rows(bucket: str, limit: int) -> list[dict]:
+            rows = (boards.get(bucket) or {}).items()
+            return [
+                {"board": name, **{key: row.get(key) for key in keep}}
+                for name, row in list(rows)[:limit]
+            ]
+
+        def _stock_activity(item: tuple[str, dict]) -> float:
+            slot = item[1] or {}
+            total = 0.0
+            for key in ("leverage", "institution", "hot_money"):
+                value = (slot.get(key) or {}).get("net")
+                if value is not None:
+                    total += abs(value)
+            return total + abs((slot.get("block_trade") or {}).get("amount") or 0.0)
+
+        stock_rows = []
+        for code, slot in sorted(stocks.items(), key=_stock_activity, reverse=True)[:8]:
+            stock_rows.append({
+                "code": code,
+                "name": (slot or {}).get("name", ""),
+                "activity": round(_stock_activity((code, slot)), 4),
+                "leverage_net": ((slot or {}).get("leverage") or {}).get("net"),
+                "leverage_balance": ((slot or {}).get("leverage") or {}).get("balance"),
+                "institution_net": ((slot or {}).get("institution") or {}).get("net"),
+                "hot_money_net": ((slot or {}).get("hot_money") or {}).get("net"),
+                "block_trade": ((slot or {}).get("block_trade") or {}).get("amount"),
+            })
+
+        return {
+            "position_date": alignment.get("position_date"),
+            "board_flow_date": alignment.get("board_flow_date"),
+            "lag_trading_days": alignment.get("lag_trading_days"),
+            "summary": summary,
+            "boards_exclusive": _board_rows("exclusive", 8),
+            "boards_overlapping": _board_rows("overlapping", 5),
+            "stocks": stock_rows,
+            "coverage": position.get("coverage") or {},
+            "note": ("位置层(两融 T+1)与板块流向层不同日，禁止相减；"
+                     "boards_exclusive 可加总，boards_overlapping 会重复计数"),
+        }
+
+    def _capital_position_prompt_block(self, capital: Optional[CapitalContext]) -> str:
+        """A6 prompt 可选块（`GOT_NODE6_CAPITAL_POSITION_IN_PROMPT=1`，默认 0）。"""
+        if os.environ.get("GOT_NODE6_CAPITAL_POSITION_IN_PROMPT", "0") != "1":
+            return ""
+        context = self._build_capital_position_context(capital)
+        if not context or not context["boards_exclusive"]:
+            return ""
+        return (
+            f"\n## 资金类型方位（{context['position_date']} 收盘，行业板；可加总）\n"
+            + json.dumps(context["boards_exclusive"][:5], ensure_ascii=False, default=str)
+            + f"\n> 与上方「资金流 3d」不同层：这是按资金类型（杠杆/机构/游资/大宗）拆分的行业方位，"
+              f"日期 {context['position_date']}；与板块净额（{context['board_flow_date']}）不可相减。"
+        )
+
     @staticmethod
     def _parse_sector_level_flows(capital: CapitalContext) -> dict[str, float]:
         """解析板块级资金流（capital.sector_flow_all），排除通道/杠杆聚合项。
@@ -5504,7 +5582,7 @@ class AggregatorNode:
             if not isinstance(name, str) or not name:
                 continue
             clean = AggregatorNode._strip_generic_suffix(name)
-            if clean in AggregatorNode._CAPITAL_CHANNEL_TERMS:
+            if clean in CAPITAL_CHANNEL_TERMS:
                 continue
             try:
                 flows[name] = float(amount)

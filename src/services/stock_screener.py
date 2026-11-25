@@ -3185,22 +3185,28 @@ verdict 含义：
             return 1.0 - rank / (n - 1)
 
         # ── 维度2: 板块资金流 (0-50分) ──
-        # 从 sector_flow 解析板块名→净流入金额（亿）
-        sector_flow_map = self._parse_sector_flow(capital_ctx)
+        # 从 sector_flow 解析板块名→板块内排名值（flow_ratio 结构指标 / 净额 / top 列表）
+        sector_flow_map, source_label = self._parse_sector_flow_with_source(capital_ctx)
 
         if sector_flow_map:
             n_flows = len(sector_flow_map)
-            # 数据源标记：sector_flow_all（~300板块）vs top_concepts（~8板块）
-            source_label = "sector_flow_all" if n_flows > 10 else "top_concepts"
-            logger.info(
-                f"[资金面-板块] 数据源={source_label}, {n_flows} 个板块, "
-                f"范围 {min(sector_flow_map.values()):.1f}~{max(sector_flow_map.values()):.1f}亿"
-            )
-            if n_flows <= 10:
-                logger.warning(
-                    f"[资金面-板块] sector_flow_all 不可用，仅 {n_flows} 个板块参与排名，"
-                    f"百分位区分度不足（参考 Briere & Szafarz 2021: 窄截面排名退化）"
+            flow_values = list(sector_flow_map.values())
+            if source_label == "flow_ratio":
+                logger.info(
+                    f"[资金面-板块] 数据源=flow_ratio(净额/总额), {n_flows} 个板块, "
+                    f"范围 {min(flow_values):.2f}~{max(flow_values):.2f}"
                 )
+            else:
+                # 数据源标记：sector_flow_all（~300板块）vs top_concepts（~8板块）
+                logger.info(
+                    f"[资金面-板块] 数据源={source_label}, {n_flows} 个板块, "
+                    f"范围 {min(flow_values):.1f}~{max(flow_values):.1f}亿"
+                )
+                if n_flows <= 10:
+                    logger.warning(
+                        f"[资金面-板块] sector_flow_all 不可用，仅 {n_flows} 个板块参与排名，"
+                        f"百分位区分度不足（参考 Briere & Szafarz 2021: 窄截面排名退化）"
+                    )
         else:
             logger.warning("[资金面-板块] 无 sector_flow 数据")
 
@@ -3323,21 +3329,51 @@ verdict 含义：
         return top_pool
 
     @staticmethod
-    def _parse_sector_flow(capital_ctx: dict) -> Dict[str, float]:
-        """从 Node 3 的 sector_flow 解析板块名→净流入金额（亿）
+    def _sector_flow_ratio_map(capital_ctx: dict) -> Dict[str, float]:
+        """板块名 → flow_ratio（net / gross）。
 
-        优先使用全量映射 sector_flow_all（~300 概念 + ~41 行业），
-        回退到 top_concepts/top_industries（仅 top 5+3）。
+        `GOT_SCREENER_CAPITAL_RATIO=1`（缺省）且 Node 3 产出 >10 个板块的
+        `sector_flow_metrics` 时启用：板块内排名改用规模无关的强弱比，
+        取代绝对净额（大板块恒赢小板块的偏差）。其余情况返回 {}，
+        由调用方回退旧口径；`GOT_SCREENER_CAPITAL_RATIO=0` 一键回滚。
         """
+        import os
+        if os.getenv("GOT_SCREENER_CAPITAL_RATIO", "1") != "1":
+            return {}
+        sector_flow = (capital_ctx.get("evidence") or {}).get("sector_flow") or {}
+        metrics = sector_flow.get("sector_flow_metrics")
+        if not isinstance(metrics, dict):
+            return {}
+        ratio_map: Dict[str, float] = {}
+        for name, row in metrics.items():
+            if not isinstance(row, dict):
+                continue
+            try:
+                ratio_map[name] = float(row.get("flow_ratio"))
+            except (TypeError, ValueError):
+                continue
+        return ratio_map if len(ratio_map) > 10 else {}
+
+    @staticmethod
+    def _parse_sector_flow_with_source(capital_ctx: dict) -> Tuple[Dict[str, float], str]:
+        """解析板块名→板块内排名值，并返回数据源标签。
+
+        优先级：flow_ratio 结构指标（>10 板块）→ sector_flow_all 净额（>10 板块）
+        → top_concepts/top_industries 解析（仅 top 5+3）。
+        """
+        ratio_map = StockScreenerPipeline._sector_flow_ratio_map(capital_ctx)
+        if ratio_map:
+            return ratio_map, "flow_ratio"
+
         import re
         sector_flow = capital_ctx.get("evidence", {}).get("sector_flow")
         if not sector_flow:
-            return {}
+            return {}, ""
 
-        # 优先全量映射（Node 3 存储的 ~300 概念 + ~41 行业实时数据）
+        # 全量映射（Node 3 存储的 ~300 概念 + ~41 行业实时数据）
         all_map = sector_flow.get("sector_flow_all")
         if all_map and isinstance(all_map, dict) and len(all_map) > 10:
-            return all_map
+            return all_map, "sector_flow_all"
 
         # 回退：从 top_concepts/top_industries 字符串解析
         result = {}
@@ -3354,7 +3390,12 @@ verdict 含义：
                     # 同一板块可能在 concepts 和 industries 都出现，取最大值
                     result[board_name] = max(result.get(board_name, 0), amount)
 
-        return result
+        return result, "top_concepts"
+
+    @staticmethod
+    def _parse_sector_flow(capital_ctx: dict) -> Dict[str, float]:
+        """从 Node 3 的 sector_flow 解析板块名→板块内排名值（不含数据源标签）。"""
+        return StockScreenerPipeline._parse_sector_flow_with_source(capital_ctx)[0]
 
     def _get_all_sector_names(self, sector_context: dict) -> set:
         """构建完整板块名集合（TDX_BOARD_REGISTRY + sector.json 动态板块）
