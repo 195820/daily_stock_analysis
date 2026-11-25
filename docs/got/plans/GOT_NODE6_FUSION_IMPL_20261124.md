@@ -15,7 +15,9 @@
 > A6 增量 top5 −0.13pp；维持 v2、不启动 F1、不切生产。详见
 > [`GOT_NODE6_FUSION_REPORT_20261125.md`](GOT_NODE6_FUSION_REPORT_20261125.md)。
 > Node 3 新版 `flow_ratio/divergence/market_flow/position` 已接线；当前归档为更新前
-> 产物，这些字段覆盖为 0，需下一次完整 GOT 运行后重估。
+> 产物，这些字段覆盖为 0。**2026-11-25 用户已停止 LLM 供给，v3 前不再跑 v2 GOT**：
+> 不靠重跑 GOT 回填历史；历史实时资金字段无法无前视反演。真实新快照对 K30 的
+> 名称映射冒烟仅 flow 7/30、position 3/30，覆盖率需另立数据源/映射工作。
 
 ---
 

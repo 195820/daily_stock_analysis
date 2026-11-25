@@ -152,7 +152,7 @@
 | [plans/GOT_NODE6_V3_DIRECT_SWITCH_THRESHOLDS_20261123.json](got/plans/GOT_NODE6_V3_DIRECT_SWITCH_THRESHOLDS_20261123.json) | 机读阈值（胜率 55%、h5 CI 下界>0、h10 均值≥0、3 块一致性、回撤 gap≤2pp、成本>0、tie<50%、effective_days≥6） |
 | [plans/GOT_NODE6_V3_DIRECT_SWITCH_REPORT_20261123.md](got/plans/GOT_NODE6_V3_DIRECT_SWITCH_REPORT_20261123.md) | 直接切换执行报告：`hold`；A6 36 日回放（35 ok+1 `S1_empty`）、G/R/组合/N/否决/归属读数与失败指标；下一轮只允许评分聚合或 Node 2 召回 |
 | [plans/GOT_NODE6_FUSION_IMPL_20261124.md](got/plans/GOT_NODE6_FUSION_IMPL_20261124.md) | **融合评分实施计划（2026-11-24，Batch 1/2 已实施）**：A6 只做跨 node 比对/语义提取，`a6_strength` 不入主模型；确定性融合层 F0 零训练 rank 复合 → F1 约束 Ridge → F2 后置；66 日/1,816 行面板；F0 pilot 未过闸，维持 v2；Node 3 新字段已接线、当前归档覆盖 0 |
-| [plans/GOT_NODE6_FUSION_REPORT_20261125.md](got/plans/GOT_NODE6_FUSION_REPORT_20261125.md) | **F0 pilot 报告（2026-11-25）**：RankIC −0.111 CI [−0.269,+0.031]、top5 −0.41%、A6 增量 −0.13pp、PBO 0.729；T 组样本内反向、C 稀疏但方向正、A6 覆盖 24.6%；不启动 F1/不切生产；下一步等完整 GOT 落 Node 3 新字段后重估 |
+| [plans/GOT_NODE6_FUSION_REPORT_20261125.md](got/plans/GOT_NODE6_FUSION_REPORT_20261125.md) | **F0 pilot 报告（2026-11-25）**：RankIC −0.111 CI [−0.269,+0.031]、top5 −0.41%、A6 增量 −0.13pp、PBO 0.729；T 组样本内反向、C 稀疏但方向正、A6 覆盖 24.6%；不启动 F1/不切生产；用户已停 LLM、v3 前不跑 v2 GOT；新快照对 K30 映射仅 flow 7/30、position 3/30，覆盖率需另立数据源/映射，F1 继续 stop |
 
 > ℹ️ **MEG / FTS / FXG 三道买入侧闸门无独立计划文档**（判据在 [verification.md](got/verification.md)，设计与回测在 `plans/加速末期识别缺陷分析_20261008.md` §七）。新计划一律写入 `docs/got/plans/`，**仓库根目录不留 PLAN 稿**（见 [AGENTS.md](AGENTS.md) 文档治理条款）。
 
