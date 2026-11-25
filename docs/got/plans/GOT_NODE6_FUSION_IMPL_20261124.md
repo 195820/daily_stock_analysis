@@ -8,6 +8,14 @@
 > 锚点：`b08b060`（直接切换 hold 报告）+ 当前工作区 Node 6 v3 / A6 回放 / 归档。
 > 结论先行：**当前数据量只能做“零训练固定权重 rank 复合”的 pilot，不能训练 GBDT；
 > 先建面板、做增量 ablation，再决定是否值得进入 F1 线性模型；本轮不切生产。**
+>
+> **实施状态（2026-11-25）**：Batch 1/2 已落地——`fusion_features.py` / `fusion.py` /
+> `fusion_labels.py` + 面板/评估脚本；面板 66 日 / 1,816 行 / A6 36 日，h5 标签覆盖
+> 90.9%。F0 pilot **未过闸**：RankIC −0.111（CI 跨 0）、top5 超额 −0.41%、
+> A6 增量 top5 −0.13pp；维持 v2、不启动 F1、不切生产。详见
+> [`GOT_NODE6_FUSION_REPORT_20261125.md`](GOT_NODE6_FUSION_REPORT_20261125.md)。
+> Node 3 新版 `flow_ratio/divergence/market_flow/position` 已接线；当前归档为更新前
+> 产物，这些字段覆盖为 0，需下一次完整 GOT 运行后重估。
 
 ---
 
@@ -463,13 +471,13 @@ W2 只能覆盖可从 OHLCV 重建的因子，不含 Node 3/4/5，不能冒充�
 
 | 批次 | 内容 | 预计 | 出口 |
 |---|---|---:|---|
-| Batch 0 | 面板 schema、模型卡 schema、预注册骨架 | 0.5d | schema 冻结 |
-| Batch 1 | `build_node6_fusion_dataset.py` + 测试 | 1.5d | 69 日面板 |
-| Batch 2 | F0 固定权重 + 回测/ablation | 1d | F0 报告（pilot） |
-| Batch 3 | W1 A6 补齐 + 面板刷新 | 0.5d + calls | 69 A6 日 |
-| Batch 4 | F1 可行性评估；未达标则 stop | 0.5d | 是否启动 F1 |
-| Batch 5 | 预注册冻结 + 正式判定（仅数据达标） | 1d | switch/hold |
-| Batch 6 | 接线/文档/测试（仅 switch） | 1d | 默认切换或保持 |
+| Batch 0 | 面板 schema、模型卡 schema、预注册骨架 | 0.5d | schema 冻结（本轮代码内 schema 已落；独立预注册未冻结） |
+| Batch 1 | `build_node6_fusion_dataset.py` + 测试 | 1.5d | **已完成**：66 有效日 / 1,816 行面板 |
+| Batch 2 | F0 固定权重 + 回测/ablation | 1d | **已完成 → pilot 未过闸**（RankIC −0.111） |
+| Batch 3 | W1 A6 补齐 + 面板刷新 | 0.5d + calls | 未启动（F0 未过闸，先等 Node 3 新数据） |
+| Batch 4 | F1 可行性评估；未达标则 stop | 0.5d | **stop**（66 node 日 / 36 A6 日，未达 120/60） |
+| Batch 5 | 预注册冻结 + 正式判定（仅数据达标） | 1d | 未启动 |
+| Batch 6 | 接线/文档/测试（仅 switch） | 1d | 未启动（本轮只做离线模型） |
 
 关键路径：Batch 1 → 2 → 3。F1/F2 不阻塞 F0 pilot。
 
@@ -548,7 +556,7 @@ PY="/d/ProgramData/miniconda3/envs/daily_stock_analysis/python.exe"
 | 回测/ablation | `data/_replay/node6_fusion/f0_audit.json` |
 | F1 模型卡（若启动） | `data/_replay/node6_fusion/fusion_v1.json` |
 | 预注册 | `docs/got/plans/GOT_NODE6_FUSION_PREREGISTRATION_20261124.md` |
-| 报告 | `docs/got/plans/GOT_NODE6_FUSION_REPORT_20261124.md` |
+| 报告 | `docs/got/plans/GOT_NODE6_FUSION_REPORT_20261125.md` |
 
 ---
 
