@@ -237,6 +237,25 @@ $$
 - 下一步：停调板块上下文；要么接受 EW，要么另立预注册重构个股头部（标签/特征/排序损失），**不接生产**。
 - 报告：`GOT_V5_RETEST_DIAGNOSTICS_20261202.md`。
 
+---
+
+## 12. v5.1 多周期扫描（2026-12-02）
+
+> 预注册 [`docs/got/plans/GOT_V5_1_HORIZON_SCAN_PREREGISTRATION.md`](docs/got/plans/GOT_V5_1_HORIZON_SCAN_PREREGISTRATION.md)；报告 [`GOT_V5_1_HORIZON_SCAN_REPORT.md`](docs/got/plans/GOT_V5_1_HORIZON_SCAN_REPORT.md)；脚本 `scripts/audit_v5_1_horizon_scan.py`；资金流 `scripts/collect_daily_stock_flow.py`。
+
+| 项 | 读数 |
+| :--- | :--- |
+| 网格 | H∈{5,10,15,20} × F0(7 列旧基线)/F1(9 列纠偏) × L_rank(主)/L_vol_clip(对照) × {1e8,2e8}；24 runs；2,570,679 base rows；6 折 embargo=H |
+| Gate1 | **0/24 通过；路径 `no-go`**；F1 L_rank 8/8 的 D10 CI_low<0；Top50/100 Sharpe 胜 2–5/6、MDD 胜 1–4/6，无一组合同时达标 |
+| RankIC | F0 L_rank **0.0610–0.0878**；F1 L_rank **0.0526–0.0731**（同 H/门槛全部低于 F0）；L_vol_clip **0.0196–0.0282** |
+| 头部 | D10 均值 95% CI 下界**全 <0**；D10 排名 2–10；主标签 D1 无显著负尾；F0 L_vol_clip H10/15 D1 CI<0 仅为对照尾部（非 Path B） |
+| 判断 | 拉长 H 提高全截面排序，但没有转化为 Top50/100 扣费后头部；F1 纠偏没有改善；纯日频 OHLCV 停止 |
+
+- **口径偏离（已登记，未重跑）**：标签/NAV 用缓存日历 T+1→T+H，非预注册「个股自身第 H 根 bar/停牌顺延」；缓存为 5,225×581 全网格（零 bar 3、mask 4），标签与组合彼此一致，少数停牌/零 bar 受影响；`no-go` 不依赖停牌顺延假设（[推断]）。
+- **F0=7 列，不是 47 列**：47 列是板块面板 `x`；F0 沿用 Stage 1 M0 的 7 列；F2 未运行。
+- **资金流仅落盘**：2026-12-02 首份 5,218 行、net_flow 100% 非空；当前 1 日，未参与本次扫描/门禁；连续 10 日零失败、攒满 60 日后另立正交因子回测。
+- **下一步**：不接线生产；接受 EW/流动性过滤池为底仓；纯日频 OHLCV 停止；资金流/财务/预期修正另立预注册；Node 7/LLM 负面事件排雷。若转「宽基底仓 + 排雷」，需另立预注册。
+
 
 
 

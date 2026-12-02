@@ -1315,18 +1315,19 @@ def render_report(out_dir: Path, report_path: Path) -> None:
         lines.append(f"| {h} | {cov.get('n_codes')} | {cov.get('n_base_rows')} | {len(payloads[h].get('runs') or [])} |")
     lines.append("")
 
-    lines.append("## 各运行结果（Gate 候选：F1 × L_rank）")
+    lines.append("## 各运行结果（F1 L_rank 为 Gate；F0/L_vol_clip 为对照）")
     lines.append("")
-    lines.append("| H | 特征 | 标签 | 流动性 | 池行 | RankIC | ICIR | 正折 | D10 CI_low | D10 排名 | Top50 胜 | Top100 胜 | Gate |")
-    lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    lines.append("| H | 特征 | 标签 | 流动性 | 池行 | RankIC | ICIR | 正折 | D10 CI_low | D10 排名 | Top50 胜 | Top100 胜 | MDD50 | MDD100 | Gate |")
+    lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
     for h in sorted(payloads):
         for run in payloads[h].get("runs") or []:
             ic = run.get("ic") or {}
             bt = (run.get("bootstrap") or {}).get("D10") or {}
             gate = run.get("gate") or {}
             sw = gate.get("sharpe_win_folds") or {}
+            mf = gate.get("mdd_not_worse_folds") or {}
             lines.append(
-                "| {h} | {f} | {l} | {liq} | {n} | {ic} | {icir} | {pos} | {ci} | {rank} | {w50} | {w100} | {g} |".format(
+                "| {h} | {f} | {l} | {liq} | {n} | {ic} | {icir} | {pos} | {ci} | {rank} | {w50} | {w100} | {m50} | {m100} | {g} |".format(
                     h=h,
                     f=run.get("features"),
                     l=run.get("label"),
@@ -1339,8 +1340,54 @@ def render_report(out_dir: Path, report_path: Path) -> None:
                     rank=(run.get("deciles") or {}).get("d10_rank_desc"),
                     w50=sw.get("K50"),
                     w100=sw.get("K100"),
+                    m50=mf.get("K50"),
+                    m100=mf.get("K100"),
                     g="PASS" if gate.get("passed") else ("INSUFFICIENT" if not gate.get("sufficient") else "FAIL"),
                 )
+            )
+    lines.append("")
+
+    # 十分位（F1 × L_rank）
+    lines.append("## 十分位（F1 × L_rank，年化 `r_ex`，%）")
+    lines.append("")
+    lines.append("| H | 流动性 | " + " | ".join(f"D{i}" for i in range(1, 11)) + " | D10 排名 | 桶序 Spearman |")
+    lines.append("| --- | --- | " + " | ".join(["---"] * 10) + " | --- | --- |")
+    for h in sorted(payloads):
+        for run in payloads[h].get("runs") or []:
+            if run.get("features") != "F1" or run.get("label") != LABEL_RANK:
+                continue
+            dec = run.get("deciles") or {}
+            by = {b.get("bucket"): b for b in (dec.get("buckets") or [])}
+            cells: list[str] = []
+            for i in range(1, 11):
+                ann = (by.get(f"D{i}") or {}).get("ann")
+                cells.append("—" if ann is None else f"{_fmt(float(ann) * 100.0, 2)}%")
+            lines.append(
+                f"| {h} | {run.get('liq')} | " + " | ".join(cells)
+                + f" | {dec.get('d10_rank_desc')} | {_fmt(dec.get('decile_spearman'))} |"
+            )
+    lines.append("")
+
+    # D1/D10 尾部（全部运行）
+    lines.append("## D1 / D10 尾部（全部运行，单期 H 日均值，%）")
+    lines.append("")
+    lines.append("| H | 特征 | 标签 | 流动性 | D1 均值 | D1 CI_high | D10 均值 | D10 CI_low | D10 排名 | Gate |")
+    lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    for h in sorted(payloads):
+        for run in payloads[h].get("runs") or []:
+            bt = run.get("bootstrap") or {}
+            d1 = bt.get("D1") or {}
+            d10 = bt.get("D10") or {}
+            gate = run.get("gate") or {}
+
+            def _p(v: Any) -> str:
+                return "—" if v is None else f"{_fmt(float(v) * 100.0, 3)}%"
+
+            lines.append(
+                f"| {h} | {run.get('features')} | {run.get('label')} | {run.get('liq')} | "
+                f"{_p(d1.get('mean'))} | {_p(d1.get('ci_high'))} | {_p(d10.get('mean'))} | "
+                f"{_p(d10.get('ci_low'))} | {(run.get('deciles') or {}).get('d10_rank_desc')} | "
+                f"{'PASS' if gate.get('passed') else ('INSUFFICIENT' if not gate.get('sufficient') else 'FAIL')} |"
             )
     lines.append("")
 
@@ -1388,8 +1435,64 @@ def render_report(out_dir: Path, report_path: Path) -> None:
     if path == "B":
         lines.append("")
         lines.append("D1 尾部显著为负的运行：" + "、".join(f"H={h}:{rid}" for h, rid in d1_neg))
+    main_d1_neg: list[tuple[int, str]] = []
+    ctrl_d1_neg: list[tuple[int, str, str, str]] = []
+    main_ic: list[float] = []
+    for h in sorted(payloads):
+        for run in payloads[h].get("runs") or []:
+            d1 = ((run.get("bootstrap") or {}).get("D1") or {}).get("ci_high")
+            is_main = run.get("features") == "F1" and run.get("label") == LABEL_RANK
+            if d1 is not None and float(d1) < 0:
+                if is_main:
+                    main_d1_neg.append((h, str(run.get("liq"))))
+                else:
+                    ctrl_d1_neg.append((h, str(run.get("features")), str(run.get("label")), str(run.get("liq"))))
+            if is_main:
+                m = (run.get("ic") or {}).get("mean")
+                if m is not None:
+                    main_ic.append(float(m))
+    lines.append("")
+    lines.append("### 裁决依据")
+    lines.append("")
+    lines.append("- Gate 1 的 D10 显著性：本次所有运行的 D10 均值 95% CI 下界均 <0（见上表）；D10 无法稳定高于 EW。")
+    if main_d1_neg:
+        lines.append("- 主标签 F1 L_rank 的 D1 尾部：" + "、".join(f"H={h}/{liq}" for h, liq in main_d1_neg) + " 出现 CI 上界 <0。")
+    else:
+        lines.append("- 主标签 F1 L_rank 的 D1 尾部：所有 H/流动性 CI 上界均 >0，无显著负尾。")
+    if ctrl_d1_neg:
+        lines.append(
+            "- 对照尾部：" + "、".join(f"H={h}/{f}/{l}/{liq}" for h, f, l, liq in ctrl_d1_neg)
+            + " 的 D1 CI 上界 <0；这是 F0/L_vol_clip 对照，不是冻结 Gate 的 Path B 触发（Path B 只按 F1 L_rank）；若要转「宽基底仓 + 排雷」，需另立预注册。"
+        )
+    if main_ic:
+        lines.append(
+            f"- F1 L_rank 的日均 RankIC 范围 {_fmt(min(main_ic))}–{_fmt(max(main_ic))}，均 ≥0.015，故不触发 Path C（全线扁平）；"
+            "IC 正但没有转化为 Top50/100 头部，属 no-go。"
+        )
+    lines.append("- 下一步：不接线生产；接受 EW/流动性过滤池为底仓；纯日频 OHLCV 停止；资金流 60 日后另立正交因子预注册；Node 7/LLM 负面事件排雷。")
     lines.append("")
 
+    lines.append("## 口径偏离与并行数据")
+    lines.append("")
+    lines.append(
+        "1. **标签/组合日历 vs 个股自身第 H 根 bar（预注册偏离）**：预注册 §2/§6.4 写「个股自身交易日序列，停牌顺延」；"
+        "实现按缓存日历网格 T+1→T+H 同时构造标签与 NAV。缓存是 5,225×581 全网格（每票 581 bar，meta 记录零 bar 3、mask 4 只），"
+        "停牌/零 bar 股在 T+H 无有效价时标签缺失、NAV 用最后收盘 carry；因此标签与组合彼此一致，但与「停牌顺延到下一根个股 bar」不同。"
+        "未重跑；受影响股票数很小，且 24/24 Gate 失败、D10 CI<0，本报告以日历口径为准，no-go 不依赖停牌顺延假设（[推断]，未重跑验证）。"
+    )
+    lines.append(
+        "2. **F0=7 列，不是 47 列**：计划文本的 47 列是板块面板 `x`；现行 Stage 1 M0 个股基线是 7 列，F0 按 7 列冻结；F1=9 列；"
+        "F2=F1+5 列板块上下文，本次未运行。"
+    )
+    lines.append(
+        "3. **资金流仅落盘，未参与本次扫描/门禁**：`scripts/collect_daily_stock_flow.py` + 15:35 cron/Task Scheduler；"
+        "2026-12-02 首份 5,218 行、net_flow 100% 非空；当前仅 1 个交易日，计划连续 10 日零失败、攒满 60 日后再另立正交因子回测。"
+    )
+    lines.append(
+        "4. **上市满 60 日**：用缓存内 bar 数 ≥60 代理，不是真实上市天数；缓存起点 2024-06-18，样本前 60 日会多剔 2024 前上市股；"
+        "测试从 D[120:] 起，头部影响有限。"
+    )
+    lines.append("")
     lines.append("## 已知限制")
     lines.append("")
     lines.append("1. H 日重叠前向收益，逐日序列存在 H−1 重叠；ICIR 与 bootstrap 用 block≥H 缓解，非独立样本。")
@@ -1399,9 +1502,56 @@ def render_report(out_dir: Path, report_path: Path) -> None:
     lines.append("5. r_ex 用同日全池等权均值去 Beta，仍残留行业/风格暴露；F2 只做软上下文，不做中性化。")
     lines.append("6. 6 折逐折结果不统计独立；Gate 的 4/6 是稳健性门槛，不是显著性证明。")
     lines.append("7. 不含 2026-11-09 之后样本、盘中数据、龙虎榜、北向、财务数据。")
-    lines.append("8. 标签与组合按日历 T+1→T+H 偏移、缺失收盘 carry；停牌场景与「个股自身第 H 根 bar」存在差异。")
+    lines.append("8. 标签/组合口径偏离见「口径偏离与并行数据」#1；F0=7、资金流仅落盘等见同节。")
     lines.append("")
 
+    f0_ic: list[float] = []
+    f1_ic: list[float] = []
+    lv_ic: list[float] = []
+    f1_runs = 0
+    d10_neg = 0
+    n_runs = 0
+    n_pass = 0
+    for h in sorted(payloads):
+        for run in payloads[h].get("runs") or []:
+            n_runs += 1
+            gate = run.get("gate") or {}
+            if gate.get("passed"):
+                n_pass += 1
+            m = (run.get("ic") or {}).get("mean")
+            if m is not None:
+                if run.get("label") == LABEL_RANK and run.get("features") == "F0":
+                    f0_ic.append(float(m))
+                elif run.get("label") == LABEL_RANK and run.get("features") == "F1":
+                    f1_ic.append(float(m))
+                elif run.get("label") == LABEL_VOL:
+                    lv_ic.append(float(m))
+            if run.get("features") == "F1" and run.get("label") == LABEL_RANK:
+                f1_runs += 1
+                lo = ((run.get("bootstrap") or {}).get("D10") or {}).get("ci_low")
+                if lo is not None and float(lo) < 0:
+                    d10_neg += 1
+
+    def _rng(vals: list[float]) -> str:
+        return "—" if not vals else f"{_fmt(min(vals))}–{_fmt(max(vals))}"
+
+    lines.append("## 结论")
+    lines.append("")
+    lines.append(
+        f"- Gate 1：{n_pass}/{n_runs} 通过；F1 L_rank {d10_neg}/{f1_runs} 的 D10 CI_low<0；"
+        "Top50/100 Sharpe 与 MDD 胜折无法同时 ≥4/6；路径 `no-go`。"
+    )
+    lines.append(
+        f"- 周期与特征：F0 L_rank RankIC {_rng(f0_ic)}；F1 L_rank {_rng(f1_ic)}，同 H/门槛下 F1 全部低于 F0；"
+        f"L_vol_clip {_rng(lv_ic)}。拉长 H 提高全截面排序，但没有转化为可交易头部。"
+    )
+    lines.append(
+        "- 头部：D10 均值 95% CI 下界全 <0；D10 排名 2–10；主标签 D1 无显著负尾；"
+        "F0 L_vol_clip 在 H=10/15 的 D1 CI<0 仅为对照尾部（不是冻结 Gate 的 Path B）。"
+    )
+    lines.append("- 判断：纯日频 OHLCV 在 5–20 日窗口有全局排序信息，但 Top50/100 头部/扣费后不可交易；F1 纠偏没有改善。")
+    lines.append("- 行动：不接线生产；接受 EW/流动性过滤池为底仓；纯日频 OHLCV 停止；资金流 60 日后另立正交因子预注册；Node 7/LLM 负面事件排雷。")
+    lines.append("")
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
