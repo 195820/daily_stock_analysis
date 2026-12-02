@@ -1552,6 +1552,68 @@ def render_report(out_dir: Path, report_path: Path) -> None:
     lines.append("- 判断：纯日频 OHLCV 在 5–20 日窗口有全局排序信息，但 Top50/100 头部/扣费后不可交易；F1 纠偏没有改善。")
     lines.append("- 行动：不接线生产；接受 EW/流动性过滤池为底仓；纯日频 OHLCV 停止；资金流 60 日后另立正交因子预注册；Node 7/LLM 负面事件排雷。")
     lines.append("")
+
+    # H=5 复核
+    lines.append("## H=5 短周期复核与 OHLCV 归档（2026-12-02）")
+    lines.append("")
+    h5runs: dict[str, dict] = {}
+    for run in (payloads.get(5) or {}).get("runs") or []:
+        if run.get("label") == LABEL_RANK and run.get("liq") == "1e8" and run.get("features") in ("F0", "F1"):
+            h5runs[str(run.get("features"))] = run
+    lines.append("### D1–D10 算术超额均值（单期 5 日，%）")
+    lines.append("")
+    lines.append("| 组 | " + " | ".join(f"D{i}" for i in range(1, 11)) + " | D10 排名 | D10 毛年化 | 成本/毛 | D10 净 |")
+    lines.append("| --- | " + " | ".join(["---"] * 10) + " | --- | --- | --- | --- |")
+    cost = 0.002 * 252.0 / 5.0
+    for feat in ("F0", "F1"):
+        run = h5runs.get(feat)
+        if not run:
+            continue
+        dec = run.get("deciles") or {}
+        by = {b.get("bucket"): b for b in (dec.get("buckets") or [])}
+        cells = []
+        for i in range(1, 11):
+            v = (by.get(f"D{i}") or {}).get("mean_r_ex")
+            cells.append("—" if v is None else f"{float(v) * 100.0:.3f}%")
+        d10 = (by.get("D10") or {}).get("ann")
+        if d10 is None:
+            tail = f" | {dec.get('d10_rank_desc')} | — | — | — |"
+        else:
+            ratio = (cost / float(d10) * 100.0) if float(d10) > 0 else None
+            net = (float(d10) - cost) * 100.0
+            tail = f" | {dec.get('d10_rank_desc')} | {float(d10) * 100.0:.2f}% | " + ("—" if ratio is None else f"{ratio:.1f}%") + f" | {net:.2f}% |"
+        lines.append(f"| {feat} H5/1e8 | " + " | ".join(cells) + tail)
+    lines.append("")
+    lines.append("### 组合层（H-tranche 扣费后）")
+    lines.append("")
+    lines.append("| 组 | Top50 胜 | Top100 胜 | MDD50 胜 | MDD100 胜 | K50 年化 | K100 年化 | EW 年化 | K100 超额 | K100 MDD | EW MDD |")
+    lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    for feat in ("F0", "F1"):
+        run = h5runs.get(feat)
+        if not run:
+            continue
+        gate = run.get("gate") or {}
+        sw = gate.get("sharpe_win_folds") or {}
+        mf = gate.get("mdd_not_worse_folds") or {}
+        pf = run.get("portfolio") or {}
+        k50 = pf.get("K50") or {}
+        k100 = pf.get("K100") or {}
+        ew = pf.get("EW") or {}
+        ex = (float(k100.get("ann_mean")) - float(ew.get("ann_mean"))) * 100.0
+        lines.append(
+            f"| {feat} H5/1e8 | {sw.get('K50')} | {sw.get('K100')} | {mf.get('K50')} | {mf.get('K100')} | "
+            f"{float(k50.get('ann_mean')) * 100.0:.2f}% | {float(k100.get('ann_mean')) * 100.0:.2f}% | "
+            f"{float(ew.get('ann_mean')) * 100.0:.2f}% | {ex:+.2f}pp | "
+            f"{float(k100.get('mdd_mean')) * 100.0:.2f}% | {float(ew.get('mdd_mean')) * 100.0:.2f}% |"
+        )
+    lines.append("")
+    lines.append("**判定**")
+    lines.append("")
+    lines.append("- **F0 H5/1e8 不是 5/6**：Top50 3/6、Top100 4/6、MDD 3/6；K100 扣费年化 5.57% vs EW 3.46%（+2.1pp），但 MDD -11.5% vs -11.2%；D10 毛 4.22% < 成本 10.08%（成本/毛 239%），D10 净 -5.86%。")
+    lines.append("- **全场唯一 Sharpe 5/6 是 F1 H5/1e8，不是 F0**：Top50/100 均 5/6、MDD 2/6；K100 3.66% vs EW 3.46%（+0.20pp），K50 2.52% < EW；MDD -13.0% vs -11.2%。")
+    lines.append("- **右偏/防御性，不是薄 Alpha**：F0/F1 的 D2（+0.113%/+0.088%）均高于 D10（+0.084%/+0.019%）；D10 CI 跨 0；D10 毛 < 成本（F1 成本/毛 1029%、净 -9.10%）；F1 的 5/6 胜折由 fold1/fold6 EW 大幅亏损时少亏、fold2 跟涨贡献，fold5 模型 -2.56 vs EW -0.77 明显更差；MDD 是额外失败，不是唯一门槛。")
+    lines.append("- **OHLCV 线归档（2026-12-02）**：不再迭代纯日频 OHLCV；不接线；后续只做新数据源/新标签/新目标（另立预注册）；资金流 60 日后另立正交因子回测；Node 7/LLM 负面事件排雷。")
+    lines.append("")
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
