@@ -1,0 +1,8 @@
+# GOT v5 Stage 2 — daily A-share stock capital-flow snapshot (THS batch, ~13s / ~5,200 rows).
+# Output: <repo>/data/capital/stock_flow_daily/YYYY-MM-DD.csv (+ .meta.json, _failures/ on error).
+# The collector itself exits 0 on non-trading days (holidays included), so a plain
+# Monday-Friday cron is safe. Replace /path/to/daily_stock_analysis and the conda
+# python path below, then append the line to `crontab -e`.
+#
+# Linux cron line (15:35 on weekdays, after the 15:00 close settles):
+35 15 * * 1-5 cd /path/to/daily_stock_analysis && mkdir -p data/capital/logs && /opt/conda/envs/daily_stock_analysis/bin/python scripts/collect_daily_stock_flow.py >> data/capital/logs/collect.log 2>&1
