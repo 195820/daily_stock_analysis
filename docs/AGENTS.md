@@ -14,6 +14,7 @@
 - 未经明确确认，不执行 `git commit`、`git tag`、`git push`。
 - commit message 使用英文，不添加 `Co-Authored-By`。
 - 不写死密钥、账号、路径、模型名、端口或环境差异逻辑。
+- `.env` 中的任何 API key 仅限应用运行时读取；AI agent / 临时脚本禁止直接读取或借用（含 `export OPENAI_API_KEY=...` 覆盖）发起 LLM/embedding 调用。离线审计需要模型时必须由用户显式授权（如 `--allow-llm` / `GOT_AUDIT_ALLOW_LLM=1`），不得用 `.env` key 自行绕过。
 - 优先复用现有模块、配置入口、脚本和测试，不新增平行实现。
 - 默认稳定性优先于“顺手优化”；非当前任务直接需要的重构、抽象和基础设施迁移一律克制。
 - 新增配置项时，必须同步更新 `.env.example` 和相关文档。

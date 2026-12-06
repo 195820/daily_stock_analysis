@@ -152,6 +152,86 @@ def parse_env_bool(value: Optional[str], default: bool = False) -> bool:
     return normalized not in _FALSEY_ENV_VALUES
 
 
+EMBEDDING_ONLY_KEY_ENV = "GLUE_EMBEDDING_API_KEY"
+
+
+def _embedding_only_keys() -> set[str]:
+    """`GLUE_EMBEDDING_API_KEY` 只允许用于 embedding，不得作为 LLM chat 凭证。"""
+    raw = os.getenv(EMBEDDING_ONLY_KEY_ENV, "")
+    return {k.strip() for k in raw.split(",") if k.strip()}
+
+
+def _drop_embedding_only_keys(keys: List[str], *, where: str) -> List[str]:
+    blocked = _embedding_only_keys()
+    if not blocked:
+        return keys
+    kept = [k for k in keys if k not in blocked]
+    if len(kept) != len(keys):
+        logger.error(
+            "[config] %s 含 GLUE_EMBEDDING_API_KEY（embedding 专用），已拒绝用于 LLM chat",
+            where,
+        )
+    return kept
+
+
+_CHAT_KEY_ENV_VARS = (
+    "OPENAI_API_KEY", "OPENAI_API_KEYS",
+    "DEEPSEEK_API_KEY", "DEEPSEEK_API_KEYS",
+    "ANTHROPIC_API_KEY", "ANTHROPIC_API_KEYS",
+    "GEMINI_API_KEY", "GEMINI_API_KEYS",
+    "ANSPIRE_API_KEYS",
+)
+
+
+def _strip_embedding_only_env_keys() -> None:
+    """把 `GLUE_EMBEDDING_API_KEY` 从 chat 用的进程环境变量里剥离。
+
+    仅过滤 chat key 列表不够：litellm 的直连路径会读 `OPENAI_API_KEY` 等进程环境变量。
+    embedding key 被误导出为 chat key 时，必须在进程级移除，避免静默计费。
+    """
+    blocked = _embedding_only_keys()
+    if not blocked:
+        return
+    for name in _CHAT_KEY_ENV_VARS:
+        raw = os.getenv(name, "")
+        if not raw:
+            continue
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        kept = [p for p in parts if p not in blocked]
+        if len(kept) == len(parts):
+            continue
+        logger.error(
+            "[config] %s 含 GLUE_EMBEDDING_API_KEY（embedding 专用），已从进程环境移除",
+            name,
+        )
+        if kept:
+            os.environ[name] = ",".join(kept)
+        else:
+            os.environ.pop(name, None)
+
+
+def _drop_embedding_only_deployments(
+    model_list: List[Dict[str, Any]], *, where: str
+) -> List[Dict[str, Any]]:
+    blocked = _embedding_only_keys()
+    if not blocked:
+        return model_list
+    kept: List[Dict[str, Any]] = []
+    for entry in model_list:
+        params = entry.get("litellm_params") or {}
+        key = str(params.get("api_key") or "").strip()
+        if key and key in blocked:
+            logger.error(
+                "[config] %s: GLUE_EMBEDDING_API_KEY 是 embedding 专用，"
+                "已移除该 LLM chat 部署（model=%s）",
+                where,
+                params.get("model"),
+            )
+            continue
+        kept.append(entry)
+    return kept
+
+
 def parse_env_int(
     value: Optional[str],
     default: int,
@@ -1134,6 +1214,8 @@ class Config:
 
         # 确保环境变量已加载
         setup_env()
+        # embedding key 不得作为任何 chat key；进程级剥离，防 litellm 直连读取
+        _strip_embedding_only_env_keys()
 
         # === 智能代理配置 (关键修复) ===
         # 如果配置了代理，自动设置 NO_PROXY 以排除国内数据源，避免行情获取失败
@@ -1196,6 +1278,7 @@ class Config:
         _single_gemini = os.getenv('GEMINI_API_KEY', '').strip()
         if not gemini_api_keys and _single_gemini:
             gemini_api_keys = [_single_gemini]
+        gemini_api_keys = _drop_embedding_only_keys(gemini_api_keys, where="GEMINI_API_KEY(S)")
 
         # ANTHROPIC_API_KEYS > ANTHROPIC_API_KEY
         _anthropic_keys_raw = os.getenv('ANTHROPIC_API_KEYS', '')
@@ -1203,6 +1286,7 @@ class Config:
         _single_anthropic = os.getenv('ANTHROPIC_API_KEY', '').strip()
         if not anthropic_api_keys and _single_anthropic:
             anthropic_api_keys = [_single_anthropic]
+        anthropic_api_keys = _drop_embedding_only_keys(anthropic_api_keys, where="ANTHROPIC_API_KEY(S)")
 
         # OPENAI_API_KEYS > AIHUBMIX_KEY > OPENAI_API_KEY
         _aihubmix = os.getenv('AIHUBMIX_KEY', '').strip()
@@ -1213,6 +1297,7 @@ class Config:
             _fallback_key = _aihubmix or _single_openai
             if _fallback_key:
                 openai_api_keys = [_fallback_key]
+        openai_api_keys = _drop_embedding_only_keys(openai_api_keys, where="OPENAI_API_KEY(S)")
         openai_base_url = os.getenv('OPENAI_BASE_URL') or (
             'https://aihubmix.com/v1' if _aihubmix else None
         )
@@ -1224,6 +1309,7 @@ class Config:
             _single_deepseek = os.getenv('DEEPSEEK_API_KEY', '').strip()
             if _single_deepseek:
                 deepseek_api_keys = [_single_deepseek]
+        deepseek_api_keys = _drop_embedding_only_keys(deepseek_api_keys, where="DEEPSEEK_API_KEY(S)")
 
         # Anspire Open shares the same key as Anspire Search and exposes an
         # OpenAI-compatible LLM gateway.  When no other OpenAI-compatible key is
@@ -1231,6 +1317,7 @@ class Config:
         # provider so "one key" setups work without LLM_CHANNELS.
         anspire_keys_str = os.getenv('ANSPIRE_API_KEYS', '')
         anspire_api_keys = [k.strip() for k in anspire_keys_str.split(',') if k.strip()]
+        anspire_api_keys = _drop_embedding_only_keys(anspire_api_keys, where="ANSPIRE_API_KEYS")
         anspire_llm_enabled = parse_env_bool(os.getenv('ANSPIRE_LLM_ENABLED'), default=True)
         anspire_llm_base_url = (
             os.getenv('ANSPIRE_LLM_BASE_URL') or ANSPIRE_LLM_BASE_URL_DEFAULT
