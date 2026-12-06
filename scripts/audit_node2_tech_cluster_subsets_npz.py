@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """GOT Node 2 经典技术因子聚簇 + 代表因子全子集（npz 快速版，离线只读）。
 
-预注册：`docs/got/plans/GOT_NODE2_TECH_CLUSTER_SUBSETS_PREREGISTRATION_20261128.md`
+预注册：`docs/got/archive/node2_node6/GOT_NODE2_TECH_CLUSTER_SUBSETS_PREREGISTRATION_20261128.md`
 
 - 截面/标签/ma60 基线全部来自 `node2_single_ranking_dataset.npz`；
 - 只新算 25 个经典技术因子，按 date→code→factor_arrays 对齐；
@@ -54,7 +54,7 @@ OOS_START = "2026-01-05"
 OOS_END = "2026-11-02"
 N_CLUSTERS = 8
 QUIET_THRESHOLD = 0.08
-PREREG = "docs/got/plans/GOT_NODE2_TECH_CLUSTER_SUBSETS_PREREGISTRATION_20261128.md"
+PREREG = "docs/got/archive/node2_node6/GOT_NODE2_TECH_CLUSTER_SUBSETS_PREREGISTRATION_20261128.md"
 DATASET_CACHE = ROOT / "data" / "_replay" / "node2_single_ranking_dataset.npz"
 BOARD_CACHE = ROOT / "data" / "_replay" / "board_ohlcv_cache.json"
 JSON_DEFAULT = ROOT / "data" / "_replay" / "node2_tech_cluster_subsets.json"

@@ -3,8 +3,8 @@
 """Node 2 组合搜索阶梯：Stage 0 并集上界 + 6f.1 五经济块等权。
 
 预注册（先于运行冻结）：
-- Stage 0: `docs/got/plans/GOT_NODE2_COMBINATION_PREREGISTRATION_20261117.md`
-- 6f.1:    `docs/got/plans/GOT_NODE2_COMBINATION_BLOCK_EQUAL_PREREGISTRATION_20261117.md`
+- Stage 0: `docs/got/archive/node2_node6/GOT_NODE2_COMBINATION_PREREGISTRATION_20261117.md`
+- 6f.1:    `docs/got/archive/node2_node6/GOT_NODE2_COMBINATION_BLOCK_EQUAL_PREREGISTRATION_20261117.md`
 
 Stage 0 只回答：52 因子 top30 并集在 abs_N 容量日是否仍有 >=80% 覆盖率；
 这是可行性上界，不是可执行短名单。6f.1 才用 5 个经济块等权各取 top30，
@@ -563,7 +563,7 @@ def run(
             "generated_at": datetime.now().isoformat(timespec="seconds"),
             "stage": "union",
             "preregistration": (
-                "docs/got/plans/GOT_NODE2_COMBINATION_PREREGISTRATION_20261117.md"
+                "docs/got/archive/node2_node6/GOT_NODE2_COMBINATION_PREREGISTRATION_20261117.md"
             ),
             "train_window": f"{train_window[0]}~{train_window[1]}",
             "oos_window": f"{oos_window[0]}~{oos_window[1]}",
@@ -854,7 +854,7 @@ def run_block_equal(
             "generated_at": datetime.now().isoformat(timespec="seconds"),
             "stage": "block-equal",
             "preregistration": (
-                "docs/got/plans/GOT_NODE2_COMBINATION_BLOCK_EQUAL_PREREGISTRATION_20261117.md"
+                "docs/got/archive/node2_node6/GOT_NODE2_COMBINATION_BLOCK_EQUAL_PREREGISTRATION_20261117.md"
             ),
             "train_window": f"{train_window[0]}~{train_window[1]}",
             "oos_window": f"{oos_window[0]}~{oos_window[1]}",

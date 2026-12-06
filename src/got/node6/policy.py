@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Node 6 v3 policy 骨架（Phase 0）。
 
-契约来源：`docs/got/plans/GOT_NODE6_V3_PLAN_20261118.md` §2.1 / §3 第 3 条。
+契约来源：`docs/got/archive/node2_node6/GOT_NODE6_V3_PLAN_20261118.md` §2.1 / §3 第 3 条。
 
 设计约束：
 - **默认仍走 v2**：`GOT_NODE6_CORE` 缺省 `v2`，Phase 0 只落观测；Phase 2 起

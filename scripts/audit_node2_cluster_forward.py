@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """GOT Node 2 ma60 基底 + 非簇6簇分数顺序前向（离线只读）。
 
-预注册：`docs/got/plans/GOT_NODE2_CLUSTER_FORWARD_PREREGISTRATION_20261128.md`
+预注册：`docs/got/archive/node2_node6/GOT_NODE2_CLUSTER_FORWARD_PREREGISTRATION_20261128.md`
 
 - V3 簇6 = ma60 所在簇，排除；候选为其它 8 簇。
 - 每簇 PC1 + 训练段 z-score 作为簇分数（簇内去重）。
@@ -59,7 +59,7 @@ from scripts.backtest_node2_v2 import _load_json  # noqa: E402
 TRAIN_END = "2025-12-31"
 LAMBDA_GRID = (0.05, 0.1, 0.2, 0.3, 0.5)
 MIN_POSITIVE_FOLDS = 3
-PREREG = "docs/got/plans/GOT_NODE2_CLUSTER_FORWARD_PREREGISTRATION_20261128.md"
+PREREG = "docs/got/archive/node2_node6/GOT_NODE2_CLUSTER_FORWARD_PREREGISTRATION_20261128.md"
 JSON_DEFAULT = ROOT / "data" / "_replay" / "node2_cluster_forward.json"
 
 

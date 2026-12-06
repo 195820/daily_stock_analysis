@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Node 6 v4 召回层（离线审计 + C 段生产复用）。
 
-设计口径见 `docs/got/plans/GOT_NODE6_V4_RECALL_PREREGISTRATION_20261202.md`
+设计口径见 `docs/got/archive/node2_node6/GOT_NODE6_V4_RECALL_PREREGISTRATION_20261202.md`
 （第二轮；第一轮 `_20261201.md` 的三路并集已证伪，埋伏路删除）：
 
 - 二路提名并集：LLM 全量事件归属 ∪ T2 资金提名（自身时序 Z-Score，历史不足日

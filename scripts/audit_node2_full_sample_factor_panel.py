@@ -2,8 +2,8 @@
 # -*- coding: utf-8 -*-
 """GOT Node 2 全样本因子面板（离线只读，不切生产）。
 
-预注册：`docs/got/plans/GOT_NODE2_FULL_SAMPLE_FACTOR_PANEL_PREREGISTRATION_20261127.md`
-上游：`docs/got/plans/GOT_NODE2_YS_TARGET_VALIDATION_20261127.md`
+预注册：`docs/got/archive/node2_node6/GOT_NODE2_FULL_SAMPLE_FACTOR_PANEL_PREREGISTRATION_20261127.md`
+上游：`docs/got/archive/node2_node6/GOT_NODE2_YS_TARGET_VALIDATION_20261127.md`
   Y_high = 每日 U5 top30（K=30）
   S      = 板块收阳天数比例 >= 0.8
   T      = 本面板不重跑；104 日联合结果见 node2_s_t_joint_factor.json
@@ -62,7 +62,7 @@ CANDIDATES = (
     "c_mom60",
     "d_bollinger_score",
 )
-PREREG = "docs/got/plans/GOT_NODE2_FULL_SAMPLE_FACTOR_PANEL_PREREGISTRATION_20261127.md"
+PREREG = "docs/got/archive/node2_node6/GOT_NODE2_FULL_SAMPLE_FACTOR_PANEL_PREREGISTRATION_20261127.md"
 
 
 def _pct(value: Optional[float], ndigits: int = 3) -> Optional[float]:

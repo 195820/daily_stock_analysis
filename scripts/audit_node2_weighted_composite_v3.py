@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Node 2 加权多因子复合 V3（预注册 2026-11-26，冻结口径，离线只读）。
 
-预注册：`docs/got/plans/GOT_NODE2_WEIGHTED_COMPOSITE_V3_PREREGISTRATION_20261126.md`
+预注册：`docs/got/archive/node2_node6/GOT_NODE2_WEIGHTED_COMPOSITE_V3_PREREGISTRATION_20261126.md`
 
 V3 = V2 + 定向合并簇 6+7（launch/accel 并入动量/价量），9 簇；其余（47 因子、全局一次
 确认、N=5 连续收益 IC 筛选、非负 logistic、K/N/λ、切分、主判据）沿用 V1/V2。
@@ -69,7 +69,7 @@ from scripts.audit_node2_weighted_composite_v2 import (  # noqa: E402
     select_representatives_ic,
 )
 
-V3_PROTOCOL = "docs/got/plans/GOT_NODE2_WEIGHTED_COMPOSITE_V3_PREREGISTRATION_20261126.md"
+V3_PROTOCOL = "docs/got/archive/node2_node6/GOT_NODE2_WEIGHTED_COMPOSITE_V3_PREREGISTRATION_20261126.md"
 BOOTSTRAP_B = 20
 BOOTSTRAP_BLOCK = 20
 BOOTSTRAP_SEED = 42
@@ -566,7 +566,7 @@ def _finish(
             "generated_at": datetime.now().isoformat(timespec="seconds"),
             "protocol": V3_PROTOCOL,
             "previous": (
-                "docs/got/plans/GOT_NODE2_WEIGHTED_COMPOSITE_V2_REPORT_20261126.md"
+                "docs/got/archive/node2_node6/GOT_NODE2_WEIGHTED_COMPOSITE_V2_REPORT_20261126.md"
             ),
             "exploratory": True,
             "production_switch": False,

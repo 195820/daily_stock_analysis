@@ -3,7 +3,7 @@
 """Node 2 factor × horizon 联合探针：52 因子 × N∈{5,10,15,20,40}。
 
 预注册（先于运行冻结）：
-`docs/got/plans/GOT_NODE2_FACTOR_HORIZON_PREREGISTRATION_20261117.md`
+`docs/got/archive/node2_node6/GOT_NODE2_FACTOR_HORIZON_PREREGISTRATION_20261117.md`
 
 关键约束：
 - 只读离线，不写生产；只消费 `board_ohlcv_cache`（OHLCV + 逐日涨跌家数 + 家族映射）；
@@ -698,7 +698,7 @@ def run(
         "meta": {
             "generated_at": datetime.now().isoformat(timespec="seconds"),
             "preregistration": (
-                "docs/got/plans/GOT_NODE2_FACTOR_HORIZON_PREREGISTRATION_20261117.md"
+                "docs/got/archive/node2_node6/GOT_NODE2_FACTOR_HORIZON_PREREGISTRATION_20261117.md"
             ),
             "train_window": f"{train_window[0]}~{train_window[1]}",
             "oos_window": f"{oos_window[0]}~{oos_window[1]}",

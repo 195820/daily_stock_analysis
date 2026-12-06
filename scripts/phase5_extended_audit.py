@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Phase 5：扩史样本 + 块 bootstrap + BH-FDR 的因子/臂复核（离线，不写生产）。
 
-窗口（预注册见 `docs/got/plans/GOT_NODE2_PHASE5_PREREGISTRATION_20261116.md`）：
+窗口（预注册见 `docs/got/archive/node2_node6/GOT_NODE2_PHASE5_PREREGISTRATION_20261116.md`）：
 - train = 归档日 2026-08-01 ~ 2026-11-14（原 57 日报告复现窗）；
 - OOS   = 缓存全交易日 2024-06-18 ~ 2026-07-31；
 - combined = 两段并集。
@@ -347,7 +347,7 @@ def run(
     report: dict[str, Any] = {
         "meta": {
             "generated_at": datetime.now().isoformat(timespec="seconds"),
-            "preregistration": "docs/got/plans/GOT_NODE2_PHASE5_PREREGISTRATION_20261116.md",
+            "preregistration": "docs/got/archive/node2_node6/GOT_NODE2_PHASE5_PREREGISTRATION_20261116.md",
             "train_window": f"{train_window[0]}~{train_window[1]}",
             "oos_window": f"{oos_window[0]}~{oos_window[1]}",
             "horizons": list(horizons),

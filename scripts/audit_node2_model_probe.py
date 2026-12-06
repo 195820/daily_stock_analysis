@@ -3,7 +3,7 @@
 """Node 2 监督模型探针：52 因子 → logistic / HGB，净化扩张窗 CV + 末端 OOS。
 
 预注册（先于运行冻结）：
-`docs/got/plans/GOT_NODE2_MODEL_PROBE_PREREGISTRATION_20261117.md`
+`docs/got/archive/node2_node6/GOT_NODE2_MODEL_PROBE_PREREGISTRATION_20261117.md`
 
 只读离线；不写生产；只消费 board_ohlcv_cache。回答 H1/H2/H3：
 - H1 信息天花板：CV≈随机，in-sample 也不高；
@@ -864,7 +864,7 @@ def run_probe(n_bootstrap: int = N_BOOTSTRAP_DEFAULT, max_days: Optional[int] = 
         "meta": {
             "generated_at": datetime.now().isoformat(timespec="seconds"),
             "preregistration": (
-                "docs/got/plans/GOT_NODE2_MODEL_PROBE_PREREGISTRATION_20261117.md"
+                "docs/got/archive/node2_node6/GOT_NODE2_MODEL_PROBE_PREREGISTRATION_20261117.md"
             ),
             "features": len(FEATURE_KEYS),
             "feature_keys": list(FEATURE_KEYS),

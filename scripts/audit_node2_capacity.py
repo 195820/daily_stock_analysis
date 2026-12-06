@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """GOT Node 2 single-model capacity control (offline).
 
-预注册:`docs/got/plans/GOT_NODE2_CAPACITY_PREREGISTRATION_20261130.md`
+预注册:`docs/got/archive/node2_node6/GOT_NODE2_CAPACITY_PREREGISTRATION_20261130.md`
 - 77 units (dedup77); same rows/folds/labels;
 - depth 3/5/6, 200/800 trees, explicit max_leaf_nodes, l2/min_samples_leaf controls.
 统一每日 Top-K=100/150;不切生产。

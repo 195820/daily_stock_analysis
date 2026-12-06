@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """GOT Node 2 新 Y 复合 v2：修正 CV purge + Y 口径（离线只读）。
 
-预注册：`docs/got/plans/GOT_NODE2_NEW_Y_COMPOSITE_V2_PREREGISTRATION_20261127.md`
+预注册：`docs/got/archive/node2_node6/GOT_NODE2_NEW_Y_COMPOSITE_V2_PREREGISTRATION_20261127.md`
 
 与原 `audit_node2_new_y_composite.py` 的差异：
 - 目标显式化：`u5_top30`（primary）、`quiet5`、`abs5`；
@@ -63,7 +63,7 @@ PURGE_DAYS = 5
 LAMBDA_GRID = (0.01, 0.1, 1.0, 10.0)
 CV_FRACS = (0.40, 0.55, 0.70, 0.85)
 CV_VAL_FRAC = 0.15
-PREREG = "docs/got/plans/GOT_NODE2_NEW_Y_COMPOSITE_V2_PREREGISTRATION_20261127.md"
+PREREG = "docs/got/archive/node2_node6/GOT_NODE2_NEW_Y_COMPOSITE_V2_PREREGISTRATION_20261127.md"
 TARGETS = ("u5_top30", "quiet5", "abs5")
 
 

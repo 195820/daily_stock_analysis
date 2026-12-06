@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Phase 3：Node 6 闸门消融审计（只读离线，零生产写入）。
 
-预注册/清单：`docs/got/plans/GOT_NODE6_GATE_ABLATION_PREREGISTRATION_20261118.md`
+预注册/清单：`docs/got/archive/node2_node6/GOT_NODE6_GATE_ABLATION_PREREGISTRATION_20261118.md`
 （口径、分组、判定规则在正式运行前冻结；本脚本只实现，不改判定）。
 
 回答的问题：各闸门**压制掉的板块**与**保留的板块**，前向超额谁更好；
@@ -37,7 +37,7 @@ from scripts.backtest_node2_v2 import OhlcvCache, _load_json  # noqa: E402
 
 ARCHIVE_ROOT = ROOT / "data" / "got_daily"
 OHLCV_CACHE = ROOT / "data" / "_replay" / "board_ohlcv_cache.json"
-PREREG = ROOT / "docs" / "got" / "plans" / "GOT_NODE6_GATE_ABLATION_PREREGISTRATION_20261118.md"
+PREREG = ROOT / "docs" / "got" / "archive" / "node2_node6" / "GOT_NODE6_GATE_ABLATION_PREREGISTRATION_20261118.md"
 OUT_DEFAULT = ROOT / "data" / "_replay" / "node6_gate_ablation.json"
 # 运行前冻结的 prereg 哈希（JSON 记录此值；文件在运行后追加过更正追记，
 # 当前文件哈希另见 protocol_sha256_current）。

@@ -6,11 +6,11 @@
 ## 2026-11-23 Node 6 v3 直接切换判定：`hold`（不切换，保持 v2）
 
 **性质**：预注册离线直接切换判定（非影子期；无 v2 基准、无双跑）。预注册
-[`plans/GOT_NODE6_V3_DIRECT_SWITCH_PREREGISTRATION_20261123.md`](plans/GOT_NODE6_V3_DIRECT_SWITCH_PREREGISTRATION_20261123.md)
+[`archive/node2_node6/GOT_NODE6_V3_DIRECT_SWITCH_PREREGISTRATION_20261123.md`](archive/node2_node6/GOT_NODE6_V3_DIRECT_SWITCH_PREREGISTRATION_20261123.md)
 （`protocol_sha256=b22f4ab…`），阈值
-[`plans/GOT_NODE6_V3_DIRECT_SWITCH_THRESHOLDS_20261123.json`](plans/GOT_NODE6_V3_DIRECT_SWITCH_THRESHOLDS_20261123.json)
+[`archive/node2_node6/GOT_NODE6_V3_DIRECT_SWITCH_THRESHOLDS_20261123.json`](archive/node2_node6/GOT_NODE6_V3_DIRECT_SWITCH_THRESHOLDS_20261123.json)
 （`thresholds_sha256=659016b…`），报告
-[`plans/GOT_NODE6_V3_DIRECT_SWITCH_REPORT_20261123.md`](plans/GOT_NODE6_V3_DIRECT_SWITCH_REPORT_20261123.md)，
+[`archive/node2_node6/GOT_NODE6_V3_DIRECT_SWITCH_REPORT_20261123.md`](archive/node2_node6/GOT_NODE6_V3_DIRECT_SWITCH_REPORT_20261123.md)，
 判定 `data/_replay/node6_v3_direct_switch.json`。
 
 - **A6 孔径回放（36 日，K30 ∪ 持仓）**：35 日 `ok`、1 日 `S1_empty`（LLM 余额耗尽）；
@@ -31,9 +31,9 @@
 ## 2026-11-18 Node 6 v3 预注册回测（Phase 3）：未过离线总闸，不冻结参数
 
 **性质**：预注册离线回测（非影子期）。预注册
-[`plans/GOT_NODE6_V3_PREREGISTRATION_20261118.md`](plans/GOT_NODE6_V3_PREREGISTRATION_20261118.md)
+[`archive/node2_node6/GOT_NODE6_V3_PREREGISTRATION_20261118.md`](archive/node2_node6/GOT_NODE6_V3_PREREGISTRATION_20261118.md)
 （`protocol_sha256=e5b0e9ad…`），报告
-[`plans/GOT_NODE6_V3_BACKTEST_REPORT_20261118.md`](plans/GOT_NODE6_V3_BACKTEST_REPORT_20261118.md)，
+[`archive/node2_node6/GOT_NODE6_V3_BACKTEST_REPORT_20261118.md`](archive/node2_node6/GOT_NODE6_V3_BACKTEST_REPORT_20261118.md)，
 产物 `data/_replay/node6_v3_{n,veto,a6,compare}.json`。
 
 - **N（价格层 517/512 日）**：N∈{3,5,8,10,12,15,20,30} 的 h5/h10 超额 CI95 **全部跨 0**
@@ -55,9 +55,9 @@
 
 **性质**：闸门消融审计 + 死代码清理（非影子期）。上游：6f `stop_6f1`、Node 2 主键已转正
 `ma60_bias`。清单与口径冻结见
-[`plans/GOT_NODE6_GATE_ABLATION_PREREGISTRATION_20261118.md`](plans/GOT_NODE6_GATE_ABLATION_PREREGISTRATION_20261118.md)
+[`archive/node2_node6/GOT_NODE6_GATE_ABLATION_PREREGISTRATION_20261118.md`](archive/node2_node6/GOT_NODE6_GATE_ABLATION_PREREGISTRATION_20261118.md)
 （`protocol_sha256=dde689130dce…`，先于正式运行落盘），读数与判定见
-[`plans/GOT_NODE6_GATE_ABLATION_REPORT_20261118.md`](plans/GOT_NODE6_GATE_ABLATION_REPORT_20261118.md)。
+[`archive/node2_node6/GOT_NODE6_GATE_ABLATION_REPORT_20261118.md`](archive/node2_node6/GOT_NODE6_GATE_ABLATION_REPORT_20261118.md)。
 
 - **数据面（时代边界，先读）**：51 个「v2 classification 词表」交易日，按架构分层
   = **v1 桶时代 50 日 + v2 lane 架构 1 日（20261116，候选 1 个）**；1083 个候选行。
@@ -117,7 +117,7 @@
 **性质**：生产排序键变更（非影子）。用户 2026-11-18 裁决「6f 停止，按之前最优解
 `c_ma60_bias` 做转正」；按 Node 2-only 召回口径直接切换，保留一键回退。
 完整版本记录见
-[`plans/GOT_NODE2_MA60_RANKING_PROMOTION_20261118.md`](plans/GOT_NODE2_MA60_RANKING_PROMOTION_20261118.md)。
+[`archive/node2_node6/GOT_NODE2_MA60_RANKING_PROMOTION_20261118.md`](archive/node2_node6/GOT_NODE2_MA60_RANKING_PROMOTION_20261118.md)。
 
 - **证据**：`GOT_NODE2_FACTOR_HORIZON_REPORT_20261117.md` §4.2。`c_ma60_bias`
   在 N=5/10/15/20 的 OOS 召回配对差均通过 Node 2 闸（Δ CI95 下界>0 且 BH q<0.10）：
@@ -207,7 +207,7 @@
 ## 2026-11-16 Node 2 因子校准（Phase 1 三实验；beta 证伪，权重臂全未过闸）
 
 - **性质**：只读离线实验（`board_ohlcv_cache` 全宇宙 57 日，T+1 open→T+h close，日期簇 bootstrap）。
-  报告 [`plans/GOT_NODE2_FACTOR_CALIBRATION_20261116.md`](plans/GOT_NODE2_FACTOR_CALIBRATION_20261116.md)；
+  报告 [`archive/node2_node6/GOT_NODE2_FACTOR_CALIBRATION_20261116.md`](archive/node2_node6/GOT_NODE2_FACTOR_CALIBRATION_20261116.md)；
   Phase 0 契约冻结提交 `92d77d3`。
 - **1a regime split**：Q5−Q1 负 spread 集中在**上涨日**：T+5 −0.96% [−1.98,−0.11]（up n=25）vs
   下跌日 −0.20% [−1.13,+0.71]（n=32）；T+10 −2.43% [−4.49,−0.79] vs −0.83% [−2.22,+0.44]；
@@ -254,8 +254,8 @@
   日改变（检验无效力）→ `GOT_NODE2_TIME_WEIGHT_RANKING=0` 维持 provisional，不转正/不恢复，
   复验期限=归档候选集扩到全量后的生产 A/B。统计口径：block bootstrap（块长=h，2000 次，seed 42）
   + BH-FDR（IC 家族 5 项 / 臂家族 20–24 项）；train T+20 仅 3 个有效块，只作描述。
-  报告 `docs/got/plans/GOT_NODE2_PHASE5_REPORT_20261116.md`；预注册
-  `docs/got/plans/GOT_NODE2_PHASE5_PREREGISTRATION_20261116.md`。
+  报告 `docs/got/archive/node2_node6/GOT_NODE2_PHASE5_REPORT_20261116.md`；预注册
+  `docs/got/archive/node2_node6/GOT_NODE2_PHASE5_PREREGISTRATION_20261116.md`。
   验证：受影响 15 文件 **307 passed**（含 `test_phase5_extended_audit` 的短史日期索引/21 根门槛、
   `test_backtest_discipline` 的 block bootstrap/FDR）；LLM 脚本 adapter 构造修复后
   2026-10-30 neutral 单日 smoke `parsed=True`、prompt hash 与归档一致（`invalid=0`）。
@@ -263,7 +263,7 @@
   `data/_replay/phase5_time_weight_extended.json`；复现脚本
   `scripts/phase5_extended_audit.py`、`scripts/phase5_time_weight_extended.py`。
 - **Phase 6c 召回探针（2026-11-16）**：预注册
-  `docs/got/plans/GOT_NODE2_PHASE6C_PREREGISTRATION_20261116.md` 先于运行冻结。
+  `docs/got/archive/node2_node6/GOT_NODE2_PHASE6C_PREREGISTRATION_20261116.md` 先于运行冻结。
   口径：T+5、绝对≥8%、容量充足日（1≤pop≤30）、排除窗口内单日≥4% 暴涨（`quiet8`，
   interim 代理），短名单调生产 `_pre_rank_features`（K=30）。**主验收不通过**：
   容量充足 232 日，日加权召回 **15.8%**（block CI95 [11.8%, 20.1%]），验收线 80%；
@@ -273,12 +273,12 @@
   18.3%（随机 8.5%，553 日仅 2 日抓全）；安静赢家 4 维结构吸筹代理通过率 17.3%
   （日等权）/10.8%（pooled 2241），完整 6 维+蓄水池路径待补。判定：现行短名单不合格，
   Phase 6c 进入 node6 多源融合/召回导向重构；不调 K、不改权重、不进 shadow/生产。
-  报告 `docs/got/plans/GOT_NODE2_PHASE6C_RECALL_REPORT_20261116.md`；产物
+  报告 `docs/got/archive/node2_node6/GOT_NODE2_PHASE6C_RECALL_REPORT_20261116.md`；产物
   `data/_replay/phase6c_recall_probe.json`（`/data/` 忽略）。验证：`test_phase6c_recall_probe`
   **7 passed**（事件排除边界/容量分类/日等权+随机基线配对）。
 - **2026-11-17 五族 41 因子天花板探针（0/41 过闸）**：预注册
-  `docs/got/plans/GOT_NODE2_FACTOR_CEILING_PREREGISTRATION_20261117.md` 先于运行冻结；
-  报告 `docs/got/plans/GOT_NODE2_FACTOR_CEILING_REPORT_20261117.md`。口径：358 板×581 日、
+  `docs/got/archive/node2_node6/GOT_NODE2_FACTOR_CEILING_PREREGISTRATION_20261117.md` 先于运行冻结；
+  报告 `docs/got/archive/node2_node6/GOT_NODE2_FACTOR_CEILING_REPORT_20261117.md`。口径：358 板×581 日、
   train 58/OOS 516、A 宽度动态 8/B Node2 已算层 11/C 经典价量 12/D 库函数 4/E 截面结构 6，
   单因子 average-rank 百分位→top30；主指标 T+5 quiet8 容量日（232 日）日加权召回，
   主闸门 OOS 配对差 block CI95 下界>0 且 BH-FDR q<0.10。读数：基线复现 15.8%
@@ -290,8 +290,8 @@
   不宣称 node2 可测单因子/复合集已测尽，B 残余另立预注册。验证：`tests/test_node2_factor_ceiling.py` **5 passed**
   （注册表冻结/D 族库函数对拍/无前视/并列秩/tie-break）；全量约 137s。
 - **2026-11-17 B 残余单因子探针（0/11 过闸，全部配对差为负）**：预注册
-  `docs/got/plans/GOT_NODE2_B_RESIDUAL_PREREGISTRATION_20261117.md` 先于运行冻结；
-  报告 `docs/got/plans/GOT_NODE2_B_RESIDUAL_REPORT_20261117.md`。独立 BH 家族 m=11，
+  `docs/got/archive/node2_node6/GOT_NODE2_B_RESIDUAL_PREREGISTRATION_20261117.md` 先于运行冻结；
+  报告 `docs/got/archive/node2_node6/GOT_NODE2_B_RESIDUAL_REPORT_20261117.md`。独立 BH 家族 m=11，
   不复用第一轮 q。口径同第一轮：574 日（train 58/OOS 516）、quiet8 容量 232 日、
   OOS 配对差 block CI + q<0.10。读数：基线 15.8%/8.4%/16.6%；**0/11 过闸，
   0 个配对差为正、0 个 CI 下界>0、全部 q=1.000**。最好 `b_fast_3d_change`
@@ -306,8 +306,8 @@
   `tests/test_node2_b_residual.py` **5 passed**（生产 accumulation 对拍/trigger 合成突破/
   4D 复合+probe/无前视/注册表）；全量约 100s。
 - **2026-11-17 监督模型探针（0/2 过闸；HGB 过拟合方向，logistic OOS 名义正但无 CV 支持）**：
-  预注册 `docs/got/plans/GOT_NODE2_MODEL_PROBE_PREREGISTRATION_20261117.md` 先于运行冻结；
-  报告 `docs/got/plans/GOT_NODE2_MODEL_PROBE_REPORT_20261117.md`。52 因子全量
+  预注册 `docs/got/archive/node2_node6/GOT_NODE2_MODEL_PROBE_PREREGISTRATION_20261117.md` 先于运行冻结；
+  报告 `docs/got/archive/node2_node6/GOT_NODE2_MODEL_PROBE_REPORT_20261117.md`。52 因子全量
   （41+11）、182,057 行、516 日；净化扩张窗 CV 451 日/OOF 194，CV→OOS 边界 embargo 5 日，
   末端 OOS 60 日。基线：CV **20.7%** [13.8,28.2] n=95 / OOS **8.2%** [2.9,14.5] n=27。
   logistic：CV 13.8%（Δ−6.9pp）、in-sample 17.1%、OOS 18.0%（Δ+9.7pp，
@@ -322,8 +322,8 @@
   balanced 权重/仅 CV 选参/三层预测掩码分离/全局行切片 recall/E 结构性中性保留非家族行）；全量约 **619s**；
   `scikit-learn 1.7.2`（仅离线）。
 - **2026-11-17 factor×horizon 联合探针（0/260 过闸；慢趋势只抬召回不抬选中集 alpha）**：
-  预注册 `docs/got/plans/GOT_NODE2_FACTOR_HORIZON_PREREGISTRATION_20261117.md` 先于运行冻结；
-  报告 `docs/got/plans/GOT_NODE2_FACTOR_HORIZON_REPORT_20261117.md`。52 因子 ×
+  预注册 `docs/got/archive/node2_node6/GOT_NODE2_FACTOR_HORIZON_PREREGISTRATION_20261117.md` 先于运行冻结；
+  报告 `docs/got/archive/node2_node6/GOT_NODE2_FACTOR_HORIZON_REPORT_20261117.md`。52 因子 ×
   N∈{5,10,15,20,40}；θ_N=8%×sqrt(N/5)；主标签 abs_N，次标签 quiet_N 仅诊断；
   OOS 配对差 + top5 超额 + 联合 BH（m=260）三条件。读数：N=5 基线复现
   abs8 **23.50%** / quiet8 **15.76%**（all）、OOS 24.62%/16.64%；**pass=0/260**，
@@ -337,10 +337,10 @@
   （θ 缩放/联合家族 260/容量掩码/块长=N/E 族无前视/全零容量）；node2 闸门 **220 passed**；
   全量约 **531s**。
 - **2026-11-17 组合阶梯 Stage 0/6f.1（Node 2 召回 0/25 过闸，stop；不启动 6f.2）**：
-  Stage 0 预注册 `docs/got/plans/GOT_NODE2_COMBINATION_PREREGISTRATION_20261117.md`、
-  6f.1 预注册 `docs/got/plans/GOT_NODE2_COMBINATION_BLOCK_EQUAL_PREREGISTRATION_20261117.md`
-  均先于运行冻结；报告 `docs/got/plans/GOT_NODE2_COMBINATION_UNION_REPORT_20261117.md` /
-  `docs/got/plans/GOT_NODE2_COMBINATION_BLOCK_EQUAL_REPORT_20261117.md`。Stage 0：
+  Stage 0 预注册 `docs/got/archive/node2_node6/GOT_NODE2_COMBINATION_PREREGISTRATION_20261117.md`、
+  6f.1 预注册 `docs/got/archive/node2_node6/GOT_NODE2_COMBINATION_BLOCK_EQUAL_PREREGISTRATION_20261117.md`
+  均先于运行冻结；报告 `docs/got/archive/node2_node6/GOT_NODE2_COMBINATION_UNION_REPORT_20261117.md` /
+  `docs/got/archive/node2_node6/GOT_NODE2_COMBINATION_BLOCK_EQUAL_REPORT_20261117.md`。Stage 0：
   五 N 的 OOS 并集召回 92.7%–95.2%，但并集中位 293–294、占宇宙 82.5%–82.9%，
   仅可行性上界 → 6f.1。6f.1：五块等权 25 臂，**Node 2 召回口径 0/25 过闸**，`stop_6f1`；
   `relative_residual` N10/20/40 Δ +4.26/+3.09/+4.09pp（CI 下界>0），但 BH q=0.1083>0.10；

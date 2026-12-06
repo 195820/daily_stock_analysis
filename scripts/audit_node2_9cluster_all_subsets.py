@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """GOT Node 2 9 簇直接全子集穷举（离线只读）。
 
-预注册：`docs/got/plans/GOT_NODE2_9CLUSTER_ALL_SUBSETS_PREREGISTRATION_20261128.md`
+预注册：`docs/got/archive/node2_node6/GOT_NODE2_9CLUSTER_ALL_SUBSETS_PREREGISTRATION_20261128.md`
 
 9 簇全排列在等权加法下退化为 511 个非空子集；每个子集 mean 簇分数；K30；
 OOS 全部报告；511 p 一次 BH。无 ma60 基底。
@@ -52,7 +52,7 @@ from scripts.backtest_node2_v2 import _load_json  # noqa: E402
 
 TRAIN_END = "2025-12-31"
 CLUSTERS = ("1", "2", "3", "4", "5", "6", "8", "9", "10")
-PREREG = "docs/got/plans/GOT_NODE2_9CLUSTER_ALL_SUBSETS_PREREGISTRATION_20261128.md"
+PREREG = "docs/got/archive/node2_node6/GOT_NODE2_9CLUSTER_ALL_SUBSETS_PREREGISTRATION_20261128.md"
 JSON_DEFAULT = ROOT / "data" / "_replay" / "node2_9cluster_all_subsets.json"
 
 

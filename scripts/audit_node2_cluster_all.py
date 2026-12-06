@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """GOT Node 2 非簇6簇全试：独立单簇叠加（离线只读）。
 
-预注册：`docs/got/plans/GOT_NODE2_CLUSTER_ALL_INDEPENDENT_PREREGISTRATION_20261128.md`
+预注册：`docs/got/archive/node2_node6/GOT_NODE2_CLUSTER_ALL_INDEPENDENT_PREREGISTRATION_20261128.md`
 
 8 个非簇6簇；每簇单独以 ma60 为基底，CV 选 λ，OOS 各评估一次；
 8 个 p 一次 BH。不组合、不顺序 forward。
@@ -55,7 +55,7 @@ from scripts.backtest_node2_v2 import _load_json  # noqa: E402
 
 TRAIN_END = "2025-12-31"
 LAMBDA_GRID = (0.05, 0.1, 0.2, 0.3, 0.5)
-PREREG = "docs/got/plans/GOT_NODE2_CLUSTER_ALL_INDEPENDENT_PREREGISTRATION_20261128.md"
+PREREG = "docs/got/archive/node2_node6/GOT_NODE2_CLUSTER_ALL_INDEPENDENT_PREREGISTRATION_20261128.md"
 JSON_DEFAULT = ROOT / "data" / "_replay" / "node2_cluster_all.json"
 
 

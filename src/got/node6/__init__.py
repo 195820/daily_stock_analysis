@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Node 6 v3 选择核心（`docs/got/plans/GOT_NODE6_V3_PLAN_20261118.md`）。
+"""Node 6 v3 选择核心（`docs/got/archive/node2_node6/GOT_NODE6_V3_PLAN_20261118.md`）。
 
 Phase 0 只落 policy 骨架与观测字段；`GOT_NODE6_CORE` 缺省仍走 v2，
 选择/评分/仓位行为零改动。Phase 2 在此包内实现 aperture/identity/evidence/

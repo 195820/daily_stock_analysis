@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """47 旧因子 + 25 经典因子 → 全量重聚簇 → 代表 → 全子集（Y_high）。
 
-预注册：`docs/got/plans/GOT_NODE2_UNIFIED72_CLUSTER_PREREGISTRATION_20261129.md`
+预注册：`docs/got/archive/node2_node6/GOT_NODE2_UNIFIED72_CLUSTER_PREREGISTRATION_20261129.md`
 
 - 72 因子：47 个现有 `WEIGHTED_KEYS` + 25 个经典技术因子；
 - 训练段重聚簇（average linkage，K=10）；
@@ -54,7 +54,7 @@ TRAIN_END = "2025-12-31"
 OOS_END = "2026-11-02"
 PURGE_DAYS = 5
 N_CLUSTERS = 10
-PREREG = "docs/got/plans/GOT_NODE2_UNIFIED72_CLUSTER_PREREGISTRATION_20261129.md"
+PREREG = "docs/got/archive/node2_node6/GOT_NODE2_UNIFIED72_CLUSTER_PREREGISTRATION_20261129.md"
 JSON_DEFAULT = ROOT / "data" / "_replay" / "node2_unified72_cluster.json"
 
 

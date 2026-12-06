@@ -194,10 +194,12 @@
 
 ### 1.K Node 2 因子校准后续（2026-11-16）
 
-Phase 1 三实验（[报告](plans/GOT_NODE2_FACTOR_CALIBRATION_20261116.md)）：强度因子在 57 日窗口
+**2026-12-05 冻结封存**：P-1～P-4 随研究线封存，不再排期。相关文档已移入 [`archive/node2_node6/`](archive/node2_node6/)。
+
+Phase 1 三实验（[报告](archive/node2_node6/GOT_NODE2_FACTOR_CALIBRATION_20261116.md)）：强度因子在 57 日窗口
 T+5/10/20 方向为负（composite IC −0.075/−0.127/−0.103），5 个候选权重臂 + inverse 的 top3/top5
 CI95 下界全部 <0 → 不改 `STRENGTH_WEIGHTS`、不切生产。**Phase 5 扩史复核**
-（[报告](plans/GOT_NODE2_PHASE5_REPORT_20261116.md)，581 缓存日 → train 58 / OOS 516）：
+（[报告](archive/node2_node6/GOT_NODE2_PHASE5_REPORT_20261116.md)，581 缓存日 → train 58 / OOS 516）：
 57 日结论**未在 OOS 复现**——上涨日 spread train −0.96% [−2.11,−0.06] → OOS +0.22%
 [−0.13,+0.57]；TE IC train −0.120（FDR q=0.043）→ OOS +0.0004（q=0.751）；composite
 train −0.079（q=0.130）→ OOS +0.008（q=0.751）；OOS top3 所有臂 block CI95 下界 <0、

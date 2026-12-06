@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """GOT Node 2 训练期学权重 + union 候选 + K30（离线只读）。
 
-预注册：`docs/got/plans/GOT_NODE2_TRAINED_WEIGHT_UNION_PREREGISTRATION_20261128.md`
+预注册：`docs/got/archive/node2_node6/GOT_NODE2_TRAINED_WEIGHT_UNION_PREREGISTRATION_20261128.md`
 
 流程：
 1. U_t = 47 因子各自 top30 的并集（只用因子值，不看标签）；
@@ -61,7 +61,7 @@ TRAIN_END = "2025-12-31"
 LAMBDA_GRID = (0.01, 0.1, 1.0, 10.0)
 CV_FRACS = (0.40, 0.55, 0.70, 0.85)
 CV_VAL_FRAC = 0.15
-PREREG = "docs/got/plans/GOT_NODE2_TRAINED_WEIGHT_UNION_PREREGISTRATION_20261128.md"
+PREREG = "docs/got/archive/node2_node6/GOT_NODE2_TRAINED_WEIGHT_UNION_PREREGISTRATION_20261128.md"
 JSON_DEFAULT = ROOT / "data" / "_replay" / "node2_trained_weight_union.json"
 
 

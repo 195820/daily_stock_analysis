@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """GOT Node 2 ma60 + c_ma20 锚定 + 其它簇单因子 λ（离线只读）。
 
-预注册：`docs/got/plans/GOT_NODE2_MA60_CMA20_STACK_PREREGISTRATION_20261127.md`
+预注册：`docs/got/archive/node2_node6/GOT_NODE2_MA60_CMA20_STACK_PREREGISTRATION_20261127.md`
 
 base 冻结为：
     (x_ma60 - 0.5) + 0.1 * (x_cma20_bias - 0.5)
@@ -58,7 +58,7 @@ TRAIN_END = "2025-12-31"
 BASE_FACTOR = "c_ma20_bias"
 BASE_LAMBDA = 0.1
 STAGE1_FACTOR = "c_ma60_bias"
-PREREG = "docs/got/plans/GOT_NODE2_MA60_CMA20_STACK_PREREGISTRATION_20261127.md"
+PREREG = "docs/got/archive/node2_node6/GOT_NODE2_MA60_CMA20_STACK_PREREGISTRATION_20261127.md"
 JSON_DEFAULT = ROOT / "data" / "_replay" / "node2_ma60_cma20_stack.json"
 
 

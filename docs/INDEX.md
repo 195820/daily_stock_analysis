@@ -127,33 +127,9 @@
 | [plans/主题账本设计_20261105.md](got/plans/主题账本设计_20261105.md) | 账本设计提案（`state` 停写、改读 `lane_hint`） |
 | [plans/主题账本验证报告_20261105.md](got/plans/主题账本验证报告_20261105.md) | 账本/Node 2 板块收益只读回测 |
 | [plans/主题驱动全链路收益改进实施稿_20261105.md](got/plans/主题驱动全链路收益改进实施稿_20261105.md) | 分阶段实施稿（P2-b-3/P3-b 未开始，无收益改善结论） |
-| [plans/GOT_NODE2_FACTOR_AUDIT_20261116.md](got/plans/GOT_NODE2_FACTOR_AUDIT_20261116.md) | Node 2 四维强度因子审计（5/10/20 日方向为负，cutover 闸门未过） |
-| [plans/GOT_NODE2_FACTOR_CALIBRATION_20261116.md](got/plans/GOT_NODE2_FACTOR_CALIBRATION_20261116.md) | Node 2 因子校准实验（regime split / 单因子归因 / time_weight 对照；beta 证伪，权重臂全未过闸） |
-| [plans/GOT_NODE2_PHASE5_PREREGISTRATION_20261116.md](got/plans/GOT_NODE2_PHASE5_PREREGISTRATION_20261116.md) | Phase 5 预注册（扩史窗口/臂清单/block bootstrap + BH-FDR，运行前冻结） |
-| [plans/GOT_NODE2_PHASE5_REPORT_20261116.md](got/plans/GOT_NODE2_PHASE5_REPORT_20261116.md) | Phase 5 扩史复核（574 日；57 日结论未在 OOS 复现；无臂过闸，Phase 3 不触发） |
-| [plans/GOT_NODE2_PHASE6C_PREREGISTRATION_20261116.md](got/plans/GOT_NODE2_PHASE6C_PREREGISTRATION_20261116.md) | Phase 6c 预注册（population 召回主指标/容量/事件排除代理/80% 验收，运行前冻结） |
-| [plans/GOT_NODE2_PHASE6C_RECALL_REPORT_20261116.md](got/plans/GOT_NODE2_PHASE6C_RECALL_REPORT_20261116.md) | Phase 6c 召回探针（quiet8 15.8% vs 80%；raw 23.5%；top5 18.3%；现行短名单不合格） |
-| [plans/GOT_NODE2_FACTOR_CEILING_PREREGISTRATION_20261117.md](got/plans/GOT_NODE2_FACTOR_CEILING_PREREGISTRATION_20261117.md) | 五族 41 因子天花板预注册（A/B/C/D/E，quiet8 + BH-FDR，运行前冻结） |
-| [plans/GOT_NODE2_FACTOR_CEILING_REPORT_20261117.md](got/plans/GOT_NODE2_FACTOR_CEILING_REPORT_20261117.md) | 41 因子天花板探针（0/41 过闸；最好 c_ma60 25.3% q=0.277；宽度动态 null） |
-| [plans/GOT_NODE2_B_RESIDUAL_PREREGISTRATION_20261117.md](got/plans/GOT_NODE2_B_RESIDUAL_PREREGISTRATION_20261117.md) | B 残余预注册（launch 6 维/ambush 4 维/低位/FAST；独立 BH m=11） |
-| [plans/GOT_NODE2_B_RESIDUAL_REPORT_20261117.md](got/plans/GOT_NODE2_B_RESIDUAL_REPORT_20261117.md) | B 残余探针（0/11 过闸且全部配对差为负；52 项两轮可测单因子/复合集全 null，相位/年龄未测非 null） |
-| [plans/GOT_NODE2_MODEL_PROBE_PREREGISTRATION_20261117.md](got/plans/GOT_NODE2_MODEL_PROBE_PREREGISTRATION_20261117.md) | 监督模型探针预注册（52 因子；净化扩张窗 CV + 末端 OOS；logistic + HGB 16 组；BH m=2） |
-| [plans/GOT_NODE2_MODEL_PROBE_REPORT_20261117.md](got/plans/GOT_NODE2_MODEL_PROBE_REPORT_20261117.md) | 监督模型探针（0/2 过闸；HGB 过拟合方向；logistic OOS 名义正但 CV/IC 不支持；不产生排序键） |
-| [plans/GOT_NODE2_FACTOR_HORIZON_PREREGISTRATION_20261117.md](got/plans/GOT_NODE2_FACTOR_HORIZON_PREREGISTRATION_20261117.md) | factor×horizon 预注册（52 因子×5 horizon；θ_N=8%×√(N/5)；abs_N 主标签；260 假设联合 BH） |
-| [plans/GOT_NODE2_FACTOR_HORIZON_REPORT_20261117.md](got/plans/GOT_NODE2_FACTOR_HORIZON_REPORT_20261117.md) | factor×horizon 探针（0/260 三条件过闸；39 个 q<0.10/42 个召回 CI+，0 个 top5 超额 CI+）。**2026-11-18 后续**：`c_ma60_bias` 按 Node 2-only 召回口径（q+ΔCI）转正为短名单主键；绝对召回仍 <80%，top5 alpha 归 Node 6 |
-| [plans/GOT_NODE2_MA60_RANKING_PROMOTION_20261118.md](got/plans/GOT_NODE2_MA60_RANKING_PROMOTION_20261118.md) | **转正报告（2026-11-18）**：`c_ma60_bias` 单因子主键、缺失回退、`GOT_NODE2_MA60_RANKING=0` 回滚；Node 2-only 闸通过但绝对 80% 未达，top5 alpha 归 Node 6；含设计偏离/影子纪律/风险登记 |
-| [plans/GOT_NODE6_GATE_ABLATION_PREREGISTRATION_20261118.md](got/plans/GOT_NODE6_GATE_ABLATION_PREREGISTRATION_20261118.md) | Node 6 闸门消融预注册（17 项清单/压制-保留配对差/日期簇 CI/判定规则/可测性边界，运行前冻结） |
-| [plans/GOT_NODE6_GATE_ABLATION_REPORT_20261118.md](got/plans/GOT_NODE6_GATE_ABLATION_REPORT_20261118.md) | 闸门消融（**v1 桶时代历史读数，v2 仅 1 日未测**；0 个达退役线；主线截断 protective；过热/G4 null；G1 inert；保留集绝对 −0.49pp；池准入缺口 +2.42pp@T+10（蓄水池 +2.98pp）；删波次折扣死代码） |
-| [plans/GOT_NODE6_V3_PLAN_20261118.md](got/plans/GOT_NODE6_V3_PLAN_20261118.md) | Node 6 v3 整体变革计划（短名单孔径 K=30 / Node 4 AI 归属 / R-G-H 互斥 / 回测定否决集·A6 形态·N / 仓位公式替换）；Phase 0–3 已实施，Phase 3 未过闸、不切生产；签字 2/3 未签按保留 |
-| [plans/GOT_NODE6_V3_PREREGISTRATION_20261118.md](got/plans/GOT_NODE6_V3_PREREGISTRATION_20261118.md) | v3 预注册（逐层 OOS、MDE≈0.50σ_d、否决/ A6 / N 判定式、BH 家族、停止规则；冻结时签字状态与默认保留） |
-| [plans/GOT_NODE6_V3_BACKTEST_REPORT_20261118.md](got/plans/GOT_NODE6_V3_BACKTEST_REPORT_20261118.md) | v3 Phase 3 回测（N 全网格 CI 跨 0；否决集全部 insufficient_power；A6 覆盖率 42.1%；v3−B0 null/insufficient → 不冻结参数、不切生产） |
-| [plans/GOT_NODE6_V3_DIRECT_SWITCH_IMPL_20261123.md](got/plans/GOT_NODE6_V3_DIRECT_SWITCH_IMPL_20261123.md) | **直接切换实施计划（2026-11-23，已执行 → hold）**：v2 不作基准、删除 Phase 4 影子；A1–A8 契约修复 + K30 否决/组合回测 + A6 36 日回放 + 预注册一次性 `switch/hold`；A6 G h5 −0.16pp、胜率 48.4%、h10 −0.43pp；R tie 98.1%、N 无过线 → `GOT_NODE6_CORE` 保持 v2 |
-| [plans/GOT_NODE6_V3_DIRECT_SWITCH_PREREGISTRATION_20261123.md](got/plans/GOT_NODE6_V3_DIRECT_SWITCH_PREREGISTRATION_20261123.md) | 直接切换预注册（冻结协议；基准 B0=K30、主臂 G/兜底 R、N 冻结规则、阈值、停止规则、直接切换与回滚；`protocol_sha256=b22f4ab…`） |
-| [plans/GOT_NODE6_V3_DIRECT_SWITCH_THRESHOLDS_20261123.json](got/plans/GOT_NODE6_V3_DIRECT_SWITCH_THRESHOLDS_20261123.json) | 机读阈值（胜率 55%、h5 CI 下界>0、h10 均值≥0、3 块一致性、回撤 gap≤2pp、成本>0、tie<50%、effective_days≥6） |
-| [plans/GOT_NODE6_V3_DIRECT_SWITCH_REPORT_20261123.md](got/plans/GOT_NODE6_V3_DIRECT_SWITCH_REPORT_20261123.md) | 直接切换执行报告：`hold`；A6 36 日回放（35 ok+1 `S1_empty`）、G/R/组合/N/否决/归属读数与失败指标；下一轮只允许评分聚合或 Node 2 召回 |
-| [plans/GOT_NODE6_FUSION_IMPL_20261124.md](got/plans/GOT_NODE6_FUSION_IMPL_20261124.md) | **融合评分实施计划（2026-11-24，Batch 1/2 已实施）**：A6 只做跨 node 比对/语义提取，`a6_strength` 不入主模型；确定性融合层 F0 零训练 rank 复合 → F1 约束 Ridge → F2 后置；66 日/1,816 行面板；F0 pilot 未过闸，维持 v2；Node 3 新字段已接线、当前归档覆盖 0 |
-| [plans/GOT_NODE6_FUSION_REPORT_20261125.md](got/plans/GOT_NODE6_FUSION_REPORT_20261125.md) | **F0 pilot 报告（2026-11-25）**：RankIC −0.111 CI [−0.269,+0.031]、top5 −0.41%、A6 增量 −0.13pp、PBO 0.729；T 组样本内反向、C 稀疏但方向正、A6 覆盖 24.6%；不启动 F1/不切生产；用户已停 LLM、v3 前不跑 v2 GOT；新快照对 K30 映射仅 flow 7/30、position 3/30，覆盖率需另立数据源/映射，F1 继续 stop |
-
+| [plans/GOT_V6_INTRADAY_1330_PREREGISTRATION.md](got/plans/GOT_V6_INTRADAY_1330_PREREGISTRATION.md) + [Phase 0a 报告](got/plans/GOT_V6_DATA_PROBE_REPORT.md) | **v6 13:30 截断 + 分钟/筹码升维**：Phase 0a 30m 全市场 PASS（474 有效日 / 99.98% 覆盖；路由 30m；Discovery `2024-11-25..2025-12-31` 270 日，OOS `2026-01-01..2026-11-09` 204 日）；Phase 0b 底座（PIT XDXR cat2/3/5/9、13:30 截断 Parquet、双时点资金流）已落码；30m store 全量构建完成，全量 Phase 1 运行中 |
+| [plans/GOT_V7_PREREGISTRATION.md](got/plans/GOT_V7_PREREGISTRATION.md) + [最终报告](got/plans/GOT_V7_FINAL_REPORT.md) | **v7 跨股联动 + T-N 条件交互 + 多日 30m 行为因子重构（2026-12-04 no-go）**：Gate 1 FAIL；Gate 2 FAIL（amt65 + amt130）；Phase 3 amt65 PASS / amt130 FAIL。5,222 只 / 474 日；A/C 无一正交多头达标，B 目标格 2.74%/2.85% < 阈值；Arm1 Top50/100 Sharpe 两档全负，Arm3 D10 rank=10，Arm2 空。严格双门禁 -> 路径 C；amt65-only 路径 B 需用户裁决。45 v7 单测 + 41 v6 回归 |
+| [plans/GOT_V7_5_RESIDUAL_VALUE_PREREGISTRATION.md](got/plans/GOT_V7_5_RESIDUAL_VALUE_PREREGISTRATION.md) + [模块一+二报告](got/plans/GOT_V7_5_OVERLAY_REPORT.md) + [模块三报告](got/plans/GOT_V7_5_SECTOR_MICRO_REPORT.md) | **v7.5 底座剩余价值（2026-12-04 双 Gate FAIL，封存）**：模块一+二三池回撤收窄 **8.84–20.13pp**、0.30% 成本下仍同向，但 Arm3 Sharpe 全线劣化、季度 Sharpe 仅 1–2/4 胜、宏观切换 **13>12**、Calmar 未同时胜单臂；模块三 T3/ma60 重合度 **15.15%**、零泄漏且覆盖 100%，但风格切换日等容量替换 Recall **−3.69pp**（要求 ≥+5pp）。只读雷达 `scripts/run_1330_risk_radar.py` 已备并标注 FAIL，不接生产、不调参重跑 |
 > ℹ️ **MEG / FTS / FXG 三道买入侧闸门无独立计划文档**（判据在 [verification.md](got/verification.md)，设计与回测在 `plans/加速末期识别缺陷分析_20261008.md` §七）。新计划一律写入 `docs/got/plans/`，**仓库根目录不留 PLAN 稿**（见 [AGENTS.md](AGENTS.md) 文档治理条款）。
 
 ### GOT 过程稿（已移入 [`got/archive/`](got/archive/)，不再更新）
@@ -173,6 +149,8 @@
 ### GOT 历史文档（[`got/archive/`](got/archive/)）
 
 原始文档索引与「已实施并完成验收」清单见 [got/archive/README.md](got/archive/README.md)：0902 审核报告、0903 主方案（agent_glue）、0911 四层计划与复审、修订台账、Phase 6 草案、已验证完成日志，原 `docs/custom/` 的 3 篇已完结 GOT 文档，以及 **2026-10-10 新收的 14 份**（cp12/cp13 系列、审计与决策简报、根目录 PLAN 稿与审查留痕）。
+
+Node 2 / Node 6 研究线（2026-11-16 ~ 12-02，106 份）已冻结封存 → [`got/archive/node2_node6/README.md`](got/archive/node2_node6/README.md)
 
 ### 非 GOT 已完结计划（[`archive/plans/`](archive/plans/)）
 

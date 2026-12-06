@@ -3,7 +3,7 @@
 """GOT Node 2 canonical model screen (offline, exploratory).
 
 预注册:
-  docs/got/plans/GOT_NODE2_CANONICAL_MODEL_SCREEN_PREREGISTRATION_20261129.md
+  docs/got/archive/node2_node6/GOT_NODE2_CANONICAL_MODEL_SCREEN_PREREGISTRATION_20261129.md
 
 家族: l2 / l1 / elasticnet / hist_gbdt / regime_l2 / top-k subset
 选择: train purged CV；2026 仅 diagnostic，不参与选择。
@@ -47,7 +47,7 @@ TOPK_C = 10.0
 
 DEDUP_JSON = ROOT / "data" / "_replay" / "node2_canonical_dedup.json"
 DATASET = ROOT / "data" / "_replay" / "node2_single_ranking_dataset.npz"
-PREREG = ROOT / "docs" / "got" / "plans" / "GOT_NODE2_CANONICAL_MODEL_SCREEN_PREREGISTRATION_20261129.md"
+PREREG = ROOT / "docs" / "got" / "archive" / "node2_node6" / "GOT_NODE2_CANONICAL_MODEL_SCREEN_PREREGISTRATION_20261129.md"
 JSON_DEFAULT = ROOT / "data" / "_replay" / "node2_canonical_model_screen.json"
 
 # 强正则 -> 弱正则（并列时保留更强者）；scale fix 后按标准 C/alpha 扩网格

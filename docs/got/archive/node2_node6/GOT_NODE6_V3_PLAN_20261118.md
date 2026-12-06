@@ -3,7 +3,7 @@
 > 日期：2026-11-18（审核后修订 v2）
 > 锚点：`f784707`（Node 2 `ma60_bias` 短名单主键转正）+ 工作区 Phase 3 闸门消融清理
 > 性质：**Node 6 选择核心整体替换 + Node 4 AI 新闻归属供数**；三参数（硬否决集 / A6 形态 / N）由预注册回测决定，不预设。
-> 关联计划：[`.qoder/plans/Node2因子校准与Node6闸门清理_c80d9a3c.md`](../../../.qoder/plans/Node2因子校准与Node6闸门清理_c80d9a3c.md)
+> 关联计划：[`.qoder/plans/Node2因子校准与Node6闸门清理_c80d9a3c.md`](../../../../.qoder/plans/Node2因子校准与Node6闸门清理_c80d9a3c.md)
 > 关联报告：`GOT_NODE6_GATE_ABLATION_REPORT_20261118.md`、`GOT_NODE2_MA60_RANKING_PROMOTION_20261118.md`
 >
 > **2026-11-23 裁决（覆盖下游条款）**：v2 不作基准；Phase 4 生产影子作废；v3 回测达稳定胜率/收益即直接切换。

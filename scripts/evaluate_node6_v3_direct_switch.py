@@ -22,8 +22,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-PREREG = ROOT / "docs" / "got" / "plans" / "GOT_NODE6_V3_DIRECT_SWITCH_PREREGISTRATION_20261123.md"
-THRESHOLDS = ROOT / "docs" / "got" / "plans" / "GOT_NODE6_V3_DIRECT_SWITCH_THRESHOLDS_20261123.json"
+PREREG = ROOT / "docs" / "got" / "archive" / "node2_node6" / "GOT_NODE6_V3_DIRECT_SWITCH_PREREGISTRATION_20261123.md"
+THRESHOLDS = ROOT / "docs" / "got" / "archive" / "node2_node6" / "GOT_NODE6_V3_DIRECT_SWITCH_THRESHOLDS_20261123.json"
 OUT_DIR = ROOT / "data" / "_replay"
 STAGES = {
     "veto_aperture": OUT_DIR / "node6_v3_veto_aperture.json",

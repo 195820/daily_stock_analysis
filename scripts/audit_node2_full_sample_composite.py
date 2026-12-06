@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """GOT Node 2 全样本复合 / 聚簇基准（离线只读，不切生产）。
 
-预注册：`docs/got/plans/GOT_NODE2_FULL_SAMPLE_COMPOSITE_PREREGISTRATION_20261127.md`
+预注册：`docs/got/archive/node2_node6/GOT_NODE2_FULL_SAMPLE_COMPOSITE_PREREGISTRATION_20261127.md`
 
 回答：单因子全样本面板之外，既有 V3 冻结复合权重与 V3 聚簇在新 Y/S 上是否有效。
 - 不重新拟合、不搜索新因子、不调阈值；
@@ -45,7 +45,7 @@ BLOCK_LEN = 5
 N_BOOTSTRAP = 2000
 SEED = 42
 V3_CACHE = ROOT / "data" / "_replay" / "node2_weighted_composite_v3.json"
-PREREG = "docs/got/plans/GOT_NODE2_FULL_SAMPLE_COMPOSITE_PREREGISTRATION_20261127.md"
+PREREG = "docs/got/archive/node2_node6/GOT_NODE2_FULL_SAMPLE_COMPOSITE_PREREGISTRATION_20261127.md"
 
 PRIMARY = (
     "v3_logit",

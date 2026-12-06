@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """GOT Node 2 dedup77 + event trigger/intensity ablation (offline).
 
-预注册:`docs/got/plans/GOT_NODE2_DEDUP_EVENT_PREREGISTRATION_20261130.md`
+预注册:`docs/got/archive/node2_node6/GOT_NODE2_DEDUP_EVENT_PREREGISTRATION_20261130.md`
 - base80: 80 units, midrank + fillna(0.5)
 - dedup77: drop c_reversal_5 / vwap_dev20 / breadth_price_divergence_5
 - event86: 6 sparse event factors -> trigger + intensity rank

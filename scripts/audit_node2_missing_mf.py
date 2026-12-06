@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """GOT Node 2 missing-value / max_features / max_iter ablation (offline).
 
-预注册:`docs/got/plans/GOT_NODE2_MISSING_MF_PREREGISTRATION_20261130.md`
+预注册:`docs/got/archive/node2_node6/GOT_NODE2_MISSING_MF_PREREGISTRATION_20261130.md`
 - base: NaN -> 0.5, max_features=1.0, 200 trees, coverage 0.8
 - fill_mf07: NaN -> 0.5, max_features=0.7
 - nan: raw NaN, max_features=1.0

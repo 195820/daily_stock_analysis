@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Node 2 combination / information-increment controls (offline).
 
-预注册:`docs/got/plans/GOT_NODE2_COMBINATION_PREREGISTRATION_20261130.md`
+预注册:`docs/got/archive/node2_node6/GOT_NODE2_COMBINATION_PREREGISTRATION_20261130.md`
 - reg_d2_150; reg_d2_150_decay (H=250);
 - rank_delta (Fold0 top15, 3d/5d rank delta);
 - regime_ctx (dispersion / turnover / momentum concentration, 252d pct).

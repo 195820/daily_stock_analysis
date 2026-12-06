@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """GOT Node 2 gap-filter diagnostic (offline).
 
-预注册:`docs/got/plans/GOT_NODE2_GAP_FILTER_PREREGISTRATION_20261130.md`
+预注册:`docs/got/archive/node2_node6/GOT_NODE2_GAP_FILTER_PREREGISTRATION_20261130.md`
 - nogap: 1=top30, 0=其余
 - gap30: 1=top30, 0=bottom50, 剔除 30%-50%
 - gap20: 1=top20%, 0=bottom50, 剔除 20%-50%

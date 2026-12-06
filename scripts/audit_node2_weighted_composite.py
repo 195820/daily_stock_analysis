@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Node 2 加权多因子复合（预注册 2026-11-26，冻结口径，离线只读）。
 
-预注册：`docs/got/plans/GOT_NODE2_WEIGHTED_COMPOSITE_PREREGISTRATION_20261126.md`
+预注册：`docs/got/archive/node2_node6/GOT_NODE2_WEIGHTED_COMPOSITE_PREREGISTRATION_20261126.md`
 
 回答：**先确认因子，再拟合非负线性权重，能否在 OOS 上超过当前生产单因子
 `c_ma60_bias`？**
@@ -1418,7 +1418,7 @@ def _finish(
         "meta": {
             "generated_at": datetime.now().isoformat(timespec="seconds"),
             "preregistration": (
-                "docs/got/plans/GOT_NODE2_WEIGHTED_COMPOSITE_PREREGISTRATION_20261126.md"
+                "docs/got/archive/node2_node6/GOT_NODE2_WEIGHTED_COMPOSITE_PREREGISTRATION_20261126.md"
             ),
             "protocol": {
                 "k": K_DEFAULT,

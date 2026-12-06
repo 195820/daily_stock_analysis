@@ -67,6 +67,13 @@
 
 > 同轮另有两份**现行**文档按「计划单一落点」条款自仓库根移入 [`../plans/`](../plans/)（非归档）：`外网对标实施_PLAN.md` → `plans/外网对标实施计划_20261011.md`；`GOT_问题分析_PLAN.md` → `plans/regime与数据流断路_文献对照分析_20261011.md`——带路径引用均已同步改指。
 
+### 一之补③ · 2026-12-05 研究线封存
+
+| 子目录 | 原位置 | 性质 | 被什么取代 / 收口 |
+|---|---|---|---|
+| [`node2_node6/`](node2_node6/README.md) | `docs/got/plans/`（106 份：105 md + 1 阈值 JSON） | Node 2 孔径/召回与 Node 6 v3/v4 研究线的预注册、报告与方法稿（2026-11-16 ~ 12-02） | 全部证伪或 stop；生产继续 `ma60_bias` + Node 6 v2。预注册与阈值 JSON 零字节改动，仅 5 份报告修正搬迁后的相对链接；逐份结论见子目录 README |
+| [`research_drafts/`](research_drafts/README.md) | 仓库根目录（5 份未跟踪草稿） | v6/v7/v7.5 与召回架构的研究草稿 | 已被 `docs/got/plans/` 内的正式预注册取代；对应关系见子目录 README |
+
 ---
 
 ## 二、已实施并完成验收的内容（清单）
@@ -157,7 +164,7 @@
 3. **两条已被作者声明的"作废"**，引用前务必注意：
    - `got_impl_review_0911.md` §0–§10 的**红线达标总表已过期**（作者原话："记录的是修复轮之前的状态……勿单独引用"）；
    - `E3_fixes_summary.md` 的声明**与真实改动不符**（改 2 个文件 vs 实际 13 个 tracked + 1 个新模块）。
-4. **本目录不再更新**。当前有效的待实施项见 [`backlog.md`](../backlog.md)，待验证/影子期项见 [`verification.md`](../verification.md)，待实施计划见 [`../plans/`](../plans/)（导航入口 [`README.md`](../README.md)）。
+4. **本目录不再更新**（子目录 `node2_node6/`、`research_drafts/` 于 2026-12-05 一次性收入，此后同样不再更新）。当前有效的待实施项见 [`backlog.md`](../backlog.md)，待验证/影子期项见 [`verification.md`](../verification.md)，待实施计划见 [`../plans/`](../plans/)（导航入口 [`README.md`](../README.md)）。
 5. **2026-09-15 新增**：T1/T1-H 影子产物文件（`shadow_t1.json` / `shadow_t1h.json`），与 A5 的 `agent_glue.json` 对称，由 `portfolio_decision._save_shadow_records()` 落盘到 `data/got_daily/{date}/`，供 `archive._render_shadow_section()` 渲染到 `reasoning.md` 末尾。详见 [`verification.md`](../verification.md) §2 末尾。
 
 ---

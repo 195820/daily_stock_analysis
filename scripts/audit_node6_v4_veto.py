@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Node 6 v4 否决与折叠离线审计（B 段门禁 2，零生产写入）。
 
-预注册：`docs/got/plans/GOT_NODE6_V4_RECALL_PREREGISTRATION_20261202.md`
+预注册：`docs/got/archive/node2_node6/GOT_NODE6_V4_RECALL_PREREGISTRATION_20261202.md`
 
 口径（冻结，第二轮）：
   1. 并集层与 A 段完全一致（LLM relations 缓存 ∪ T2 资金 Z-Score），B 段不调 LLM。
@@ -59,7 +59,7 @@ from src.got.node6.recall import (  # noqa: E402
 )
 
 DEFAULT_OUT = ROOT / "data" / "_replay" / "node6_v4_veto.json"
-PREREG_PATH = ROOT / "docs" / "got" / "plans" / "GOT_NODE6_V4_RECALL_PREREGISTRATION_20261202.md"
+PREREG_PATH = ROOT / "docs" / "got" / "archive" / "node2_node6" / "GOT_NODE6_V4_RECALL_PREREGISTRATION_20261202.md"
 
 #: 基线（不含 extreme_overheat）
 BASELINE_VETO_KEYS: tuple[str, ...] = ("stale", "invalid_data", "negative_catalyst")

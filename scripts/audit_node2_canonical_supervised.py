@@ -3,7 +3,7 @@
 """GOT Node 2 canonical supervised layer (offline, train-fit).
 
 预注册:
-  docs/got/plans/GOT_NODE2_CANONICAL_SUPERVISED_PREREGISTRATION_20261129.md
+  docs/got/archive/node2_node6/GOT_NODE2_CANONICAL_SUPERVISED_PREREGISTRATION_20261129.md
 
 - 特征: 71 组 canonical 分数（结构冻结自 node2_canonical_dedup.json）
 - 模型: 有符号 L2 logistic, class-balanced(0.5/0.5), λ via 4-fold purged daily CV
@@ -49,7 +49,7 @@ MIN_GROUP_SHARE = 0.80
 
 DEDUP_JSON = ROOT / "data" / "_replay" / "node2_canonical_dedup.json"
 DATASET = ROOT / "data" / "_replay" / "node2_single_ranking_dataset.npz"
-PREREG = ROOT / "docs" / "got" / "plans" / "GOT_NODE2_CANONICAL_SUPERVISED_PREREGISTRATION_20261129.md"
+PREREG = ROOT / "docs" / "got" / "archive" / "node2_node6" / "GOT_NODE2_CANONICAL_SUPERVISED_PREREGISTRATION_20261129.md"
 JSON_DEFAULT = ROOT / "data" / "_replay" / "node2_canonical_supervised.json"
 
 

@@ -3,7 +3,7 @@
 """Node 2 B 残余单因子探针（第二轮，独立预注册）。
 
 预注册：
-`docs/got/plans/GOT_NODE2_B_RESIDUAL_PREREGISTRATION_20261117.md`
+`docs/got/archive/node2_node6/GOT_NODE2_B_RESIDUAL_PREREGISTRATION_20261117.md`
 
 只补第一轮未测的 B 层残余：launch 6 维软分/拆项、ambush 4 维完整复合/低位/吸筹/试盘、
 FAST 3 日涨幅。口径与第一轮一致（T+5 quiet8、容量日、配对差、OOS block CI），
@@ -446,7 +446,7 @@ def run(
         "meta": {
             "generated_at": datetime.now().isoformat(timespec="seconds"),
             "preregistration": (
-                "docs/got/plans/GOT_NODE2_B_RESIDUAL_PREREGISTRATION_20261117.md"
+                "docs/got/archive/node2_node6/GOT_NODE2_B_RESIDUAL_PREREGISTRATION_20261117.md"
             ),
             "train_window": f"{train_window[0]}~{train_window[1]}",
             "oos_window": f"{oos_window[0]}~{oos_window[1]}",

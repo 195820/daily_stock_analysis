@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Node 6 v4 召回层离线审计（A 段门禁 1，零生产写入）。
 
-预注册：`docs/got/plans/GOT_NODE6_V4_RECALL_PREREGISTRATION_20261202.md`
+预注册：`docs/got/archive/node2_node6/GOT_NODE6_V4_RECALL_PREREGISTRATION_20261202.md`
 
 口径（冻结，第二轮）：
   1. 二路并集：LLM 全量事件归属 ∪ T2 资金提名（自身时序 Z-Score，前序观测 < 15 日
@@ -66,7 +66,7 @@ ARCHIVE_ROOT = ROOT / "data" / "got_daily"
 BOARD_CACHE = ROOT / "data" / "_replay" / "board_ohlcv_cache.json"
 DATASET_CACHE = ROOT / "data" / "_replay" / "node2_single_ranking_dataset.npz"
 DEDUP_CACHE = ROOT / "data" / "_replay" / "node2_canonical_dedup.json"
-PREREG_PATH = ROOT / "docs" / "got" / "plans" / "GOT_NODE6_V4_RECALL_PREREGISTRATION_20261202.md"
+PREREG_PATH = ROOT / "docs" / "got" / "archive" / "node2_node6" / "GOT_NODE6_V4_RECALL_PREREGISTRATION_20261202.md"
 
 DEFAULT_OUT = ROOT / "data" / "_replay" / "node6_v4_recall_r2.json"
 DEFAULT_RELATIONS_DIR = ROOT / "data" / "_replay" / "node6_v4_recall_r2"

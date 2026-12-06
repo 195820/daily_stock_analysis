@@ -3,7 +3,7 @@
 """GOT Node 2 canonical factor dedup / clustering (offline, train-only, no target).
 
 方法规格（v2，冻结）:
-  docs/got/plans/GOT_NODE2_FACTOR_DEDUP_CLUSTER_METHOD_20261129.md
+  docs/got/archive/node2_node6/GOT_NODE2_FACTOR_DEDUP_CLUSTER_METHOD_20261129.md
 
 执行顺序:
   S1 可入性（含预热 lead）
@@ -81,7 +81,7 @@ MIN_UNIVERSE = 15
 
 DATASET = ROOT / "data" / "_replay" / "node2_single_ranking_dataset.npz"
 BOARD_CACHE = ROOT / "data" / "_replay" / "board_ohlcv_cache.json"
-METHOD_DOC = ROOT / "docs" / "got" / "plans" / "GOT_NODE2_FACTOR_DEDUP_CLUSTER_METHOD_20261129.md"
+METHOD_DOC = ROOT / "docs" / "got" / "archive" / "node2_node6" / "GOT_NODE2_FACTOR_DEDUP_CLUSTER_METHOD_20261129.md"
 JSON_DEFAULT = ROOT / "data" / "_replay" / "node2_canonical_dedup.json"
 
 # S2：语义同一性（公式判同；静态表，不允许按相关性自动生成）

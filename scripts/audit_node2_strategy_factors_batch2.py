@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """GOT Node 2 策略 skill 因子批 2（离线只读，不切生产）。
 
-预注册：`docs/got/plans/GOT_NODE2_STRATEGY_FACTORS_BATCH2_PREREGISTRATION_20261129.md`
+预注册：`docs/got/archive/node2_node6/GOT_NODE2_STRATEGY_FACTORS_BATCH2_PREREGISTRATION_20261129.md`
 
 - 来源：`strategies/bull_trend.yaml` / `ma_golden_cross.yaml` /
   `volume_breakout.yaml` / `bottom_volume.yaml` / `dragon_head.yaml`；
@@ -49,7 +49,7 @@ from scripts.phase5_extended_audit import _board_indices  # noqa: E402
 
 BOARD_CACHE = ROOT / "data" / "_replay" / "board_ohlcv_cache.json"
 OOS_END = "2026-11-02"
-PREREG = "docs/got/plans/GOT_NODE2_STRATEGY_FACTORS_BATCH2_PREREGISTRATION_20261129.md"
+PREREG = "docs/got/archive/node2_node6/GOT_NODE2_STRATEGY_FACTORS_BATCH2_PREREGISTRATION_20261129.md"
 JSON_DEFAULT = ROOT / "data" / "_replay" / "node2_strategy_factors_batch2.json"
 
 STRATEGY_FACTORS: tuple[tuple[str, int, str], ...] = (

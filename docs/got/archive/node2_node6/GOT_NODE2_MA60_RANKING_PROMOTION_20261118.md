@@ -3,7 +3,7 @@
 > 性质：**生产排序键变更 + 事后验证**（非影子态）。用户 2026-11-18 裁决：
 > 「6f 停止，按之前最优解 `c_ma60_bias` 做转正」。本文是这次转正的完整版本记录，
 > 关联 [`GOT_NODE2_FACTOR_HORIZON_REPORT_20261117.md`](GOT_NODE2_FACTOR_HORIZON_REPORT_20261117.md) §8
-> 与 [`../verification.md`](../verification.md) 2026-11-18 条。
+> 与 [`../../verification.md`](../../verification.md) 2026-11-18 条。
 
 ## 0. 结论
 
@@ -116,5 +116,5 @@ train 58 / OOS 516；θ_N=8%×sqrt(N/5)；block bootstrap 2000 次、块长=N、
 - 预注册：`GOT_NODE2_FACTOR_HORIZON_PREREGISTRATION_20261117.md`
 - 探针报告：`GOT_NODE2_FACTOR_HORIZON_REPORT_20261117.md`（§8 后续裁决）
 - 组合阶梯：`GOT_NODE2_COMBINATION_BLOCK_EQUAL_REPORT_20261117.md`（`stop_6f1`）
-- 决策登记：`../verification.md` 2026-11-18 条
-- 变更日志：`../../CHANGELOG.md` `[Unreleased]`
+- 决策登记：`../../verification.md` 2026-11-18 条
+- 变更日志：`../../../CHANGELOG.md` `[Unreleased]`

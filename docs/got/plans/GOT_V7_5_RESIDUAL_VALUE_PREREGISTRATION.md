@@ -2,7 +2,7 @@
 
 - 日期：2026-12-04
 - 状态：**冻结后执行**；本文件写定所有阈值/权重/池定义/门禁，2026 OOS 只开盒一次。
-- 来源方案：仓库根 `got_v7_5.md`（v7.5 Draft）。
+- 来源方案：[`../archive/research_drafts/got_v7_5.md`](../archive/research_drafts/got_v7_5.md)（v7.5 Draft，原仓库根）。
 - 性质：纯离线研究 + 只读雷达；生产 v2 零写入、零 LLM、零网络依赖。
 
 ## 0. 数据边界与窗口修正

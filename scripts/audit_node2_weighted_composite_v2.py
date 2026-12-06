@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Node 2 加权多因子复合 V2（预注册 2026-11-26，冻结口径，离线只读）。
 
-预注册：`docs/got/plans/GOT_NODE2_WEIGHTED_COMPOSITE_V2_PREREGISTRATION_20261126.md`
+预注册：`docs/got/archive/node2_node6/GOT_NODE2_WEIGHTED_COMPOSITE_V2_PREREGISTRATION_20261126.md`
 
 与 V1 的唯一差异：
 1. 因子确认**只在完整 80% dev 上做一次**（不逐折重选）；
@@ -78,7 +78,7 @@ from scripts.audit_node2_weighted_composite import (  # noqa: E402
     split_holdout,
 )
 
-V2_PROTOCOL = "docs/got/plans/GOT_NODE2_WEIGHTED_COMPOSITE_V2_PREREGISTRATION_20261126.md"
+V2_PROTOCOL = "docs/got/archive/node2_node6/GOT_NODE2_WEIGHTED_COMPOSITE_V2_PREREGISTRATION_20261126.md"
 BOOTSTRAP_B = 20
 BOOTSTRAP_BLOCK = 20
 BOOTSTRAP_SEED = 42
@@ -719,7 +719,7 @@ def _finish(
             "generated_at": datetime.now().isoformat(timespec="seconds"),
             "protocol": V2_PROTOCOL,
             "previous": (
-                "docs/got/plans/GOT_NODE2_WEIGHTED_COMPOSITE_REPORT_20261126.md"
+                "docs/got/archive/node2_node6/GOT_NODE2_WEIGHTED_COMPOSITE_REPORT_20261126.md"
             ),
             "exploratory": True,
             "production_switch": False,

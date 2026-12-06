@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """GOT Node 2 新 Y 复合（离线只读，不切生产）。
 
-预注册：`docs/got/plans/GOT_NODE2_NEW_Y_COMPOSITE_PREREGISTRATION_20261127.md`
+预注册：`docs/got/archive/node2_node6/GOT_NODE2_NEW_Y_COMPOSITE_PREREGISTRATION_20261127.md`
 
 只复用 V3 的 9 簇成员表；不复用 V3 的 reps/weights/IC/holdout。
 - 新 Y = 每日 U5 top30；
@@ -52,7 +52,7 @@ TRAIN_END = "2025-12-31"
 LAMBDA_GRID = (0.01, 0.1, 1.0, 10.0)
 CV_FRACS = (0.40, 0.55, 0.70, 0.85)
 CV_VAL_FRAC = 0.15
-PREREG = "docs/got/plans/GOT_NODE2_NEW_Y_COMPOSITE_PREREGISTRATION_20261127.md"
+PREREG = "docs/got/archive/node2_node6/GOT_NODE2_NEW_Y_COMPOSITE_PREREGISTRATION_20261127.md"
 
 
 def _class_weights(y: np.ndarray) -> np.ndarray:

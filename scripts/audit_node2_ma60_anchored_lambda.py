@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """GOT Node 2 ma60 锚定 + 单因子 λ 扫描（离线只读）。
 
-预注册：`docs/got/plans/GOT_NODE2_MA60_ANCHORED_SINGLE_FACTOR_PREREGISTRATION_20261127.md`
+预注册：`docs/got/archive/node2_node6/GOT_NODE2_MA60_ANCHORED_SINGLE_FACTOR_PREREGISTRATION_20261127.md`
 
 口径：
 - 主 target：U5 top30（每日 30 个正例）；
@@ -59,7 +59,7 @@ CV_FRACS = (0.40, 0.55, 0.70, 0.85)
 CV_VAL_FRAC = 0.15
 LAMBDA_GRID = (0.0, 0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0)
 RISK_PROXIES = frozenset(("b_vol20", "c_atr14_pct"))
-PREREG = "docs/got/plans/GOT_NODE2_MA60_ANCHORED_SINGLE_FACTOR_PREREGISTRATION_20261127.md"
+PREREG = "docs/got/archive/node2_node6/GOT_NODE2_MA60_ANCHORED_SINGLE_FACTOR_PREREGISTRATION_20261127.md"
 JSON_DEFAULT = ROOT / "data" / "_replay" / "node2_ma60_anchored_lambda.json"
 
 

@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """技术簇 8 代表因子按冻结 Y_high 复核（离线只读）。
 
-预注册：`docs/got/plans/GOT_NODE2_TECH_CLUSTER_YHIGH_REEVAL_PREREGISTRATION_20261128.md`
+预注册：`docs/got/archive/node2_node6/GOT_NODE2_TECH_CLUSTER_YHIGH_REEVAL_PREREGISTRATION_20261128.md`
 
 - Y_high = 每日 U5 top30（N=5，K=30）；不是 quiet8。
 - 复用初版 8 簇代表，不重聚簇、不重选代表。
@@ -51,7 +51,7 @@ from scripts.phase5_extended_audit import _board_indices  # noqa: E402
 
 BOARD_CACHE = ROOT / "data" / "_replay" / "board_ohlcv_cache.json"
 OLD_JSON = ROOT / "data" / "_replay" / "node2_tech_cluster_subsets.json"
-PREREG = "docs/got/plans/GOT_NODE2_TECH_CLUSTER_YHIGH_REEVAL_PREREGISTRATION_20261128.md"
+PREREG = "docs/got/archive/node2_node6/GOT_NODE2_TECH_CLUSTER_YHIGH_REEVAL_PREREGISTRATION_20261128.md"
 JSON_DEFAULT = ROOT / "data" / "_replay" / "node2_tech_cluster_yhigh.json"
 
 

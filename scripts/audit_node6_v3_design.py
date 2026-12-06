@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Node 6 v3 预注册回测（Phase 3）：veto / a6 / n / compare。
 
-只读离线；口径见 `docs/got/plans/GOT_NODE6_V3_PREREGISTRATION_20261118.md`。
+只读离线；口径见 `docs/got/archive/node2_node6/GOT_NODE6_V3_PREREGISTRATION_20261118.md`。
 - 价格层：`board_ohlcv_cache` 358 板 × 581 日；T+1 open → T+h close。
 - 证据层：32 日 raw_news ∩ agent_glue 归档；R/G 评分用归档 contexts 重算。
 - 基准：B0 = 短名单等权（无 Node 6 精度）。
@@ -42,9 +42,9 @@ from src.got.schemas import MarketRegime, SemanticGlueResult  # noqa: E402
 CACHE = ROOT / "data" / "_replay" / "board_ohlcv_cache.json"
 ARCHIVE_ROOT = ROOT / "data" / "got_daily"
 OUT_DIR = ROOT / "data" / "_replay"
-PREREG = ROOT / "docs" / "got" / "plans" / "GOT_NODE6_V3_PREREGISTRATION_20261118.md"
-PREREG_DIRECT = ROOT / "docs" / "got" / "plans" / "GOT_NODE6_V3_DIRECT_SWITCH_PREREGISTRATION_20261123.md"
-THRESHOLDS = ROOT / "docs" / "got" / "plans" / "GOT_NODE6_V3_DIRECT_SWITCH_THRESHOLDS_20261123.json"
+PREREG = ROOT / "docs" / "got" / "archive" / "node2_node6" / "GOT_NODE6_V3_PREREGISTRATION_20261118.md"
+PREREG_DIRECT = ROOT / "docs" / "got" / "archive" / "node2_node6" / "GOT_NODE6_V3_DIRECT_SWITCH_PREREGISTRATION_20261123.md"
+THRESHOLDS = ROOT / "docs" / "got" / "archive" / "node2_node6" / "GOT_NODE6_V3_DIRECT_SWITCH_THRESHOLDS_20261123.json"
 A6_REPLAY_DIR = ROOT / "data" / "_replay" / "node6_v3_a6"
 ATTR_DIR = ROOT / "data" / "_replay" / "node4_attribution_price_prefilter"
 ATTR_COMPARE = ROOT / "data" / "_replay" / "node4_attribution_price_prefilter_compare" / "summary.json"

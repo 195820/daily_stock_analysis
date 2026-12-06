@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Node 2 time-decay independent validation (offline).
 
-预注册:`docs/got/plans/GOT_NODE2_DECAY_VALIDATION_PREREGISTRATION_20261130.md`
+预注册:`docs/got/archive/node2_node6/GOT_NODE2_DECAY_VALIDATION_PREREGISTRATION_20261130.md`
 - base77 / base77_decay / reg_d2_150_decay;
 - static OOS + quarterly walk-forward (5-day embargo).
 不切生产。

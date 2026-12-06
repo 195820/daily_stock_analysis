@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """GOT Node 2 经典技术因子聚簇 + 代表因子全子集（离线只读）。
 
-预注册：`docs/got/plans/GOT_NODE2_TECH_CLUSTER_SUBSETS_PREREGISTRATION_20261128.md`
+预注册：`docs/got/archive/node2_node6/GOT_NODE2_TECH_CLUSTER_SUBSETS_PREREGISTRATION_20261128.md`
 
 25 个经典技术因子 → 训练段聚 8 簇 → 每簇一个代表 → 255 个非空子集；
 主指标 T+5 quiet8 recall@30；OOS 全部报告；255 p 一次 BH。
@@ -44,7 +44,7 @@ OOS_END = "2026-11-02"
 N_CLUSTERS = 8
 QUIET_THRESHOLD = 0.08
 COST = 0.002
-PREREG = "docs/got/plans/GOT_NODE2_TECH_CLUSTER_SUBSETS_PREREGISTRATION_20261128.md"
+PREREG = "docs/got/archive/node2_node6/GOT_NODE2_TECH_CLUSTER_SUBSETS_PREREGISTRATION_20261128.md"
 JSON_DEFAULT = ROOT / "data" / "_replay" / "node2_tech_cluster_subsets.json"
 
 # key, direction, human formula

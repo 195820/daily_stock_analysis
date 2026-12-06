@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Phase 6c：阈值 population 召回探针（只读离线，不写生产）。
 
-预注册：`docs/got/plans/GOT_NODE2_PHASE6C_PREREGISTRATION_20261116.md`
+预注册：`docs/got/archive/node2_node6/GOT_NODE2_PHASE6C_PREREGISTRATION_20261116.md`
 （本脚本运行前已冻结口径；运行后只回填读数，不改定义）。
 
 主指标（T+5、绝对≥8%、容量充足日、安静赢家）：
@@ -328,7 +328,7 @@ def run(
         "meta": {
             "generated_at": datetime.now().isoformat(timespec="seconds"),
             "preregistration": (
-                "docs/got/plans/GOT_NODE2_PHASE6C_PREREGISTRATION_20261116.md"
+                "docs/got/archive/node2_node6/GOT_NODE2_PHASE6C_PREREGISTRATION_20261116.md"
             ),
             "train_window": f"{train_window[0]}~{train_window[1]}",
             "oos_window": f"{oos_window[0]}~{oos_window[1]}",

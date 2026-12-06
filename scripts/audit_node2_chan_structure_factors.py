@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """GOT Node 2 缠论结构因子（离线只读，不切生产）。
 
-预注册：`docs/got/plans/GOT_NODE2_CHAN_STRUCTURE_FACTORS_PREREGISTRATION_20261129.md`
+预注册：`docs/got/archive/node2_node6/GOT_NODE2_CHAN_STRUCTURE_FACTORS_PREREGISTRATION_20261129.md`
 
 - 来源：`strategies/chan_theory.yaml` + `wave_theory` / `box_oscillation` /
   `one_yang_three_yin` / `shrink_pullback` 中可计算的价格结构；
@@ -42,7 +42,7 @@ TRAIN_END = "2025-12-31"
 OOS_START = "2026-01-05"
 OOS_END = "2026-11-02"
 PURGE_DAYS = 5
-PREREG = "docs/got/plans/GOT_NODE2_CHAN_STRUCTURE_FACTORS_PREREGISTRATION_20261129.md"
+PREREG = "docs/got/archive/node2_node6/GOT_NODE2_CHAN_STRUCTURE_FACTORS_PREREGISTRATION_20261129.md"
 JSON_DEFAULT = ROOT / "data" / "_replay" / "node2_chan_structure_factors.json"
 
 CHAN_FACTORS: tuple[tuple[str, int, str], ...] = (

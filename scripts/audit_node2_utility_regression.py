@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Node 2 truncated-utility regression / NaN control (offline).
 
-预注册:`docs/got/plans/GOT_NODE2_UTILITY_REGRESSION_PREREGISTRATION_20261130.md`
+预注册:`docs/got/archive/node2_node6/GOT_NODE2_UTILITY_REGRESSION_PREREGISTRATION_20261130.md`
 - base77 vs clf_nan vs reg_fill05 vs reg_nan;
 - target: Top1-10=1.0, 11-30=0.6, 31-60=0.15, rest 0;
 - HGBRegressor squared_error, no extra sample weights.
