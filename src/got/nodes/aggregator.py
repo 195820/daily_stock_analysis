@@ -2010,7 +2010,7 @@ class AggregatorNode:
         _evidence_text = "\n".join(evidence_lines)
 
         # ── 资金类型方位（GOT_NODE6_CAPITAL_POSITION_IN_PROMPT=1 才进 prompt；默认 0）──
-        capital_position_block = self._capital_position_prompt_block(capital)
+        capital_position_block = AggregatorNode._capital_position_prompt_block(capital)
 
         # ── C-P12 变体文案区块（只替换任务1 的 unknown 行与任务3 整块，其余两版共用）──
         if variant == "b":
@@ -5549,11 +5549,12 @@ class AggregatorNode:
                      "boards_exclusive 可加总，boards_overlapping 会重复计数"),
         }
 
-    def _capital_position_prompt_block(self, capital: Optional[CapitalContext]) -> str:
+    @staticmethod
+    def _capital_position_prompt_block(capital: Optional[CapitalContext]) -> str:
         """A6 prompt 可选块（`GOT_NODE6_CAPITAL_POSITION_IN_PROMPT=1`，默认 0）。"""
         if os.environ.get("GOT_NODE6_CAPITAL_POSITION_IN_PROMPT", "0") != "1":
             return ""
-        context = self._build_capital_position_context(capital)
+        context = AggregatorNode._build_capital_position_context(capital)
         if not context or not context["boards_exclusive"]:
             return ""
         return (
