@@ -95,6 +95,7 @@
 | [got/backlog.md](got/backlog.md) | **待实施**清单（六类处置、0902 15 项处置表、A6 转正与退役、需裁决事项） |
 | [got/verification.md](got/verification.md) | **待验证 / 影子期**清单（判据、实测值与出处，不落达标判定；**2026-10-10 起含 MEG/FTS/FXG 三道买入侧新闸门判据**；「读数起算」已经 10-12 全流程实跑订正：三闸门时钟自 2026-10-12 起算，另含 GATE-1 / D-3 基线 / bear 拦单留痕等新起算节） |
 | [got/architecture.md](got/architecture.md) | GOT 架构设计 v2.0（基于代码实际实现；⚠️ 正文基线为 0831 快照，**文首时效注记已于 2026-11-16 刷新**：§3 Node 2 已按 node2.v2 重写、§1.4 代码规模已更新，并保留其余已知脱节区清单） |
+| [got/RESEARCH_REDLINES_AND_ASSETS.md](got/RESEARCH_REDLINES_AND_ASSETS.md) | **研究红线与可复用资产总纲（2026-12-06）**：六条已证伪禁区 + 方法论红线 + 四类可复用资产；下一阶段研究计划的唯一前置约束 |
 | [got/archive/decision_brief_openc3_20260928.md](got/archive/decision_brief_openc3_20260928.md) | **历史更正件（已归档）**：OPEN-C3「死分支」事实链已被 2026-10-10 更正头推翻；`range_reversal` 维持观测面已于 2026-10-15 拍板，不再待拍板 |
 
 ### 待实施 / 待批准计划（[`got/plans/`](got/plans/)，按日期；含核验快照）

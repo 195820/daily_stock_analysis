@@ -2,7 +2,7 @@
 
 > 原位置：`docs/got/plans/`；搬迁日 2026-12-05。
 > 预注册与阈值 JSON 零字节改动；仅 5 份报告/计划因搬迁修正了相对链接，正文节号引用仍有效。
-> 本目录不再更新。
+> 本目录不再更新。后续研究前提见 [`../../RESEARCH_REDLINES_AND_ASSETS.md`](../../RESEARCH_REDLINES_AND_ASSETS.md)。
 
 | 文件 | 性质 / 结论 |
 | --- | --- |

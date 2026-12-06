@@ -194,7 +194,7 @@
 
 ### 1.K Node 2 因子校准后续（2026-11-16）
 
-**2026-12-05 冻结封存**：P-1～P-4 随研究线封存，不再排期。相关文档已移入 [`archive/node2_node6/`](archive/node2_node6/)。
+**2026-12-05 冻结封存**：P-1～P-4 随研究线封存，不再排期。相关文档已移入 [`archive/node2_node6/`](archive/node2_node6/)。红线见 [`RESEARCH_REDLINES_AND_ASSETS.md`](RESEARCH_REDLINES_AND_ASSETS.md)。
 
 Phase 1 三实验（[报告](archive/node2_node6/GOT_NODE2_FACTOR_CALIBRATION_20261116.md)）：强度因子在 57 日窗口
 T+5/10/20 方向为负（composite IC −0.075/−0.127/−0.103），5 个候选权重臂 + inverse 的 top3/top5
