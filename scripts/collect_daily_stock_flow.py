@@ -13,9 +13,13 @@
   - 质量门禁先于落盘：脏数据只写失败记录，绝不写 CSV。
 
 用法：
-    python scripts/collect_daily_stock_flow.py                # 当日快照
+    python scripts/collect_daily_stock_flow.py                # 当日快照（legacy 文件名）
     python scripts/collect_daily_stock_flow.py --dry-run      # 取数+QA，不落盘
     python scripts/collect_daily_stock_flow.py --date 2026-12-02 --allow-historical
+    python scripts/collect_daily_stock_flow.py --snapshot-time 13:25
+    python scripts/collect_daily_stock_flow.py --snapshot-time 15:35
+    python scripts/collect_daily_stock_flow.py --snapshot-time 13:25 --force
+    python scripts/collect_daily_stock_flow.py --compute-tail --date 2026-12-02
 """
 
 from __future__ import annotations
@@ -74,6 +78,22 @@ MIN_ROWS = 5000
 MIN_NON_NULL_RATIO = 0.95
 UNIT_MULTIPLIERS = {"亿": 1e8, "万": 1e4}
 EMPTY_TOKENS = {"", "-", "--", "—", "None", "nan", "NaN", "null"}
+
+# GOT v6 双时点快照：`manual` 保持 legacy `<date>.csv`，收盘前/后各一个后缀。
+SNAPSHOT_TIME_TAGS = {"manual": "", "13:25": "1325", "15:35": "1535"}
+SNAPSHOT_TIMES = tuple(SNAPSHOT_TIME_TAGS)
+
+TAIL_COLUMNS = [
+    "trade_date",
+    "code",
+    "name",
+    "net_flow_1325",
+    "net_flow_1535",
+    "net_flow_tail",
+    "amount_1325",
+    "amount_1535",
+    "amount_tail",
+]
 
 
 # ----------------------------------------------------------------------
@@ -165,6 +185,163 @@ def normalize_frame(frame: pd.DataFrame, trade_date: Any) -> pd.DataFrame:
 
 
 # ----------------------------------------------------------------------
+# 纯函数：文件名 / 双时点尾巴流量
+# ----------------------------------------------------------------------
+def snapshot_stem(trade_date: Any, snapshot_time: str = "manual") -> str:
+    """`<date>` + 时点后缀：manual → `<date>`，13:25 → `<date>_1325`。"""
+    if snapshot_time not in SNAPSHOT_TIME_TAGS:
+        raise ValueError(
+            f"invalid snapshot_time {snapshot_time!r}; expected one of "
+            f"{', '.join(SNAPSHOT_TIMES)}"
+        )
+    tag = SNAPSHOT_TIME_TAGS[snapshot_time]
+    date_str = str(trade_date)
+    return f"{date_str}_{tag}" if tag else date_str
+
+
+def snapshot_paths(
+    out_dir: Path, trade_date: Any, snapshot_time: str = "manual"
+) -> tuple[Path, Path]:
+    """返回 `(<stem>.csv, <stem>.meta.json)`；时点决定 stem。"""
+    stem = snapshot_stem(trade_date, snapshot_time)
+    out_dir = Path(out_dir)
+    return out_dir / f"{stem}.csv", out_dir / f"{stem}.meta.json"
+
+
+def _optional_float(value: Any) -> Optional[float]:
+    """标量 → float；None/NaN/空串/非数值 → None（不抛异常）。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        return None
+    if isinstance(value, str):
+        text = value.strip().replace(",", "").replace("，", "").replace(" ", "")
+        if text in EMPTY_TOKENS:
+            return None
+        value = text
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _optional_name(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _diff(later: Optional[float], earlier: Optional[float]) -> Optional[float]:
+    if later is None or earlier is None:
+        return None
+    return later - earlier
+
+
+def tail_flow_rows(
+    rows_1325: list[dict[str, Any]], rows_1535: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """13:25 / 15:35 两份快照按 code 内连接，计算尾盘增量。
+
+    `net_flow_tail = net_flow_1535 - net_flow_1325`，
+    `amount_tail = amount_1535 - amount_1325`；缺任一侧值 → None；
+    name 取 1535 侧；输出按 code 升序。
+    """
+    left: dict[str, dict[str, Any]] = {}
+    for row in rows_1325:
+        code = _normalize_code(row.get("code"))
+        left.setdefault(code, row)
+
+    merged: list[dict[str, Any]] = []
+    for row in rows_1535:
+        code = _normalize_code(row.get("code"))
+        earlier = left.get(code)
+        if earlier is None:
+            continue
+
+        net_1325 = _optional_float(earlier.get("net_flow"))
+        net_1535 = _optional_float(row.get("net_flow"))
+        amount_1325 = _optional_float(earlier.get("amount"))
+        amount_1535 = _optional_float(row.get("amount"))
+        name = _optional_name(row.get("name")) or _optional_name(earlier.get("name"))
+        trade_date = row.get("trade_date") or earlier.get("trade_date")
+
+        merged.append(
+            {
+                "trade_date": trade_date,
+                "code": code,
+                "name": name,
+                "net_flow_1325": net_1325,
+                "net_flow_1535": net_1535,
+                "net_flow_tail": _diff(net_1535, net_1325),
+                "amount_1325": amount_1325,
+                "amount_1535": amount_1535,
+                "amount_tail": _diff(amount_1535, amount_1325),
+            }
+        )
+
+    merged.sort(key=lambda item: item["code"])
+    return merged
+
+
+def read_flow_rows(path: Path) -> list[dict[str, Any]]:
+    """读快照 CSV（code 强制为字符串，保留前导零）。"""
+    frame = pd.read_csv(path, dtype={"code": str})
+    return frame.to_dict("records")
+
+
+def write_tail_snapshot(
+    rows: list[dict[str, Any]],
+    out_dir: Path,
+    trade_date: Any,
+    *,
+    force: bool = False,
+) -> Path:
+    """原子写 `<date>_tail.csv`；已存在且无 force → FileExistsError。"""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / f"{trade_date}_tail.csv"
+    if path.exists() and not force:
+        raise FileExistsError(
+            f"{path} already exists; refusing to overwrite (use --force)"
+        )
+    frame = pd.DataFrame(rows, columns=TAIL_COLUMNS)
+    tmp_path = path.with_name(path.name + ".tmp")
+    frame.to_csv(tmp_path, index=False, encoding="utf-8")
+    os.replace(tmp_path, path)
+    return path
+
+
+def compute_tail(
+    trade_date: Any,
+    out_dir: Path,
+    *,
+    force: bool = False,
+) -> Path:
+    """离线读 `<date>_1325.csv` / `<date>_1535.csv` → 写 `<date>_tail.csv`（零网络）。"""
+    out_dir = Path(out_dir)
+    date_str = str(trade_date)
+    path_1325 = out_dir / f"{date_str}_1325.csv"
+    path_1535 = out_dir / f"{date_str}_1535.csv"
+    missing = [str(path) for path in (path_1325, path_1535) if not path.is_file()]
+    if missing:
+        raise FileNotFoundError(
+            "missing tail input(s): " + ", ".join(missing)
+        )
+    rows = tail_flow_rows(read_flow_rows(path_1325), read_flow_rows(path_1535))
+    return write_tail_snapshot(rows, out_dir, date_str, force=force)
+
+
+# ----------------------------------------------------------------------
 # 纯函数：质量门禁 / 指纹 / 落盘
 # ----------------------------------------------------------------------
 def snapshot_hash(frame: pd.DataFrame) -> str:
@@ -217,14 +394,30 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 
 def write_snapshot(
-    frame: pd.DataFrame, meta: dict[str, Any], out_dir: Path
+    frame: pd.DataFrame,
+    meta: dict[str, Any],
+    out_dir: Path,
+    *,
+    force: bool = False,
 ) -> tuple[Path, Path]:
-    """原子写 `<date>.csv` + `<date>.meta.json`（tmp → replace）。"""
+    """原子写 `<stem>.csv` + `<stem>.meta.json`（tmp → replace）。
+
+    stem 由 `meta["snapshot_time"]` 决定；缺省 manual 保持 legacy `<date>`。
+    目标已存在且无 `force` → FileExistsError（绝不静默覆盖）。
+    """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     trade_date = str(meta["trade_date"])
-    csv_path = out_dir / f"{trade_date}.csv"
-    meta_path = out_dir / f"{trade_date}.meta.json"
+    snapshot_time = str(meta.get("snapshot_time", "manual"))
+    csv_path, meta_path = snapshot_paths(out_dir, trade_date, snapshot_time)
+
+    if not force:
+        existing = [str(path) for path in (csv_path, meta_path) if path.exists()]
+        if existing:
+            raise FileExistsError(
+                f"{', '.join(existing)} already exists; refusing to overwrite "
+                f"(use --force)"
+            )
 
     csv_tmp = csv_path.with_name(csv_path.name + ".tmp")
     frame.to_csv(csv_tmp, index=False, encoding="utf-8")
@@ -329,9 +522,21 @@ def run_once(
     retries: int = 3,
     fetch_fn: Optional[Callable[[], pd.DataFrame]] = None,
     check_trading_day: bool = True,
+    snapshot_time: str = "manual",
+    force: bool = False,
 ) -> int:
     out_dir = Path(out_dir)
     date_str = trade_date.isoformat()
+    csv_path, meta_path = snapshot_paths(out_dir, date_str, snapshot_time)
+
+    if not dry_run and not force and (csv_path.exists() or meta_path.exists()):
+        existing = ", ".join(
+            str(path) for path in (csv_path, meta_path) if path.exists()
+        )
+        logger.error(
+            "%s already exists; refusing to overwrite (use --force)", existing
+        )
+        return 1
 
     if check_trading_day and not is_trading_day(trade_date):
         logger.info("%s is not a trading day; skip", date_str)
@@ -358,6 +563,8 @@ def run_once(
             logger.error("fetch failed (dry-run, nothing written): %s", payload["error"])
         return 1
 
+    snapshot_at = datetime.now().astimezone().isoformat(timespec="seconds")
+
     try:
         frame = normalize_frame(raw_frame, date_str)
     except Exception as exc:
@@ -380,6 +587,7 @@ def run_once(
     gate = quality_gate(frame, _previous_snapshot_hash(out_dir, trade_date))
     summary = {
         "trade_date": date_str,
+        "snapshot_time": snapshot_time,
         "rows": gate["rows"],
         "non_null": gate["non_null"],
         "hash": gate["hash"],
@@ -409,6 +617,8 @@ def run_once(
 
     meta = {
         "trade_date": date_str,
+        "snapshot_time": snapshot_time,
+        "snapshot_at": snapshot_at,
         "fetched_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "source": SOURCE,
         "field_grade": FIELD_GRADE,
@@ -420,7 +630,11 @@ def run_once(
     if dry_run:
         logger.info("dry-run: snapshot passed QA, nothing written")
         return 0
-    csv_path, meta_path = write_snapshot(frame, meta, out_dir)
+    try:
+        csv_path, meta_path = write_snapshot(frame, meta, out_dir, force=force)
+    except FileExistsError as exc:
+        logger.error("%s", exc)
+        return 1
     logger.info("wrote %s and %s", csv_path, meta_path)
     return 0
 
@@ -458,6 +672,22 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="allow a non-today --date (endpoint is realtime; manual testing only)",
     )
+    parser.add_argument(
+        "--snapshot-time",
+        choices=list(SNAPSHOT_TIMES),
+        default="manual",
+        help="snapshot timepoint; manual keeps legacy <date>.csv (default: manual)",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="overwrite an existing snapshot / tail file",
+    )
+    parser.add_argument(
+        "--compute-tail",
+        action="store_true",
+        help="offline: <date>_1325.csv + <date>_1535.csv -> <date>_tail.csv (no network)",
+    )
     return parser
 
 
@@ -468,6 +698,28 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.compute_tail:
+        if not args.date:
+            logger.error("--compute-tail requires --date YYYY-MM-DD")
+            return 2
+        try:
+            tail_date = date.fromisoformat(args.date)
+        except ValueError:
+            logger.error("invalid --date %r (expected YYYY-MM-DD)", args.date)
+            return 2
+        try:
+            tail_path = compute_tail(
+                tail_date.isoformat(), Path(args.out_dir), force=args.force
+            )
+        except FileNotFoundError as exc:
+            logger.error("%s", exc)
+            return 2
+        except FileExistsError as exc:
+            logger.error("%s", exc)
+            return 1
+        logger.info("wrote %s", tail_path)
+        return 0
 
     try:
         trade_date = (
@@ -490,6 +742,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         Path(args.out_dir),
         dry_run=args.dry_run,
         retries=args.retries,
+        snapshot_time=args.snapshot_time,
+        force=args.force,
     )
 
 
