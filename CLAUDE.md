@@ -6,6 +6,8 @@
 
 **→ 参见 [`docs/AGENTS.md`](docs/AGENTS.md)（CLAUDE.md 为其镜像）**
 
+- `.env` 中的任何 API key 仅限应用运行时读取；AI agent / 临时脚本禁止直接读取或借用（含 `export OPENAI_API_KEY=...` 覆盖）发起 LLM/embedding 调用。离线审计需要模型时必须由用户显式授权（如 `--allow-llm` / `GOT_AUDIT_ALLOW_LLM=1`），不得用 `.env` key 自行绕过。
+
 ### GOT 运行规范
 
 - **影子模式输出总结**：当 GOT 运行包含影子模式内容（4.1 超限减仓 `sell_source_shadow`、3b 分歧摘要、T1/T1-H 审查层、GATE-1 tradability、MEG/FTS/FXG 闸门、#14④ jump penalty 等）时，运行完成后必须在终端输出总结，包括：
