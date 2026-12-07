@@ -124,9 +124,9 @@
 3. **首日联调（可选，收盘后显式开启）**
    ```bash
    python scripts/collect_intraday_1330_snapshot.py --skip-fetch --build-supply \
-     --run-got --verify-flow
+     --run-got --semantic-verify --verify-flow
    ```
-   `--run-got` **默认关闭**；只有显式传入时才用 `GOT_NODE6_CORE=v5_defensive GOT_NODE6_SHADOW=1 GOT_DEFENSIVE_SUPPLY_DATE=YYYY-MM-DD` 跑 `main.py --got`，不会在采集脚本里隐式调用 LLM。`--verify-flow` 检查 `capital.json` 的 `evidence.sector_flow.sector_flow_metrics` 非空。
+   `--run-got` **默认关闭**；只有显式传入时才用 `GOT_NODE6_CORE=v5_defensive GOT_NODE6_SHADOW=1 GOT_DEFENSIVE_SUPPLY_DATE=YYYY-MM-DD` 跑 `main.py --got`，不会在采集脚本里隐式调用 LLM。首日联调额外显式加 `--semantic-verify`，令 `GOT_NODE6_SEMANTIC_VERIFY_SHADOW=1`；之后是否每日开启按 shadow_registry 到期纪律决定。`--verify-flow` 检查 `capital.json` 的 `evidence.sector_flow.sector_flow_metrics` 非空。
 
 4. **15–20 个 fresh 交易日后**，只用 `fresh_dates` 做现状口径 vs `Ind-1+Con-A2` 的离线对比；bootstrap 只用于特征 warm-up，不作为前瞻证据。Stage 2 的 10 归档日验收证据必须在 Stage 3 正式计数前补齐。
 

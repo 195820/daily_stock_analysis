@@ -632,11 +632,24 @@ def build_supply(
     }
 
 
-def _run_got(as_of: str, got_args: Sequence[str], timeout: int) -> None:
+def _got_env(as_of: str, *, semantic_verify: bool = False) -> dict[str, str]:
     env = os.environ.copy()
     env["GOT_NODE6_CORE"] = "v5_defensive"
     env["GOT_NODE6_SHADOW"] = "1"
     env["GOT_DEFENSIVE_SUPPLY_DATE"] = str(as_of)[:10]
+    if semantic_verify:
+        env["GOT_NODE6_SEMANTIC_VERIFY_SHADOW"] = "1"
+    return env
+
+
+def _run_got(
+    as_of: str,
+    got_args: Sequence[str],
+    timeout: int,
+    *,
+    semantic_verify: bool = False,
+) -> None:
+    env = _got_env(as_of, semantic_verify=semantic_verify)
     command = [sys.executable, str(ROOT / "main.py"), "--got", *got_args]
     result = subprocess.run(
         command,
@@ -708,6 +721,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--require-fresh", action="store_true", help="require a fresh snapshot for --date")
     parser.add_argument("--run-got", action="store_true", help="run main.py --got with v5 shadow env")
+    parser.add_argument(
+        "--semantic-verify",
+        action="store_true",
+        help="with --run-got, set GOT_NODE6_SEMANTIC_VERIFY_SHADOW=1",
+    )
     parser.add_argument("--got-args", default="", help="extra args for main.py --got")
     parser.add_argument("--got-timeout", type=int, default=5400)
     parser.add_argument("--verify-flow", action="store_true", help="check Node 3 sector_flow_metrics")
@@ -813,7 +831,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
 
     if args.run_got:
-        _run_got(as_of, shlex.split(args.got_args), int(args.got_timeout))
+        _run_got(
+            as_of,
+            shlex.split(args.got_args),
+            int(args.got_timeout),
+            semantic_verify=bool(args.semantic_verify),
+        )
         print(f"[1330] GOT shadow finished for {as_of}")
 
     if args.verify_flow:

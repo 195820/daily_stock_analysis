@@ -160,6 +160,15 @@ def test_build_window_fresh_wins_and_backfills_listed_days(tmp_path: Path):
     assert "2026-12-10" not in set(window["trade_date"])
 
 
+def test_got_env_sets_explicit_shadow_and_semantic_flags():
+    env = module._got_env("2026-12-08", semantic_verify=True)
+    assert env["GOT_NODE6_CORE"] == "v5_defensive"
+    assert env["GOT_NODE6_SHADOW"] == "1"
+    assert env["GOT_DEFENSIVE_SUPPLY_DATE"] == "2026-12-08"
+    assert env["GOT_NODE6_SEMANTIC_VERIFY_SHADOW"] == "1"
+    assert "GOT_NODE6_SEMANTIC_VERIFY_SHADOW" not in module._got_env("2026-12-08")
+
+
 def test_run_got_refuses_bootstrap_only_window(tmp_path: Path):
     bootstrap = pd.DataFrame(
         {
