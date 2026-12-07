@@ -230,5 +230,165 @@ class TestAmbushCandidateBackwardCompat(unittest.TestCase):
         self.assertEqual(c.accum_strength, "legacy")
 
 
+class TestSectorFlowWaterLevel(unittest.TestCase):
+    """测试 v2.2 水位/状态字段（zscore_20d / streak_days / flow_history_days / meta）。
+
+    水位字段只增不改分：3d/5d/主线连流仍按末 5 日口径，因此这里同时回归
+    ``sector_flow_all_5d`` 末 5 日窗口，防止 21 日回读泄漏到旧字段。
+    """
+
+    @staticmethod
+    def _make_data():
+        import pandas as pd
+        concept_df = pd.DataFrame({
+            "名称": ["AI视频", "银行"],
+            "今日净额": [42.0, -10.0],
+        })
+        return {"concept": concept_df, "timestamp": "mock"}
+
+    @staticmethod
+    def _make_series(values, start_day=1):
+        """构造 [(YYYYMMDD, net), ...] 升序序列。"""
+        return [
+            (f"202601{start_day + i:02d}", float(v)) for i, v in enumerate(values)
+        ]
+
+    def test_zscore_streak_and_meta(self):
+        """20 日历史：zscore_20d / 连流 / 历史天数 / meta 全量落位。"""
+        from src.got.nodes.capital_analysis import CapitalAnalysisNode
+
+        # 末 5 日 = [5, -5, 5, 5, 5] → 3d=5.0, 5d=3.0；连流（含当日 42>0）= 4
+        hist = [5.0] * 16 + [-5.0, 5.0, 5.0, 5.0]
+        series = {"AI视频": self._make_series(hist)}
+        node = CapitalAnalysisNode()
+
+        with patch.dict(os.environ, {"DISABLE_NODE3_MULTIDAY": "false"}), patch(
+            "src.got.persistence.load_capital_flow_series",
+            return_value=(series, []),
+        ):
+            _, ev = node._score_sector_flow(self._make_data(), sector_context=None)
+
+        metrics = ev["sector_flow_metrics"]["AI视频"]
+        current = 42.0
+        observations = hist + [current]
+        mean = sum(observations) / len(observations)
+        variance = sum((v - mean) ** 2 for v in observations) / (
+            len(observations) - 1
+        )
+        expected_z = round((current - mean) / (variance ** 0.5), 4)
+
+        self.assertAlmostEqual(metrics["zscore_20d"], expected_z, places=4)
+        self.assertEqual(metrics["zscore_20d_n"], 21)
+        self.assertEqual(metrics["streak_days"], 4)
+        self.assertEqual(metrics["flow_history_days"], 20)
+        # 旧字段仍按末 5 日口径（不被 21 日回读改写）
+        self.assertEqual(ev["sector_flow_all_5d"]["AI视频"], 3.0)
+
+        meta = ev["flow_metrics_meta"]
+        self.assertEqual(meta["archived_days"], 20)
+        self.assertEqual(meta["boards_with_history"], 1)
+        self.assertEqual(meta["zscore_ready"], 1)
+        self.assertEqual(meta["source"], "capital_flow_series")
+
+        # 无归档的另一板块：字段齐备、zscore=None、连流从当日起算
+        bank = ev["sector_flow_metrics"]["银行"]
+        self.assertIsNone(bank["zscore_20d"])
+        self.assertEqual(bank["zscore_20d_n"], 1)
+        self.assertEqual(bank["streak_days"], 0)
+        self.assertEqual(bank["flow_history_days"], 0)
+
+    def test_zscore_requires_five_observations(self):
+        """3 日历史 + 当日 = 4 个观测 < 5 → zscore_20d=None。"""
+        from src.got.nodes.capital_analysis import CapitalAnalysisNode
+
+        series = {"AI视频": self._make_series([1.0, 2.0, 3.0])}
+        node = CapitalAnalysisNode()
+        with patch.dict(os.environ, {"DISABLE_NODE3_MULTIDAY": "false"}), patch(
+            "src.got.persistence.load_capital_flow_series",
+            return_value=(series, []),
+        ):
+            _, ev = node._score_sector_flow(self._make_data(), sector_context=None)
+
+        metrics = ev["sector_flow_metrics"]["AI视频"]
+        self.assertIsNone(metrics["zscore_20d"])
+        self.assertEqual(metrics["zscore_20d_n"], 4)
+        self.assertEqual(metrics["flow_history_days"], 3)
+        self.assertEqual(ev["flow_metrics_meta"]["zscore_ready"], 0)
+
+    def test_missing_archive_fail_open(self):
+        """归档回读异常 → 不抛错，字段仍在，meta 归零，连流按当日计算。"""
+        from src.got.nodes.capital_analysis import CapitalAnalysisNode
+
+        node = CapitalAnalysisNode()
+        with patch.dict(os.environ, {"DISABLE_NODE3_MULTIDAY": "false"}), patch(
+            "src.got.persistence.load_capital_flow_series",
+            side_effect=RuntimeError("archive boom"),
+        ):
+            _, ev = node._score_sector_flow(self._make_data(), sector_context=None)
+
+        for board, expected_streak in (("AI视频", 1), ("银行", 0)):
+            metrics = ev["sector_flow_metrics"][board]
+            self.assertIn("zscore_20d", metrics)
+            self.assertIn("zscore_20d_n", metrics)
+            self.assertIn("streak_days", metrics)
+            self.assertIn("flow_history_days", metrics)
+            self.assertIsNone(metrics["zscore_20d"])
+            self.assertEqual(metrics["zscore_20d_n"], 1)
+            self.assertEqual(metrics["streak_days"], expected_streak)
+            self.assertEqual(metrics["flow_history_days"], 0)
+
+        self.assertEqual(ev["flow_metrics_meta"], {
+            "archived_days": 0,
+            "boards_with_history": 0,
+            "zscore_ready": 0,
+            "source": "capital_flow_series",
+        })
+
+    def test_disabled_multiday_skips_archive(self):
+        """DISABLE_NODE3_MULTIDAY=true → 不读归档，水位字段退化为当日读数。"""
+        from src.got.nodes.capital_analysis import CapitalAnalysisNode
+
+        node = CapitalAnalysisNode()
+        with patch.dict(os.environ, {"DISABLE_NODE3_MULTIDAY": "true"}), patch(
+            "src.got.persistence.load_capital_flow_series"
+        ) as loader:
+            _, ev = node._score_sector_flow(self._make_data(), sector_context=None)
+
+        loader.assert_not_called()
+        self.assertEqual(ev["flow_metrics_meta"]["archived_days"], 0)
+        metrics = ev["sector_flow_metrics"]["AI视频"]
+        self.assertIsNone(metrics["zscore_20d"])
+        self.assertEqual(metrics["streak_days"], 1)
+        self.assertEqual(metrics["flow_history_days"], 0)
+
+
+class TestSectorFlowMetricsArchiveRoundtrip(unittest.TestCase):
+    """Stage 1 验收：sector_flow_metrics 不得在 CapitalEvidence 序列化时丢失。"""
+
+    def test_metrics_survive_capital_context_dump(self):
+        from src.got.schemas import CapitalContext, CapitalEvidence
+
+        ev = {
+            "sector_flow_all": {"AI视频": 42.0},
+            "sector_flow_metrics": {
+                "AI视频": {
+                    "net": 42.0, "gross": 100.0, "flow_ratio": 0.42,
+                    "zscore_20d": 1.25, "streak_days": 3, "flow_history_days": 20,
+                },
+            },
+            "market_flow": {"boards": 1, "breadth": 1.0},
+            "channels_excluded": ["融资融券"],
+        }
+        ctx = CapitalContext(
+            status="normal", institutional_attitude="neutral", institutional_score=0.1,
+            evidence=CapitalEvidence(sector_flow=ev),
+        )
+        dumped = ctx.model_dump(mode="python")["evidence"]["sector_flow"]
+        self.assertIn("sector_flow_metrics", dumped)
+        self.assertIn("market_flow", dumped)
+        self.assertIn("channels_excluded", dumped)
+        self.assertEqual(dumped["sector_flow_metrics"]["AI视频"]["zscore_20d"], 1.25)
+
+
 if __name__ == "__main__":
     unittest.main()

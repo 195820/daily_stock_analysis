@@ -39,6 +39,11 @@ OTHER_FAMILY = "其他"
 _STALE_DAYS_LIMIT = 20
 _NEGATIVE_CONF_LIMIT = 0.5
 
+#: Stage 2 relations-only 提示词加固（默认 strict=False，行为与旧实现逐字节一致）
+RELATIONS_MAX_TOKENS = 8000
+RELATIONS_BATCH_EVENTS = 40
+RELATIONS_MIN_CONFIDENCE = 0.70
+
 
 @dataclass
 class Row:
@@ -460,8 +465,22 @@ def build_relations_prompt(
     capital,
     sentiment,
     evidence: Optional[list] = None,
+    *,
+    strict: bool = False,
+    max_relations: Optional[int] = None,
 ) -> str:
-    """relations-only prompt：输入块对齐 `_build_glue_prompt`，输出 schema 只留 relations。"""
+    """relations-only prompt：输入块对齐 `_build_glue_prompt`，输出 schema 只留 relations。
+
+    `strict=False`（默认）逐字节复刻旧实现；`strict=True` 启用 Stage 2 加固口径：
+    仅喂 confidence>=0.70 的催化事件、禁止玄学题材、每个传导跳点 ≤30 个汉字、
+    relations 条数封顶（缺省 `min(60, max(10, len(universe)//8))`），输出仅 relations。
+    `max_relations` 仅在 strict 模式下生效。
+    """
+    if strict:
+        if max_relations is None:
+            max_relations = min(60, max(10, len(universe or {}) // 8))
+        max_relations = max(1, int(max_relations))
+
     from src.got.nodes.aggregator import AggregatorNode
 
     sector_lines = [
@@ -474,6 +493,14 @@ def build_relations_prompt(
     cal = getattr(news, "catalyst_calendar", None)
     if cal and getattr(cal, "events", None):
         events = [AggregatorNode._glue_strip_event(ev) for ev in cal.events[:60]]
+
+    # strict：只喂 confidence>=0.70 的催化事件（重大事件无 confidence 字段，保留）
+    if strict:
+        events = [
+            ev
+            for ev in events
+            if (_as_float(ev.get("confidence"), 0.0) or 0.0) >= RELATIONS_MIN_CONFIDENCE
+        ]
 
     major_events: list[dict] = []
     for me in (getattr(news, "major_events", None) or [])[:30]:
@@ -515,6 +542,17 @@ def build_relations_prompt(
     ]
     evidence_text = "\n".join(evidence_lines)
 
+    if strict:
+        return _build_strict_relations_prompt(
+            sectors_text=sectors_text,
+            events=events,
+            major_events=major_events,
+            flow_3d=flow_3d,
+            sentiment_global=sentiment_global,
+            evidence_text=evidence_text,
+            max_relations=max_relations,
+        )
+
     return f"""你是一个 A 股板块语义分析引擎。请把催化事件与重大事件归属到候选板块。
 
 ## 候选板块（受控词表 — 你只能使用这些板块代码）
@@ -554,6 +592,77 @@ def build_relations_prompt(
 {{"relations": [{{"event_id": "...", "board_code": "...", "strength": 0.8, "direction": "positive", "confidence": 0.9, "propagation_path": ["实体A", "实体B"], "evidence_ids": ["ev_..."]}}]}}
 ```
 只输出 JSON，不要其他内容。"""
+
+
+def _build_strict_relations_prompt(
+    *,
+    sectors_text: str,
+    events: list[dict],
+    major_events: list[dict],
+    flow_3d: dict,
+    sentiment_global: dict,
+    evidence_text: str,
+    max_relations: int,
+) -> str:
+    """Stage 2 加固版 relations-only prompt：高置信实质事件 + 传导链长度/条数约束。"""
+    return f"""你是一个 A 股板块语义分析引擎。严格模式下只做高置信实质事件的板块归属。
+
+## 候选板块（受控词表 — 你只能使用这些板块代码）
+{sectors_text}
+
+## 催化事件（{len(events)} 条；已按 confidence >= {RELATIONS_MIN_CONFIDENCE:.2f} 预筛）
+{json.dumps(events, ensure_ascii=False, default=str)}
+
+## 重大事件（{len(major_events)} 条；无 confidence 字段，仅在有明确产业逻辑时归属）
+{json.dumps(major_events, ensure_ascii=False, default=str)}
+
+> relations.event_id 必须原样引用上方给出的 event_id；重大事件的 id 以 `major_` 开头，
+> 未给出 id 的条目不得编造归属。
+
+## 资金流 3d 日均（单位：亿元，全量 {len(flow_3d)} 板块）
+{json.dumps(flow_3d, ensure_ascii=False, default=str)}
+
+## 情绪全局基调
+{json.dumps(sentiment_global, ensure_ascii=False, default=str)}
+
+## 证据索引（输出 evidence_ids 只能引用这些 ID）
+{evidence_text or "（无）"}
+> 规则：evidence_ids 必须来自上方证据索引；引用不存在的 ID 会让该条 relation 被判为失败。
+
+## 任务: relations — 事件→板块归属（严格模式）
+- board_code 必须从上方候选板块白名单中选择（禁止编造板块代码）
+- 只输出 confidence >= {RELATIONS_MIN_CONFIDENCE:.2f} 的实质事件归因；confidence 不足 {RELATIONS_MIN_CONFIDENCE:.2f} 的事件一律不输出
+- 禁止输出玄学题材与无产业逻辑的概念炒作（如数字谐音、星象占卜等无产业链落地的题材）
+- propagation_path 是传导链，每跳是一个实体（公司/产品/技术），终点必须是候选板块；每跳不超过 30 个汉字
+- strength: 事件对该板块的影响强度 (0-1)
+- direction: positive / negative
+- confidence: 你对这个归属判断的置信度 (0-1)，必须 >= {RELATIONS_MIN_CONFIDENCE:.2f}
+- evidence_ids: 支撑该归属的输入证据 ID 列表（只能引用证据索引中的 ID；无证据时不要输出该条）
+- **去重**：每个 (event_id, board_code) 组合只输出 1 条 relation，选最强的传播路径
+- 最多输出 {max_relations} 条 relations（按 confidence × strength 从高到低截断）
+- 只输出 relations 字段；禁止输出 strengths、narrative 或任何解释性文字
+
+## 输出格式（严格 JSON）
+```json
+{{"relations": [{{"event_id": "...", "board_code": "...", "strength": 0.8, "direction": "positive", "confidence": 0.9, "propagation_path": ["实体A", "实体B"], "evidence_ids": ["ev_..."]}}]}}
+```
+只输出 JSON，不要其他内容。"""
+
+
+def plan_relations_batches(
+    events: Iterable[Any],
+    max_events: int = RELATIONS_BATCH_EVENTS,
+) -> list[list[Any]]:
+    """把事件按固定大小切块（保序、确定性）：`[[e0..e39], [e40..e79], ...]`。
+
+    用于把 relations-only 调用拆成多个 `max_tokens=8000` 批次，缓解输出截断。
+    空输入 → `[]`；`max_events<=0` → ValueError。
+    """
+    size = int(max_events)
+    if size <= 0:
+        raise ValueError("max_events must be positive")
+    items = list(events or [])
+    return [items[start : start + size] for start in range(0, len(items), size)]
 
 
 def register_evidence(node, universe: dict, news, capital, sentiment) -> list:
@@ -637,8 +746,14 @@ def parse_relations(
     raw: str,
     universe: dict,
     closure: set[str],
+    *,
+    min_confidence: float = 0.0,
 ) -> tuple[list[dict], dict]:
-    """解析 relations：白名单外板块丢弃、闭包外证据整条丢弃（不 raise，不重试）。"""
+    """解析 relations：白名单外板块丢弃、闭包外证据整条丢弃（不 raise，不重试）。
+
+    `min_confidence<=0`（默认）行为与旧实现完全一致；`>0` 时额外丢弃最终置信度
+    低于阈值的 relation，并在 counters 中记 `confidence_dropped`（未启用不新增键）。
+    """
     parsed = _loads_json_object(raw)
 
     counters = {
@@ -647,6 +762,8 @@ def parse_relations(
         "evidence_dropped": 0,
         "n_out": 0,
     }
+    if min_confidence > 0:
+        counters["confidence_dropped"] = 0
     relations: list[dict] = []
     seen_keys: set[tuple[str, str]] = set()
     universe_codes = set(universe or {})
@@ -670,13 +787,16 @@ def parse_relations(
         key = (event_id, board_code)
         if key in seen_keys:
             continue
-        seen_keys.add(key)
 
         path = _normalize_path(item.get("propagation_path"))
         confidence = _clip01(_as_float(item.get("confidence"), 0.5) or 0.0)
         # 空传播路径/无证据不能作为高置信事实
         if not path or not evidence_ids:
             confidence = min(confidence, 0.5)
+        if min_confidence > 0 and confidence < min_confidence:
+            counters["confidence_dropped"] += 1
+            continue
+        seen_keys.add(key)
         relations.append(
             {
                 "event_id": event_id,

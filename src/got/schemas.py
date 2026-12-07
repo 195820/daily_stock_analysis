@@ -510,7 +510,15 @@ class SectorContext(BaseModel):
     holdings_coverage: Optional[dict] = Field(
         default=None,
         description="持仓板块追踪覆盖率留痕: {wishes, covered, tracked, missing, status: full/partial/empty, "
-                    "note}。missing=解析不到板块代码或 K 线拉取失败的诉求板块（不造数据，只留痕）。",
+                    "note}。missing=解析不到板块代码或 K 线拉取的诉求板块（不造数据，只留痕）。",
+    )
+    # ── v5-defensive 供数（2026-12-06，影子旁路）──
+    defensive_supply: Optional[dict] = Field(
+        default=None,
+        exclude=True,
+        description="v5-defensive 供数快照（stock_hygiene_snapshot + sector_supply_table + "
+                    "macro_context_readonly）。内存传给 Node 6；不进 sector.json，由 archive.py "
+                    "单独写 defensive_supply.json。缺失=未生成/未挂载，不改变 v2 任何决策。",
     )
     # ── WI-P1-7(b) 家族 embedding 兜底留痕（【架构计划】§6，2026-10-06）──
     family_embed_shadow: Optional[dict] = Field(
@@ -1228,11 +1236,18 @@ class UnifiedContext(BaseModel):
     # ── Node 6 v3 观测/身份归档（Phase 0，零决策改动）──
     node6_policy_version: str = Field(
         default="v2",
-        description="本次聚合生效的 Node 6 policy 版本（v2 / v3）；缺省 v2，GOT_NODE6_CORE=v3 启用 v3 核心",
+        description="本次聚合生效的 Node 6 policy 版本（v2 / v3 / v5_defensive）；缺省 v2，"
+                    "GOT_NODE6_CORE=v3 启用 v3 核心；v5_defensive 需 GOT_NODE6_SHADOW=0 才生效",
     )
     node6_v3_meta: Optional[dict] = Field(
         default=None,
         description="v3 选择核心元信息（mode/aperture/n_used/provisional_n/vetoed/evidence_missing_terms）；v2=null",
+    )
+    node6_v5_meta: Optional[dict] = Field(
+        default=None,
+        description="v5-defensive 选择核心元信息（status/aperture/actionable/watch/soft_downgrade/"
+                    "semantic_verify）；仅 GOT_NODE6_CORE=v5_defensive 生效时填充；影子态只落 "
+                    "shadow_node6_v5_defensive.json，此字段保持 null。",
     )
     board_identity: list[dict] = Field(
         default_factory=list,

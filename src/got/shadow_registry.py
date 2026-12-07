@@ -469,6 +469,46 @@ SHADOW_REGISTRY: dict[str, ShadowRecord] = {
         note="归档短名单已有类目分布，可一次性 A/B；不是 gate 影子。",
     ),
 
+    # ── v5-defensive：Node 2 供数 + Node 6 防御/唤醒中枢（2026-12-06）──
+    "GOT_NODE6_SEMANTIC_VERIFY_SHADOW": ShadowRecord(
+        env="GOT_NODE6_SEMANTIC_VERIFY_SHADOW",
+        default="0",
+        kind="gate",
+        data_basis="forward_only",
+        status="shadow",
+        artifact="shadow_node6_v5_defensive.json · meta.verify",
+        metric="四档标签分布 / 逻辑背离降权后续 5 日回撤规避率",
+        min_samples=10,
+        max_days=30,
+        expiry="2027-01-20",
+        note=(
+            "仅 GOT_NODE6_CORE=v5_defensive 且显式 =1 时调用 LLM；缺省 0 不产生调用。"
+            "只对精评小池（active_core ∪ 唤醒）核验，不输出绝对排序分；"
+            "标签只降级 caution，不硬删板块/成分股。"
+        ),
+    ),
+    "GOT_NODE6_SHADOW": ShadowRecord(
+        env="GOT_NODE6_SHADOW",
+        default="1",
+        kind="gate",
+        data_basis="forward_only",
+        status="shadow",
+        artifact="shadow_node6_v5_defensive.json",
+        metric=(
+            "前瞻 15–20 日：①持仓红灯后续5日回撤规避率；②veto_shell/negative_catalyst "
+            "剔除标的负尾规避率；③dormant 唤醒事件匹配准确度；④弱市日 actionable=0 执行率"
+        ),
+        min_samples=15,
+        max_days=30,
+        expiry="2027-01-20",
+        note=(
+            "仅 GOT_NODE6_CORE=v5_defensive 时读取；=1（缺省）时 v5 只算并落影子产物，"
+            "生产仍按 v2 输出；=0 才让 v5 生效。默认 v2 生产零侵入。"
+            "到期按四项前瞻读数决定 enable 或 retire，不做 2026 OOS 调参。"
+            "产物已登记 archive.PRE_ARCHIVE_ARTIFACTS，避免同日归档原子替换删除。"
+        ),
+    ),
+
     # ── dead：已转正/删除，保留仅防复活 ──
     "AGENT_SEMANTIC_GLUE_SHADOW": ShadowRecord(
         env="AGENT_SEMANTIC_GLUE_SHADOW",

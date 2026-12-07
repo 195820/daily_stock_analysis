@@ -1,0 +1,1320 @@
+# -*- coding: utf-8 -*-
+"""Node 2 防御供数（v5_defensive Stage 1）：个股清洗、板块三分类与只读宏观。
+
+本模块是**纯计算 / 零网络**的旁路供数层：
+
+* ``stock_hygiene_snapshot``：13:30 时点的个股硬过滤 + 三维排雷分；
+* ``sector_supply_table``：由本地 PIT 成分股反推板块 ``veto_shell /
+  dormant / active_core`` 三分类，以及派发 / 拥挤软降权标记；
+* ``macro_context_readonly``：全市场宽度、成交额分位、涨停溢价等只读环境。
+
+所有输出严格使用 ``trade_date <= as_of`` 的行，不读取未来数据。生产 ``v2``
+零侵入：本模块只新增文件，不被既有 Node 2 / Node 6 默认路径导入。
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from dataclasses import dataclass, field
+from datetime import date as _date
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Iterable, Mapping, Sequence
+
+import numpy as np
+import pandas as pd
+
+__all__ = [
+    "DefensiveSupply",
+    "prepare_panel",
+    "build_stock_hygiene",
+    "build_sector_supply_table",
+    "build_macro_context_readonly",
+    "build_defensive_supply",
+    "build_board_turnover_share_history",
+    "build_supply_for_date",
+    "load_board_members",
+    "save_supply_snapshot",
+    "load_supply_snapshot",
+    "VETO_WEIGHTS",
+]
+
+# 冻结口径（与 docs/got/RESEARCH_REDLINES_AND_ASSETS.md 及 v7.5 一致）
+VETO_WEIGHTS: dict[str, float] = {
+    "vol_20d": 0.50,
+    "abn_turn_5_60": 0.25,
+    "neg_surge_ret_15d": 0.25,
+}
+_MIN_VETO_FEATURES = 2
+_VETO_RED = 0.80
+_HEALTHY_MIN = 3
+_DORMANT_QUANTILE = 0.30
+_DISTRIBUTION_PCT = 0.75
+_DISTRIBUTION_ALERT = 0.35
+_CROWDED_PCT = 0.90
+_HARD_MIN_AMOUNT = 1e8
+_MIN_LISTED_DAYS = 60
+_CHASING_RATIO = 0.70
+_MAX_HISTORY_DAYS = 10_000
+
+_STOCK_KEYS = (
+    "code",
+    "name",
+    "board_codes",
+    "boards",
+    "is_st",
+    "is_suspended",
+    "listed_days",
+    "avg_amt_20d",
+    "intraday_chasing",
+    "ret_1330",
+    "limit_pct",
+    "vol_20d",
+    "abn_turn_5_60",
+    "neg_vol_surge_ret_15d",
+    "pct_vol_20d",
+    "pct_abn_turn",
+    "pct_neg_surge",
+    "veto_score",
+    "veto_red",
+    "hard_filter_reasons",
+    "is_healthy_tradeable",
+    "float_mv",
+)
+
+# 生产/测试共用的附加列：build_stock_hygiene 额外保留 amount / close，
+# 供 build_sector_supply_table 精确计算板块成交额占比；最终 DefensiveSupply
+# 的 stocks 仍按契约裁剪为 _STOCK_KEYS。
+_HYGIENE_EXTRA_KEYS = ("amount", "close")
+
+
+@dataclass
+class DefensiveSupply:
+    """Node 2 防御供数的四通道快照。"""
+
+    as_of: str
+    stocks: dict[str, dict] = field(default_factory=dict)
+    sectors: dict[str, dict] = field(default_factory=dict)
+    macro: dict = field(default_factory=dict)
+    meta: dict = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        """返回可直接写盘/比对的普通字典。"""
+        return {
+            "as_of": _as_of_str(self.as_of),
+            "stocks": self.stocks,
+            "sectors": self.sectors,
+            "macro": self.macro,
+            "meta": self.meta,
+        }
+
+
+# ---------------------------------------------------------------------------
+# 基础数值 / 日期 / 布尔工具
+# ---------------------------------------------------------------------------
+
+
+def _as_of_str(value: Any) -> str:
+    """把 str/date/datetime/Timestamp 统一成 ISO ``YYYY-MM-DD``。"""
+    if isinstance(value, pd.Timestamp):
+        value = value.date()
+    if isinstance(value, datetime):
+        value = value.date()
+    if isinstance(value, _date):
+        return value.isoformat()
+    text = str(value).strip()
+    return text[:10]
+
+
+def _finite_float(value: Any) -> float | None:
+    """任意值 -> 有限 float；非有限/不可转换返回 ``None``。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(out):
+        return None
+    return out
+
+
+def _clean_number(value: Any) -> float | None:
+    """输出侧数值清洗：numpy 标量转 Python，NaN/inf 转 None。"""
+    if isinstance(value, (np.integer, np.floating, np.bool_)):
+        value = value.item()
+    return _finite_float(value)
+
+
+def _json_safe(value: Any) -> Any:
+    """把快照递归转成 JSON-safe：NaN/inf -> None，numpy -> Python 标量。"""
+    if isinstance(value, (_date, datetime)):
+        return value.isoformat()
+    if isinstance(value, Mapping):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, (np.integer, np.floating, np.bool_)):
+        value = value.item()
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+def _norm_code(value: Any) -> str:
+    """股票/板块代码归一：六位数字补零，带后缀代码提取前六位。"""
+    if isinstance(value, (float, np.floating)) and math.isfinite(value) and float(value).is_integer():
+        value = int(value)
+    text = str(value).strip()
+    if not text:
+        return text
+    if text.isdigit():
+        return text.zfill(6)
+    match = re.search(r"(\d{6})", text)
+    return match.group(1) if match else text
+
+
+def _numeric(frame: pd.DataFrame, column: str) -> pd.Series:
+    if column not in frame.columns:
+        return pd.Series(np.nan, index=frame.index, dtype="float64")
+    return pd.to_numeric(frame[column], errors="coerce")
+
+
+def _first_column(frame: pd.DataFrame, names: Iterable[str]) -> pd.Series | None:
+    for name in names:
+        if name in frame.columns:
+            return frame[name]
+    return None
+
+
+def _coerce_bool(series: pd.Series) -> pd.Series:
+    """稳健布尔转换：字符串 ``true/1/yes/y`` 为真，NaN 为假。"""
+    if series is None:
+        return pd.Series(False, index=pd.RangeIndex(0), dtype=bool)
+    if pd.api.types.is_bool_dtype(series):
+        return series.fillna(False).astype(bool)
+    if pd.api.types.is_numeric_dtype(series):
+        return series.fillna(0).astype("float64") != 0.0
+    text = series.astype(str).str.strip().str.lower()
+    return text.isin({"true", "1", "yes", "y", "t"})
+
+
+def _st_series(frame: pd.DataFrame) -> pd.Series:
+    if "is_st" in frame.columns:
+        return _coerce_bool(frame["is_st"])
+    if "name" in frame.columns:
+        return frame["name"].astype(str).str.contains("ST", case=False, na=False)
+    return pd.Series(False, index=frame.index, dtype=bool)
+
+
+def _inferred_limit_pct(frame: pd.DataFrame) -> pd.Series:
+    """按代码前缀推断涨跌停比例（ST 优先 5%）。"""
+    codes = frame["code"].astype(str) if "code" in frame.columns else pd.Series("", index=frame.index)
+    pct = pd.Series(0.10, index=frame.index, dtype="float64")
+    pct.loc[codes.str.startswith(("688", "689", "300", "301"), na=False)] = 0.20
+    pct.loc[codes.str.startswith(("8", "4"), na=False)] = 0.30
+    pct.loc[_st_series(frame).to_numpy(dtype=bool)] = 0.05
+    return pct
+
+
+def _midrank(series: pd.Series) -> pd.Series:
+    """截面 midrank： ``(rank - 1) / (n - 1)``，单样本返回 NaN。"""
+    values = pd.to_numeric(series, errors="coerce")
+    rank = values.rank(method="average")
+    count = int(values.notna().sum())
+    if count <= 1:
+        return pd.Series(np.nan, index=series.index, dtype="float64")
+    return (rank - 1.0) / (count - 1.0)
+
+
+def _slice_as_of(panel: pd.DataFrame, as_of: str) -> pd.DataFrame:
+    """仅保留 ``trade_date <= as_of`` 的行（不修改调用方）。"""
+    if panel is None or not isinstance(panel, pd.DataFrame):
+        raise ValueError("panel 必须是 pandas.DataFrame")
+    if panel.empty:
+        return panel.copy()
+    frame = panel.copy()
+    frame["trade_date"] = frame["trade_date"].astype(str).str.slice(0, 10)
+    return frame.loc[frame["trade_date"] <= as_of].reset_index(drop=True)
+
+
+def _trim_panel_lookback(panel: pd.DataFrame, history_days: int) -> pd.DataFrame:
+    """按交易日截取最近 ``history_days`` 个自然交易日（不看未来）。"""
+    if panel is None or panel.empty or history_days <= 0:
+        return panel
+    dates = sorted(set(panel["trade_date"].astype(str).str.slice(0, 10)))
+    if len(dates) <= history_days:
+        return panel
+    keep = set(dates[-history_days:])
+    return panel.loc[panel["trade_date"].astype(str).str.slice(0, 10).isin(keep)].copy()
+
+
+# ---------------------------------------------------------------------------
+# 面板预处理
+# ---------------------------------------------------------------------------
+
+
+def prepare_panel(panel: pd.DataFrame, *, history_days: int = 60) -> pd.DataFrame:
+    """规范化面板并补算冻结特征列；返回副本，绝不修改调用方。
+
+    ``history_days`` 只用于调用方对齐回看深度，本函数不做截断（截断会改变
+    滚动窗口口径；截断应在 ``build_supply_for_date`` 等入口完成）。
+    """
+    if panel is None or not isinstance(panel, pd.DataFrame):
+        raise ValueError("panel 必须是 pandas.DataFrame")
+    missing = [column for column in ("trade_date", "code") if column not in panel.columns]
+    if missing:
+        raise ValueError(f"prepare_panel 缺少列: {missing}")
+
+    frame = panel.copy()
+    frame["trade_date"] = frame["trade_date"].astype(str).str.slice(0, 10)
+    frame["code"] = frame["code"].map(_norm_code)
+
+    numeric_columns = (
+        "close",
+        "prev_close",
+        "close_1330",
+        "amount",
+        "morning_amount",
+        "amount_1330",
+        "turnover",
+        "turnover_1330",
+        "turnover_full",
+        "float_shares",
+        "float_mv",
+        "vol_20d",
+        "vol_surge_ret_15d",
+        "abn_turn_5_60",
+        "neg_vol_surge_ret_15d",
+        "avg_amt_20d",
+        "limit_pct",
+        "ret_1330",
+        "listed_days",
+    )
+    for column in numeric_columns:
+        if column in frame.columns:
+            frame[column] = pd.to_numeric(frame[column], errors="coerce")
+
+    # 同一 (code, date) 只保留最后一条，防止滚动窗口重复计数。
+    frame = frame.sort_values(["code", "trade_date"], kind="mergesort")
+    frame = frame.drop_duplicates(["code", "trade_date"], keep="last").reset_index(drop=True)
+
+    # 成交额统一列名：优先 amount，其次 13:30 / 早盘口径。
+    if "amount" not in frame.columns:
+        for alias in ("morning_amount", "amount_1330"):
+            if alias in frame.columns:
+                frame["amount"] = pd.to_numeric(frame[alias], errors="coerce")
+                break
+        else:
+            frame["amount"] = np.nan
+
+    # 收盘价统一列名：v7 面板只有 `close_1330`，卫生快照/市值必须以它为准。
+    if "close" not in frame.columns:
+        for alias in ("close_1330", "daily_vwap_adj", "prev_close"):
+            if alias in frame.columns:
+                frame["close"] = pd.to_numeric(frame[alias], errors="coerce")
+                break
+        else:
+            frame["close"] = np.nan
+    elif "close_1330" in frame.columns:
+        frame["close"] = frame["close"].where(
+            frame["close"].notna(),
+            pd.to_numeric(frame["close_1330"], errors="coerce"),
+        )
+
+    # 涨跌停比例：显式列优先，缺失行用代码前缀 + ST 推断补齐。
+    inferred = _inferred_limit_pct(frame)
+    if "limit_pct" in frame.columns:
+        frame["limit_pct"] = frame["limit_pct"].where(
+            frame["limit_pct"].notna(), inferred
+        )
+    else:
+        frame["limit_pct"] = inferred
+
+    # 20 日均额（当前包含在窗口内）。
+    if "avg_amt_20d" not in frame.columns:
+        frame["avg_amt_20d"] = frame.groupby("code", sort=False)["amount"].transform(
+            lambda values: values.rolling(20, min_periods=1).mean()
+        )
+
+    # 20 日波动率（若调用方未提供）：日收益滚动标准差。
+    if "vol_20d" not in frame.columns:
+        close = _numeric(frame, "close")
+        returns = close.groupby(frame["code"], sort=False).pct_change(fill_method=None)
+        frame["vol_20d"] = returns.groupby(frame["code"], sort=False).transform(
+            lambda values: values.rolling(20, min_periods=10).std()
+        )
+
+    # 异常换手比：5 日均换手 / 60 日均换手（分母 > 0）。
+    if "abn_turn_5_60" not in frame.columns:
+        turnover = _first_column(frame, ("turnover", "turnover_1330"))
+        if turnover is None:
+            turnover = pd.Series(np.nan, index=frame.index, dtype="float64")
+        else:
+            turnover = pd.to_numeric(turnover, errors="coerce")
+        grouped = turnover.groupby(frame["code"], sort=False)
+        turn5 = grouped.transform(lambda values: values.rolling(5, min_periods=3).mean())
+        turn60 = grouped.transform(lambda values: values.rolling(60, min_periods=20).mean())
+        denominator = turn60.to_numpy(dtype="float64")
+        numerator = turn5.to_numpy(dtype="float64")
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ratio = np.where(denominator > 0.0, numerator / denominator, np.nan)
+        frame["abn_turn_5_60"] = ratio
+
+    # 负向放量收益：``-vol_surge_ret_15d``；源缺失则保留 NaN。
+    if "neg_vol_surge_ret_15d" not in frame.columns:
+        if "vol_surge_ret_15d" in frame.columns:
+            frame["neg_vol_surge_ret_15d"] = -frame["vol_surge_ret_15d"]
+        else:
+            frame["neg_vol_surge_ret_15d"] = np.nan
+
+    return frame
+
+
+# ---------------------------------------------------------------------------
+# 个股卫生快照
+# ---------------------------------------------------------------------------
+
+
+def _veto_score_frame(frame: pd.DataFrame) -> pd.Series:
+    """按冻结权重计算三维 midrank 排雷分；至少 2 项有效才给分。"""
+    ranks = pd.DataFrame(
+        {
+            "vol_20d": _midrank(frame["vol_20d"]),
+            "abn_turn_5_60": _midrank(frame["abn_turn_5_60"]),
+            "neg_surge_ret_15d": _midrank(frame["neg_vol_surge_ret_15d"]),
+        },
+        index=frame.index,
+    )
+    weights = pd.Series(VETO_WEIGHTS, dtype="float64")
+    available = ranks.notna()
+    weight_sum = available.mul(weights, axis=1).sum(axis=1)
+    weighted = ranks.fillna(0.0).mul(weights, axis=1).sum(axis=1)
+    score = weighted / weight_sum.where(weight_sum > 0.0)
+    return score.where(available.sum(axis=1) >= _MIN_VETO_FEATURES)
+
+
+def build_stock_hygiene(panel: pd.DataFrame, *, as_of: str | _date) -> pd.DataFrame:
+    """输出 ``as_of`` 当日每只个股的确定性卫生快照（一行一码）。
+
+    只使用 ``trade_date <= as_of`` 的行；所有截面分位在当日截面内计算。
+    额外保留 ``amount`` / ``close`` 两列供板块占比精确计算，最终
+    :class:`DefensiveSupply` 会按契约裁剪。
+    """
+    asof = _as_of_str(as_of)
+    sliced = _slice_as_of(panel, asof)
+    if sliced.empty:
+        return pd.DataFrame(columns=list(_STOCK_KEYS) + list(_HYGIENE_EXTRA_KEYS))
+    frame = prepare_panel(sliced)
+    snapshot = frame.loc[frame["trade_date"] == asof].copy()
+    if snapshot.empty:
+        return pd.DataFrame(columns=list(_STOCK_KEYS) + list(_HYGIENE_EXTRA_KEYS))
+    snapshot = snapshot.sort_values("code", kind="mergesort").reset_index(drop=True)
+
+    close = _numeric(snapshot, "close")
+    eligible = (
+        _coerce_bool(snapshot["eligible"])
+        if "eligible" in snapshot.columns
+        else pd.Series(True, index=snapshot.index, dtype=bool)
+    )
+    explicit_suspended = (
+        _coerce_bool(snapshot["is_suspended"])
+        if "is_suspended" in snapshot.columns
+        else None
+    )
+    is_st = _st_series(snapshot)
+    is_suspended = (
+        explicit_suspended
+        if explicit_suspended is not None
+        else ((~eligible) | (close <= 0.0)).fillna(False)
+    )
+
+    list_date = _first_column(
+        snapshot, ("list_date", "listed_date", "ipo_date", "listing_date")
+    )
+    computed_listed: pd.Series | None = None
+    if list_date is not None:
+        parsed = pd.to_datetime(list_date, errors="coerce")
+        computed_listed = (pd.Timestamp(asof) - parsed).dt.days.astype("float64")
+    if "listed_days" in snapshot.columns:
+        listed_days = _numeric(snapshot, "listed_days")
+        if computed_listed is not None:
+            listed_days = listed_days.where(listed_days.notna(), computed_listed)
+    elif computed_listed is not None:
+        listed_days = computed_listed
+    else:
+        listed_days = pd.Series(np.nan, index=snapshot.index, dtype="float64")
+
+    avg_amt_20d = _numeric(snapshot, "avg_amt_20d")
+    limit_pct = _numeric(snapshot, "limit_pct")
+    if "ret_1330" in snapshot.columns:
+        ret_1330 = _numeric(snapshot, "ret_1330")
+    elif "close_1330" in snapshot.columns and "prev_close" in snapshot.columns:
+        prev_close = _numeric(snapshot, "prev_close")
+        ret_1330 = close / prev_close.where(prev_close > 0.0) - 1.0
+    else:
+        ret_1330 = pd.Series(np.nan, index=snapshot.index, dtype="float64")
+
+    intraday_chasing = (ret_1330 >= _CHASING_RATIO * limit_pct).fillna(False)
+    vol_20d = _numeric(snapshot, "vol_20d")
+    abn_turn = _numeric(snapshot, "abn_turn_5_60")
+    neg_surge = _numeric(snapshot, "neg_vol_surge_ret_15d")
+
+    pct_vol = _midrank(vol_20d)
+    pct_abn = _midrank(abn_turn)
+    pct_neg = _midrank(neg_surge)
+    veto = _veto_score_frame(
+        pd.DataFrame(
+            {
+                "vol_20d": vol_20d,
+                "abn_turn_5_60": abn_turn,
+                "neg_vol_surge_ret_15d": neg_surge,
+            },
+            index=snapshot.index,
+        )
+    )
+    veto_red = (veto >= _VETO_RED).fillna(False)
+
+    float_shares = _numeric(snapshot, "float_shares")
+    computed_mv = float_shares * close
+    if "float_mv" in snapshot.columns:
+        computed_mv = computed_mv.where(computed_mv.notna(), _numeric(snapshot, "float_mv"))
+    float_mv = computed_mv
+
+    records: list[dict[str, Any]] = []
+    for index, row in snapshot.iterrows():
+        reasons: list[str] = []
+        if bool(is_st.iloc[index]):
+            reasons.append("is_st")
+        if bool(is_suspended.iloc[index]):
+            reasons.append("is_suspended")
+        listed = _finite_float(listed_days.iloc[index])
+        if listed is not None and listed < _MIN_LISTED_DAYS:
+            reasons.append("listed_days_lt_60")
+        avg_amount = _finite_float(avg_amt_20d.iloc[index])
+        if avg_amount is not None and avg_amount < _HARD_MIN_AMOUNT:
+            reasons.append("avg_amt_20d_lt_1e8")
+        if bool(intraday_chasing.iloc[index]):
+            reasons.append("intraday_chasing")
+
+        red = bool(veto_red.iloc[index])
+        record = {
+            "code": row["code"],
+            "name": str(row.get("name", row["code"])),
+            "board_codes": [],
+            "boards": [],
+            "is_st": bool(is_st.iloc[index]),
+            "is_suspended": bool(is_suspended.iloc[index]),
+            "listed_days": _clean_number(listed_days.iloc[index]),
+            "avg_amt_20d": _clean_number(avg_amt_20d.iloc[index]),
+            "intraday_chasing": bool(intraday_chasing.iloc[index]),
+            "ret_1330": _clean_number(ret_1330.iloc[index]),
+            "limit_pct": _clean_number(limit_pct.iloc[index]),
+            "vol_20d": _clean_number(vol_20d.iloc[index]),
+            "abn_turn_5_60": _clean_number(abn_turn.iloc[index]),
+            "neg_vol_surge_ret_15d": _clean_number(neg_surge.iloc[index]),
+            "pct_vol_20d": _clean_number(pct_vol.iloc[index]),
+            "pct_abn_turn": _clean_number(pct_abn.iloc[index]),
+            "pct_neg_surge": _clean_number(pct_neg.iloc[index]),
+            "veto_score": _clean_number(veto.iloc[index]),
+            "veto_red": red,
+            "hard_filter_reasons": reasons,
+            "is_healthy_tradeable": bool(not reasons and not red),
+            "float_mv": _clean_number(float_mv.iloc[index]),
+            # 供板块表精确计算占比；不进入最终 DefensiveSupply.stocks。
+            "amount": _clean_number(_numeric(snapshot, "amount").iloc[index]),
+            "close": _clean_number(close.iloc[index]),
+        }
+        records.append(record)
+    return pd.DataFrame(records)
+
+
+# ---------------------------------------------------------------------------
+# 板块供数表
+# ---------------------------------------------------------------------------
+
+
+def _normalise_board_members(
+    board_members: Mapping[str, Any] | None,
+) -> dict[str, dict]:
+    """统一成分股映射为 ``{board_code: {code,name,type,codes}}``。"""
+    if not isinstance(board_members, Mapping):
+        return {}
+    out: dict[str, dict] = {}
+    for key, payload in board_members.items():
+        board_code = _norm_code(key)
+        if isinstance(payload, Mapping):
+            name = str(payload.get("name") or payload.get("board_name") or key)
+            raw_codes = (
+                payload.get("codes")
+                or payload.get("constituents")
+                or payload.get("members")
+                or []
+            )
+            board_type = str(payload.get("type") or payload.get("type_code") or "")
+        elif isinstance(payload, Sequence) and not isinstance(payload, (str, bytes)):
+            name = str(key)
+            raw_codes = list(payload)
+            board_type = ""
+        else:
+            continue
+        codes = list(
+            dict.fromkeys(
+                _norm_code(code)
+                for code in raw_codes
+                if code is not None and str(code).strip()
+            )
+        )
+        out[board_code] = {
+            "code": board_code,
+            "name": name,
+            "type": board_type,
+            "codes": codes,
+        }
+    return out
+
+
+def _code_to_boards(members: Mapping[str, dict]) -> dict[str, list[dict]]:
+    """``code -> [{code: board_code, name: board_name}, ...]``。"""
+    mapping: dict[str, list[dict]] = {}
+    for board_code, payload in sorted(members.items()):
+        for code in payload.get("codes", []):
+            mapping.setdefault(code, []).append(
+                {"code": board_code, "name": payload.get("name", board_code)}
+            )
+    return mapping
+
+
+def _stocks_as_records(stocks: pd.DataFrame | Mapping[str, Mapping]) -> list[dict]:
+    if isinstance(stocks, pd.DataFrame):
+        records = stocks.to_dict("records")
+    elif isinstance(stocks, Mapping):
+        records = []
+        for key, value in stocks.items():
+            if not isinstance(value, Mapping):
+                continue
+            record = dict(value)
+            record.setdefault("code", key)
+            records.append(record)
+    else:
+        raise ValueError("stocks 必须是 DataFrame 或 code->dict 映射")
+    for record in records:
+        record["code"] = _norm_code(record.get("code", ""))
+    return sorted(records, key=lambda item: str(item["code"]))
+
+
+def _amount_of(record: Mapping[str, Any]) -> float:
+    amount = _finite_float(record.get("amount"))
+    if amount is not None:
+        return amount
+    avg = _finite_float(record.get("avg_amt_20d"))
+    return avg if avg is not None else 0.0
+
+
+def _normalise_board_history(history: Any) -> dict[str, dict[str, float]]:
+    """统一板均/板块占比历史为 ``{board: {date: share}}``。
+
+    支持 ``{board: {date: value}}``，以及 DataFrame（index=board,
+    columns=date）。缺少日期的序列不做臆测，直接忽略。
+    """
+    if history is None:
+        return {}
+    if isinstance(history, pd.DataFrame):
+        out: dict[str, dict[str, float]] = {}
+        for board, row in history.iterrows():
+            values: dict[str, float] = {}
+            for key, value in row.items():
+                number = _finite_float(value)
+                if number is not None:
+                    values[_as_of_str(key)] = number
+            out[_norm_code(board)] = values
+        return out
+    if not isinstance(history, Mapping):
+        return {}
+    out = {}
+    for board, series in history.items():
+        if not isinstance(series, Mapping):
+            continue
+        board_code = _norm_code(board)
+        values = {}
+        for key, value in series.items():
+            number = _finite_float(value)
+            if number is not None:
+                values[_as_of_str(key)] = number
+        out[board_code] = values
+    return out
+
+
+def _history_for(
+    history: Mapping[str, dict[str, float]], board_code: str, board_name: str
+) -> dict[str, float]:
+    for key in (board_code, board_name):
+        if key in history:
+            return history[key]
+        if _norm_code(key) in history:
+            return history[_norm_code(key)]
+    return {}
+
+
+def _trim_history(
+    history: Mapping[str, dict[str, float]], history_days: int, as_of: str
+) -> dict[str, dict[str, float]]:
+    """先按 ``as_of`` 截断，再保留最近 ``history_days`` 个日期。"""
+    if not history:
+        return {}
+    dates = sorted(
+        {
+            date
+            for values in history.values()
+            for date in values
+            if str(date) <= as_of
+        }
+    )
+    if history_days <= 0:
+        keep = set(dates)
+    else:
+        keep = set(dates[-history_days:])
+    return {
+        key: {
+            date: value
+            for date, value in values.items()
+            if date in keep and str(date) <= as_of
+        }
+        for key, values in history.items()
+    }
+
+
+def _position_label(board_position: Any) -> str:
+    """把板块位置映射转成 ``中位(P52)`` 形式的短标签；缺失返回 ``NA``。"""
+    if board_position is None:
+        return "NA"
+    if isinstance(board_position, Mapping):
+        for key in ("ma60_position", "label", "position"):
+            text = board_position.get(key)
+            if text is not None and str(text).strip():
+                return str(text).strip()
+        percentile = None
+        for key in ("ma60_bias_pct", "pct60", "percentile", "ma60_percentile"):
+            percentile = _finite_float(board_position.get(key))
+            if percentile is not None:
+                break
+        if percentile is not None:
+            if 1.0 < percentile <= 100.0:
+                percentile = percentile / 100.0
+            percentile = min(max(percentile, 0.0), 1.0)
+            if percentile <= 0.33:
+                band = "低位"
+            elif percentile >= 0.67:
+                band = "高位"
+            else:
+                band = "中位"
+            return f"{band}(P{round(percentile * 100):d})"
+        bias = _finite_float(board_position.get("ma60_bias"))
+        if bias is not None:
+            return f"{bias:+.1%}"
+        return "NA"
+    percentile = _finite_float(board_position)
+    if percentile is None:
+        return "NA"
+    if 1.0 < percentile <= 100.0:
+        percentile = percentile / 100.0
+    percentile = min(max(percentile, 0.0), 1.0)
+    band = "低位" if percentile <= 0.33 else ("高位" if percentile >= 0.67 else "中位")
+    return f"{band}(P{round(percentile * 100):d})"
+
+
+def _flow_lookup(
+    flow_metrics: Any, board_code: str, board_name: str
+) -> tuple[Mapping[str, Any] | None, bool]:
+    """返回 ``(flow_record, capital_missing)``。
+
+    ``flow_metrics is None`` 时全市场都标记 ``capital_missing=True``；
+    提供映射但该板块缺席时同样标记 True（不硬否决，仅天气提示）。
+    """
+    if flow_metrics is None:
+        return None, True
+    if isinstance(flow_metrics, pd.DataFrame):
+        for key in (board_code, board_name):
+            if key in flow_metrics.index:
+                record = flow_metrics.loc[key]
+                return (record.to_dict() if hasattr(record, "to_dict") else {"zscore_20d": record}), False
+        return None, True
+    if not isinstance(flow_metrics, Mapping):
+        return None, True
+    for key in (board_code, board_name):
+        record = flow_metrics.get(key)
+        if record is None:
+            continue
+        if isinstance(record, Mapping):
+            return record, False
+        return {"zscore_20d": record}, False
+    return None, True
+
+
+def build_sector_supply_table(
+    stocks: pd.DataFrame | Mapping[str, Mapping],
+    board_members: Mapping[str, Any],
+    *,
+    as_of: str | _date,
+    flow_metrics: Any = None,
+    board_flow_history: Any = None,
+    board_position: Any = None,
+) -> dict[str, dict]:
+    """由个股快照 + PIT 成分股反推板块三分类与软降权标记。"""
+    asof = _as_of_str(as_of)
+    records = _stocks_as_records(stocks)
+    lookup = {record["code"]: record for record in records}
+    members = _normalise_board_members(board_members)
+    # 无论调用方给不给 history_days，都必须先按 as_of 截断，杜绝未来函数。
+    history = _trim_history(
+        _normalise_board_history(board_flow_history), _MAX_HISTORY_DAYS, asof
+    )
+
+    market_amount = sum(_amount_of(record) for record in records)
+    position_lookup = board_position if isinstance(board_position, Mapping) else {}
+
+    table: dict[str, dict] = {}
+    for board_code, payload in members.items():
+        member_codes = payload["codes"]
+        board_name = payload["name"]
+        n_members = len(member_codes)
+        member_records = [lookup[code] for code in member_codes if code in lookup]
+
+        valid_close_count = 0
+        healthy_count = 0
+        numerator_mv = 0.0
+        denominator_mv = 0.0
+        board_amount = 0.0
+        for record in member_records:
+            board_amount += _amount_of(record)
+            close = _finite_float(record.get("close"))
+            float_mv = _finite_float(record.get("float_mv"))
+            valid_close = (close is not None and close > 0.0) or (
+                float_mv is not None and float_mv > 0.0
+            )
+            if not valid_close:
+                continue
+            valid_close_count += 1
+            if bool(record.get("is_healthy_tradeable")):
+                healthy_count += 1
+            if float_mv is None or float_mv <= 0.0:
+                continue
+            denominator_mv += float_mv
+            pct_abn = _finite_float(record.get("pct_abn_turn"))
+            pct_neg = _finite_float(record.get("pct_neg_surge"))
+            if (
+                pct_abn is not None
+                and pct_neg is not None
+                and pct_abn >= _DISTRIBUTION_PCT
+                and pct_neg >= _DISTRIBUTION_PCT
+            ):
+                numerator_mv += float_mv
+
+        distribution_risk = (
+            numerator_mv / denominator_mv if denominator_mv > 0.0 else 0.0
+        )
+        invalid_data = bool(n_members == 0 or valid_close_count == 0)
+        if invalid_data or healthy_count < _HEALTHY_MIN:
+            tier = "veto_shell"
+        else:
+            tier = "active_core"
+
+        current_share = board_amount / market_amount if market_amount > 0.0 else 0.0
+        board_history = dict(_history_for(history, board_code, board_name))
+        board_history[asof] = current_share
+        ordered_dates = sorted(board_history)
+        ordered_values = [board_history[date] for date in ordered_dates]
+        last20 = ordered_values[-20:]
+        share_20d = float(np.mean(last20)) if last20 else current_share
+        history_days_used = len(last20)
+        last60 = ordered_values[-60:]
+        if len(last60) >= 2:
+            pct_series = _midrank(pd.Series(last60, dtype="float64"))
+            share_pct60 = _finite_float(pct_series.iloc[-1])
+        else:
+            share_pct60 = None
+
+        flow_record, capital_missing = _flow_lookup(
+            flow_metrics, board_code, board_name
+        )
+        zscore = None
+        streak_days = None
+        if flow_record is not None:
+            zscore = _finite_float(
+                flow_record.get("zscore_20d", flow_record.get("zscore"))
+            )
+            streak_days = _finite_float(
+                flow_record.get("streak_days", flow_record.get("streak"))
+            )
+
+        if share_pct60 is None or zscore is None:
+            crowded_divergence = None
+        else:
+            crowded_divergence = bool(share_pct60 >= _CROWDED_PCT and zscore < 0.0)
+
+        hard_reasons: list[str] = []
+        if invalid_data:
+            hard_reasons.append("invalid_data")
+        if healthy_count < _HEALTHY_MIN:
+            hard_reasons.append("healthy_lt_3")
+        semantic_reasons: list[str] = []
+        if distribution_risk >= _DISTRIBUTION_ALERT:
+            semantic_reasons.append("distribution_risk")
+        if crowded_divergence is True:
+            semantic_reasons.append("crowded_divergence")
+
+        table[board_code] = {
+            "code": board_code,
+            "name": board_name,
+            "type": payload.get("type", ""),
+            "n_members": n_members,
+            "valid_close_count": valid_close_count,
+            "healthy_tradeable_count": healthy_count,
+            "tier": tier,
+            "invalid_data": invalid_data,
+            "turnover_share": round(float(current_share), 6),
+            "turnover_share_20d": round(float(share_20d), 6),
+            "turnover_share_history_days": int(history_days_used),
+            "turnover_share_pct60": (
+                None if share_pct60 is None else round(float(share_pct60), 4)
+            ),
+            "distribution_risk": round(float(distribution_risk), 4),
+            "distribution_risk_weighted": round(float(distribution_risk), 4),
+            "soft_downgrade": bool(
+                distribution_risk >= _DISTRIBUTION_ALERT
+                or crowded_divergence is True
+            ),
+            "crowded_divergence": crowded_divergence,
+            "capital_missing": bool(capital_missing),
+            "zscore_20d": None if zscore is None else round(float(zscore), 4),
+            "streak_days": (
+                None if streak_days is None else int(streak_days)
+            ),
+            "semantic_card": "",
+            "hard_reasons": hard_reasons,
+            "semantic_reasons": semantic_reasons,
+        }
+
+    # 冷门休眠：非空壳板块的 20 日成交占比落入全市场后 30%。
+    candidates = [
+        (code, row["turnover_share_20d"])
+        for code, row in table.items()
+        if row["tier"] != "veto_shell"
+    ]
+    values = np.asarray([value for _, value in candidates], dtype="float64")
+    values = values[np.isfinite(values)]
+    if values.size > 0:
+        threshold = float(np.quantile(values, _DORMANT_QUANTILE))
+        for board_code, share in candidates:
+            if np.isfinite(share) and share <= threshold:
+                table[board_code]["tier"] = "dormant"
+
+    for board_code, row in table.items():
+        zscore = row["zscore_20d"]
+        streak = row["streak_days"]
+        risk = row["distribution_risk"]
+        risk_label = "警戒" if risk >= _DISTRIBUTION_ALERT else "安全"
+        streak_text = "NA" if streak is None else str(int(streak))
+        z_text = "NA" if zscore is None else f"{zscore:+.1f}"
+        key = board_code if board_code in position_lookup else row["name"]
+        position = position_lookup.get(key) if isinstance(position_lookup, Mapping) else None
+        position_text = _position_label(position)
+        row["semantic_card"] = (
+            f"状态:{row['tier']} | 位置:MA60{position_text} | "
+            f"健康股:{row['healthy_tradeable_count']}/{row['n_members']} | "
+            f"派发占比:{risk:.0%}({risk_label}) | "
+            f"资金:{streak_text}日连流(Z={z_text})"
+        )
+    return table
+
+
+# ---------------------------------------------------------------------------
+# 全市场只读宏观上下文
+# ---------------------------------------------------------------------------
+
+
+def build_macro_context_readonly(
+    panel: pd.DataFrame, *, as_of: str | _date
+) -> dict:
+    """13:30 / 15:05 全市场只读环境上下文（不参与硬否决）。
+
+    ``ice_point`` 是工程规则，不是收益回测调参：
+    ``above_ma20_ratio <= 0.30 and amount_pct60 <= 0.30``。
+    """
+    asof = _as_of_str(as_of)
+    sliced = _slice_as_of(panel, asof)
+    defaults = {
+        "readonly_context_only": True,
+        "breadth": None,
+        "up_count": 0,
+        "down_count": 0,
+        "limit_up_count": 0,
+        "limit_down_count": 0,
+        "limit_up_down_ratio": None,
+        "yesterday_limit_up_premium": None,
+        "amount_total": 0.0,
+        "amount_pct60": None,
+        "above_ma20_ratio": None,
+        "ice_point": False,
+        "allow_zero_actionable": False,
+        "notes": [],
+    }
+    if sliced.empty:
+        defaults["notes"] = ["empty_panel"]
+        return defaults
+
+    frame = prepare_panel(sliced)
+    frame = frame.loc[frame["trade_date"] <= asof].copy()
+    if frame.empty:
+        defaults["notes"] = ["empty_panel"]
+        return defaults
+    if "close" not in frame.columns:
+        defaults["notes"] = ["missing_close"]
+        return defaults
+
+    close = _numeric(frame, "close")
+    if "prev_close" in frame.columns:
+        prev_close = _numeric(frame, "prev_close")
+    else:
+        prev_close = close.groupby(frame["code"], sort=False).shift(1)
+    ret = close / prev_close.where(prev_close > 0.0) - 1.0
+    frame = frame.assign(_prev_close=prev_close, _ret=ret)
+
+    current = frame.loc[frame["trade_date"] == asof].copy()
+    valid = current["_prev_close"].notna() & (current["_prev_close"] > 0.0) & (
+        current["close"] > 0.0
+    )
+    valid_count = int(valid.sum())
+    up_count = int(((current["close"] > current["_prev_close"]) & valid).sum())
+    down_count = int(((current["close"] < current["_prev_close"]) & valid).sum())
+
+    limit_pct = _numeric(current, "limit_pct")
+    limit_up_mask = valid & (
+        current["close"] >= current["_prev_close"] * (1.0 + 0.98 * limit_pct)
+    )
+    limit_down_mask = valid & (
+        current["close"] <= current["_prev_close"] * (1.0 - 0.98 * limit_pct)
+    )
+    limit_up_count = int(limit_up_mask.fillna(False).sum())
+    limit_down_count = int(limit_down_mask.fillna(False).sum())
+
+    breadth = (up_count / valid_count) if valid_count > 0 else None
+
+    dates = sorted(set(frame["trade_date"].astype(str)))
+    prior_dates = [date for date in dates if date < asof]
+    premium = None
+    if prior_dates:
+        prior = frame.loc[frame["trade_date"] == prior_dates[-1]].copy()
+        prior_prev = (
+            _numeric(prior, "prev_close")
+            if "prev_close" in prior.columns
+            else frame.loc[prior.index, "_prev_close"]
+        )
+        prior_limit = _numeric(prior, "limit_pct")
+        prior_limit_up = prior.loc[
+            prior_prev.notna()
+            & (prior_prev > 0.0)
+            & (prior["close"] >= prior_prev * (1.0 + 0.98 * prior_limit))
+        ]
+        prior_codes = set(prior_limit_up["code"].astype(str))
+        current_returns = current.loc[
+            current["code"].isin(prior_codes), "_ret"
+        ].dropna()
+        if len(current_returns) > 0:
+            premium = float(current_returns.mean())
+
+    amount_by_date = (
+        frame.groupby("trade_date", sort=True)["amount"].sum().astype("float64")
+    )
+    amount_total = float(amount_by_date.loc[asof]) if asof in amount_by_date.index else 0.0
+    amount_history = amount_by_date.loc[
+        [date for date in amount_by_date.index if date <= asof]
+    ].tail(60)
+    amount_pct60 = None
+    has_amount = bool(_numeric(frame, "amount").notna().any())
+    if has_amount and len(amount_history) >= 2:
+        amount_pct60 = _finite_float(_midrank(amount_history).iloc[-1])
+
+    ma20 = close.groupby(frame["code"], sort=False).transform(
+        lambda values: values.rolling(20, min_periods=20).mean()
+    )
+    current_ma20 = ma20.loc[current.index]
+    valid_ma = current_ma20.notna() & (current_ma20 > 0.0) & (current["close"] > 0.0)
+    ma_valid_count = int(valid_ma.sum())
+    above_ma20_ratio = None
+    if ma_valid_count > 0:
+        above = (current["close"] > current_ma20) & valid_ma
+        above_ma20_ratio = float(int(above.fillna(False).sum()) / ma_valid_count)
+
+    ice_point = bool(
+        above_ma20_ratio is not None
+        and amount_pct60 is not None
+        and above_ma20_ratio <= 0.30
+        and amount_pct60 <= 0.30
+    )
+
+    notes = [
+        "engineering_rule: ice_point = above_ma20_ratio<=0.30 and amount_pct60<=0.30",
+        "readonly_context_only: 仅供 Node 6 抬高新开仓证据门槛，不参与硬否决",
+    ]
+    if len(amount_history) < 60:
+        notes.append(f"amount_history_days={len(amount_history)}<60")
+
+    return {
+        "readonly_context_only": True,
+        "breadth": None if breadth is None else round(float(breadth), 4),
+        "up_count": up_count,
+        "down_count": down_count,
+        "limit_up_count": limit_up_count,
+        "limit_down_count": limit_down_count,
+        "limit_up_down_ratio": (
+            round(float(up_count / down_count), 4) if down_count > 0 else None
+        ),
+        "yesterday_limit_up_premium": (
+            None if premium is None else round(float(premium), 6)
+        ),
+        "amount_total": round(float(amount_total), 2),
+        "amount_pct60": (
+            None if amount_pct60 is None else round(float(amount_pct60), 4)
+        ),
+        "above_ma20_ratio": (
+            None if above_ma20_ratio is None else round(float(above_ma20_ratio), 4)
+        ),
+        "ice_point": ice_point,
+        "allow_zero_actionable": ice_point,
+        "notes": notes,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 板块占比历史
+# ---------------------------------------------------------------------------
+
+
+def build_board_turnover_share_history(
+    panel: pd.DataFrame,
+    board_members: Mapping[str, Any],
+) -> dict[str, dict[str, float]]:
+    """构建 ``board_code -> {date: 全市场成交额占比}`` 历史。"""
+    if panel is None or panel.empty:
+        return {}
+    frame = prepare_panel(panel)
+    if "amount" not in frame.columns:
+        return {}
+    totals = frame.groupby("trade_date", sort=True)["amount"].sum()
+    totals = totals.loc[totals > 0.0]
+    if totals.empty:
+        return {}
+    members = _normalise_board_members(board_members)
+    out: dict[str, dict[str, float]] = {}
+    for board_code, payload in members.items():
+        codes = set(payload["codes"])
+        if not codes:
+            out[board_code] = {}
+            continue
+        member_amount = (
+            frame.loc[frame["code"].isin(codes)]
+            .groupby("trade_date", sort=True)["amount"]
+            .sum()
+        )
+        shares = (member_amount / totals).dropna()
+        out[board_code] = {
+            str(date): round(float(value), 6)
+            for date, value in shares.items()
+            if np.isfinite(value)
+        }
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 总装、快照 IO
+# ---------------------------------------------------------------------------
+
+
+def _final_stock_record(record: Mapping[str, Any], boards: list[dict]) -> dict:
+    out: dict[str, Any] = {key: record.get(key) for key in _STOCK_KEYS}
+    out["code"] = str(record.get("code", ""))
+    out["name"] = str(record.get("name", out["code"]))
+    out["board_codes"] = [item["code"] for item in boards]
+    out["boards"] = [item["name"] for item in boards]
+    out["hard_filter_reasons"] = list(record.get("hard_filter_reasons") or [])
+    out["is_st"] = bool(record.get("is_st", False))
+    out["is_suspended"] = bool(record.get("is_suspended", False))
+    out["intraday_chasing"] = bool(record.get("intraday_chasing", False))
+    out["veto_red"] = bool(record.get("veto_red", False))
+    out["is_healthy_tradeable"] = bool(record.get("is_healthy_tradeable", False))
+    for key in _STOCK_KEYS:
+        if key in ("code", "name", "board_codes", "boards", "hard_filter_reasons"):
+            continue
+        value = out[key]
+        if isinstance(value, (np.integer, np.floating, np.bool_)):
+            value = value.item()
+        if isinstance(value, float) and not math.isfinite(value):
+            value = None
+        out[key] = value
+    return out
+
+
+def build_defensive_supply(
+    panel: pd.DataFrame,
+    board_members: Mapping[str, Any],
+    *,
+    as_of: str | _date,
+    history_days: int = 60,
+    flow_metrics: Any = None,
+    board_flow_history: Any = None,
+    board_position: Any = None,
+) -> DefensiveSupply:
+    """总装四通道：个股卫生 + 板块三分类 + 只读宏观。"""
+    asof = _as_of_str(as_of)
+    sliced = _slice_as_of(panel, asof)
+    sliced = _trim_panel_lookback(sliced, history_days)
+    prepared = prepare_panel(sliced) if not sliced.empty else sliced
+
+    members = _normalise_board_members(board_members)
+    if board_flow_history is None:
+        history = build_board_turnover_share_history(prepared, members)
+        history_source = "panel"
+    else:
+        history = _normalise_board_history(board_flow_history)
+        history_source = "caller"
+    history = _trim_history(history, history_days, asof)
+
+    hygiene = build_stock_hygiene(sliced, as_of=asof)
+    sector_table = build_sector_supply_table(
+        hygiene,
+        members,
+        as_of=asof,
+        flow_metrics=flow_metrics,
+        board_flow_history=history,
+        board_position=board_position,
+    )
+    macro = build_macro_context_readonly(sliced, as_of=asof)
+
+    code_boards = _code_to_boards(members)
+    records = _stocks_as_records(hygiene) if not hygiene.empty else []
+    stocks: dict[str, dict] = {}
+    for record in records:
+        code = str(record["code"])
+        stocks[code] = _final_stock_record(record, code_boards.get(code, []))
+
+    tier_counts = {"veto_shell": 0, "dormant": 0, "active_core": 0}
+    for row in sector_table.values():
+        tier_counts[row["tier"]] = tier_counts.get(row["tier"], 0) + 1
+
+    meta = {
+        "as_of": asof,
+        "module": "defensive_supply",
+        "version": "v5_defensive_stage1",
+        "history_days": int(history_days),
+        "n_stocks": len(stocks),
+        "n_sectors": len(sector_table),
+        "n_boards": len(members),
+        "tier_counts": tier_counts,
+        "flow_metrics_missing": flow_metrics is None,
+        "flow_metrics_note": (
+            "flow_metrics 缺失：全部板块 capital_missing=True，不做硬否决"
+            if flow_metrics is None
+            else "flow_metrics 已提供：缺席板块仍标记 capital_missing=True"
+        ),
+        "board_flow_history_source": history_source,
+    }
+    if prepared is not None and not prepared.empty and "trade_date" in prepared:
+        meta["panel_rows"] = int(len(prepared))
+    return DefensiveSupply(
+        as_of=asof,
+        stocks=stocks,
+        sectors=sector_table,
+        macro=macro,
+        meta=meta,
+    )
+
+
+def build_supply_for_date(
+    panel: pd.DataFrame,
+    board_members: Mapping[str, Any],
+    date: str | _date,
+    *,
+    history_days: int = 120,
+    flow_metrics: Any = None,
+) -> DefensiveSupply:
+    """按指定日期切片回看并总装（防未来函数入口）。"""
+    asof = _as_of_str(date)
+    sliced = _slice_as_of(panel, asof)
+    sliced = _trim_panel_lookback(sliced, history_days)
+    return build_defensive_supply(
+        sliced,
+        board_members,
+        as_of=asof,
+        history_days=history_days,
+        flow_metrics=flow_metrics,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 本地成分股 / 快照 IO
+# ---------------------------------------------------------------------------
+
+
+def load_board_members(
+    path: str | Path = "data/_replay/tdx_board_constituents.json",
+) -> dict[str, dict]:
+    """读取 TDX 本地成分股映射（``boards`` 段，键为 880xxx）。"""
+    source = Path(path)
+    if not source.exists():
+        return {}
+    with source.open("r", encoding="utf-8") as handle:
+        payload = json.load(handle)
+    boards = payload.get("boards", payload) if isinstance(payload, Mapping) else {}
+    if not isinstance(boards, Mapping):
+        return {}
+    out: dict[str, dict] = {}
+    for key, value in boards.items():
+        if not isinstance(value, Mapping):
+            continue
+        codes = value.get("codes") or value.get("constituents") or []
+        out[_norm_code(key)] = {
+            "name": value.get("name", str(key)),
+            "codes": [_norm_code(code) for code in codes],
+            "type": value.get("type", ""),
+        }
+    return out
+
+
+def save_supply_snapshot(supply: DefensiveSupply, path: str | Path) -> str:
+    """写快照；``path`` 为目录时使用 ``<as_of>.json``，返回实际文件路径。"""
+    target = Path(path)
+    if target.suffix.lower() == ".json":
+        file_path = target
+    else:
+        file_path = target / f"{_as_of_str(supply.as_of)}.json"
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = _json_safe(supply.to_dict())
+    with file_path.open("w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False, allow_nan=False, indent=2)
+    return str(file_path)
+
+
+def load_supply_snapshot(
+    run_date: str | _date | Path,
+    base_dir: str | Path = "data/defensive_supply",
+) -> DefensiveSupply | None:
+    """读取 ``<base_dir>/YYYY-MM-DD.json``；不存在返回 ``None``。"""
+    base = Path(base_dir)
+    if base.suffix.lower() == ".json":
+        file_path = base
+    else:
+        file_path = base / f"{_as_of_str(run_date)}.json"
+    if not file_path.exists():
+        return None
+    with file_path.open("r", encoding="utf-8") as handle:
+        payload = _json_safe(json.load(handle))
+    return DefensiveSupply(
+        as_of=_as_of_str(payload.get("as_of", run_date)),
+        stocks=payload.get("stocks", {}) or {},
+        sectors=payload.get("sectors", {}) or {},
+        macro=payload.get("macro", {}) or {},
+        meta=payload.get("meta", {}) or {},
+    )

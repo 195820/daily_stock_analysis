@@ -103,7 +103,11 @@ from src.got.persistence import (
     EMA_WARMUP_SAMPLES,
 )
 from src.got.indicators import clip
-from src.got.node6.policy import resolve_policy_version, load_node6_policy
+from src.got.node6.policy import (
+    POLICY_VERSION_V5_DEFENSIVE,
+    load_node6_policy,
+    resolve_policy_version,
+)
 from src.got.node6.engine import build_v3_selection
 from src.got.node2.constants import (
     PRE_RANK_FACTORS,
@@ -212,8 +216,16 @@ class AggregatorNode:
     def __init__(self, use_mock: bool = True, got_runtime=None):
         self.use_mock = use_mock
         self.got_runtime = got_runtime
-        # Phase 0 观测：v3 核心未实现时恒为 v2（GOT_NODE6_CORE=v3 会告警降级）
-        self._node6_policy_version = resolve_policy_version()
+        # requested/effective 分离：v5-defensive 在 GOT_NODE6_SHADOW=1（缺省）
+        # 时只写影子产物，effective 保持 v2；显式 =0 才让 v5 生效。
+        _policy = load_node6_policy()
+        self._node6_policy_version = _policy.effective_core
+        self._node6_requested_core = _policy.requested_core
+        self._node6_v5_shadow = (
+            _policy.requested_core == POLICY_VERSION_V5_DEFENSIVE
+            and _policy.effective_core != POLICY_VERSION_V5_DEFENSIVE
+        )
+        self._v5_result = None
 
     async def run(
         self,
@@ -283,9 +295,12 @@ class AggregatorNode:
             f"dwell_days={regime.dwell_days}"
         )
 
-        # ── Node 6 v3：孔径前置（短名单 K ∪ 持仓），A6 与选择共用同一超集 ──
+        # ── Node 6 v3/v5：孔径前置（v3=短名单 K ∪ 持仓；v5=全量特征 ∪ 持仓）──
         v3_mode = self._node6_policy_version == "v3"
+        v5_live = self._node6_policy_version == POLICY_VERSION_V5_DEFENSIVE
+        v5_shadow = bool(getattr(self, "_node6_v5_shadow", False))
         self._v3_result = None
+        self._v5_result = None
         _attack_power = self._attack_power_of(market)
         if v3_mode:
             candidates_for_glue = self._collect_v3_candidates(sector)
@@ -349,8 +364,14 @@ class AggregatorNode:
         )
 
         # ── Level 1: 板块 mini GOT（主线/降温走 TOP-N，埋伏按通道结果拆分消费）──
-        # ── Level 1: 板块选择（v3=短名单孔径；v2=主线组 + 埋伏漏斗 + strength 竞争）──
-        if v3_mode:
+        # ── Level 1: 板块选择（v5=全量防御/唤醒；v3=短名单孔径；v2=主线组+埋伏漏斗）──
+        v5_shadow_result = None
+        if v5_live:
+            sector_intels = self._build_sector_intel_v5(
+                sector, capital, news, sentiment, glue, market, regime,
+                holdings=holdings, as_of=today,
+            )
+        elif v3_mode:
             sector_intels = self._build_sector_intel_v3(
                 sector, capital, news, sentiment, glue, market, regime, as_of=today,
             )
@@ -366,6 +387,32 @@ class AggregatorNode:
                 glue=glue,
                 candidates=candidates_for_glue, member_to_group=member_to_group_glue,
             )
+        # v5 影子旁路：effective 仍为 v2，只算并落 shadow_node6_v5_defensive.json。
+        if v5_shadow:
+            try:
+                v5_shadow_result = self._build_v5_result(
+                    sector, capital, news, sentiment, glue, market, regime,
+                    holdings=holdings, as_of=today,
+                )
+                if not replay_mode:
+                    from src.got.node6.v5_defensive import (
+                        build_shadow_payload,
+                        write_shadow_artifact,
+                    )
+
+                    write_shadow_artifact(
+                        today, build_shadow_payload(v5_shadow_result, as_of=today),
+                    )
+                logger.info(
+                    "[Node 6][v5-shadow] status=%s actionable=%s watch=%s excluded=%s",
+                    v5_shadow_result.meta.get("status"),
+                    (v5_shadow_result.meta.get("counts") or {}).get("actionable"),
+                    (v5_shadow_result.meta.get("counts") or {}).get("watch"),
+                    len(v5_shadow_result.meta.get("excluded") or {}),
+                )
+            except Exception as exc:  # noqa: BLE001 — 影子旁路失败绝不阻塞 v2 主链
+                logger.warning("[Node 6][v5-shadow] 计算/落盘失败（已忽略）: %s", exc)
+                v5_shadow_result = None
         # 将埋伏通道结果回写到 SectorIntel（供 reasoning.md 和 Phase 2 消费）
         self._enrich_ambush_sector_intel(sector_intels, ambush_pool, ambush_reservoir)
 
@@ -417,8 +464,8 @@ class AggregatorNode:
             code_to_name=code_to_name,
         )
 
-        # ── 确定性提升兜底（仅 v2；v3 的 N/家族上限不得被旁路）──
-        if v3_mode:
+        # ── 确定性提升兜底（仅 v2；v3/v5 的 N/家族上限不得被旁路）──
+        if v3_mode or v5_live:
             promoted_n = 0
         else:
             promoted_n = self._deterministic_catalyst_promotion(
@@ -428,7 +475,9 @@ class AggregatorNode:
             logger.info(f"[Node 6] 确定性提升: {promoted_n} 个埋伏板块上调为 actionable")
 
         # ── Level 2: 组合决策 ──
-        if v3_mode and self._v3_result is not None:
+        if v5_live and self._v5_result is not None:
+            position_limit = self._v5_result.position_limit
+        elif v3_mode and self._v3_result is not None:
             position_limit = self._v3_result.position_limit
         else:
             position_limit = self._compute_position_from_regime(regime, sector_intels)
@@ -667,6 +716,14 @@ class AggregatorNode:
             glue_status=glue.status,
             node6_policy_version=self._node6_policy_version,
             node6_v3_meta=(self._v3_result.meta if self._v3_result is not None else None),
+            node6_v5_meta=(
+                {
+                    **self._v5_result.meta,
+                    "watch_alerts": self._v5_result.watch_alerts,
+                }
+                if v5_live and self._v5_result is not None
+                else None
+            ),
             board_identity=board_identity,
             market_theme_shadow=market_theme_shadow_dict,
             market_theme=market_theme_ctx,
@@ -1678,6 +1735,107 @@ class AggregatorNode:
                 },
             ))
         return candidates
+
+    @staticmethod
+    def _v5_holdings_rows(holdings: Any) -> list[Any]:
+        """HoldingsContext → positions 列表；也接受显式 list/tuple。"""
+        if holdings is None:
+            return []
+        positions = getattr(holdings, "positions", None)
+        if positions is not None:
+            return list(positions)
+        if isinstance(holdings, (list, tuple)):
+            return list(holdings)
+        return []
+
+    def _build_v5_result(
+        self,
+        sector: SectorContext,
+        capital: CapitalContext,
+        news: NewsContext,
+        sentiment: SentimentContext,
+        glue: Optional[SemanticGlueResult],
+        market: MarketContext,
+        regime: MarketRegime,
+        *,
+        holdings: Any,
+        as_of: date,
+    ):
+        """v5-defensive 影子/生效核心（结果缓存到 `self._v5_result`）。"""
+        from src.got.node6.policy import load_node6_v5_policy
+        from src.got.node6.v5_defensive import build_v5_defensive
+
+        policy = load_node6_v5_policy()
+        verify_fn = None
+        if (
+            not getattr(self, "_replay_mode", False)
+            and os.getenv("GOT_NODE6_SEMANTIC_VERIFY_SHADOW", "0") == "1"
+        ):
+            async def _verify(prompt: str) -> str:
+                return await self._call_llm_async(
+                    prompt,
+                    temperature=0.0,
+                    max_tokens=1800,
+                    max_retries=1,
+                    call_type="node6.v5_semantic_verify",
+                    timeout=90.0,
+                )
+
+            verify_fn = _verify
+
+        result = build_v5_defensive(
+            supply=getattr(sector, "defensive_supply", None),
+            features=getattr(sector, "features", None),
+            holdings=self._v5_holdings_rows(holdings),
+            news=news,
+            capital=capital,
+            sentiment=sentiment,
+            glue=glue,
+            market=market,
+            regime=regime,
+            as_of=as_of,
+            policy=policy,
+            verify_fn=verify_fn,
+        )
+        self._v5_result = result
+        return result
+
+    def _build_sector_intel_v5(
+        self,
+        sector: SectorContext,
+        capital: CapitalContext,
+        news: NewsContext,
+        sentiment: SentimentContext,
+        glue: Optional[SemanticGlueResult],
+        market: MarketContext,
+        regime: MarketRegime,
+        *,
+        holdings: Any,
+        as_of: date,
+    ) -> list[SectorIntel]:
+        """v5-defensive 生效路径：全量防御/唤醒选择，缺失供数 fail-fast。"""
+        result = self._build_v5_result(
+            sector, capital, news, sentiment, glue, market, regime,
+            holdings=holdings, as_of=as_of,
+        )
+        if result.meta.get("status") == "missing_supply":
+            raise RuntimeError(
+                "[Node 6][v5] defensive_supply 缺失：先运行 "
+                "`python scripts/build_defensive_supply.py --date YYYY-MM-DD`，"
+                "或保持 GOT_NODE6_SHADOW=1 走影子旁路"
+            )
+        counts = result.meta.get("counts") or {}
+        logger.info(
+            "[Node 6][v5] 孔径=%s actionable=%s caution=%s watch=%s exclude=%s "
+            "wake=%s soft=%s ice_point=%s",
+            result.meta.get("aperture_size"),
+            counts.get("actionable"), counts.get("caution"),
+            counts.get("watch"), counts.get("exclude"),
+            len(result.meta.get("woken_dormant") or []),
+            len(result.meta.get("soft_downgrade") or []),
+            result.meta.get("ice_point"),
+        )
+        return result.intels
 
     def _build_sector_intel_v3(
         self,

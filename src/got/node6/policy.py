@@ -26,9 +26,11 @@ from typing import Any, Mapping, Optional
 logger = logging.getLogger(__name__)
 
 NODE6_CORE_ENV = "GOT_NODE6_CORE"
+NODE6_SHADOW_ENV = "GOT_NODE6_SHADOW"
 POLICY_VERSION_V2 = "v2"
 POLICY_VERSION_V3 = "v3"
-VALID_CORES = (POLICY_VERSION_V2, POLICY_VERSION_V3)
+POLICY_VERSION_V5_DEFENSIVE = "v5_defensive"
+VALID_CORES = (POLICY_VERSION_V2, POLICY_VERSION_V3, POLICY_VERSION_V5_DEFENSIVE)
 
 # Phase 2 已实现（2026-11-18）；仍默认 v2，`GOT_NODE6_CORE=v3` 才生效。
 V3_IMPLEMENTED = True
@@ -118,6 +120,49 @@ class Node6V3Policy:
         return {name: getattr(self, name) for name in BACKTEST_PENDING_FIELDS}
 
 
+@dataclass(frozen=True)
+class Node6V5Policy:
+    """v5-defensive 机制参数（影子旁路）。
+
+    与 `Node6V3Policy` 解耦：v5 走“全量孔径 + 硬删除仅空壳/实质利空 + 去配额”
+    的防御/唤醒中枢，不再消费 `veto_pack` / `select_n` / `shortlist_k`。
+    所有字段均为工程冻结值，不做收益网格调参（见计划 §1 红线 1）。
+    """
+
+    policy_version: str = POLICY_VERSION_V5_DEFENSIVE
+    requested_core: str = POLICY_VERSION_V5_DEFENSIVE
+    effective_core: str = POLICY_VERSION_V5_DEFENSIVE
+
+    # ── 板块供给分类 ──
+    family_cap: int = 2
+    min_healthy_members: int = 3
+    dormant_share_pct: float = 0.30
+    distribution_risk_limit: float = 0.35
+    crowded_turnover_pct: float = 0.90
+
+    # ── 证据门槛（去配额；冰点抬门槛，允许 0 actionable）──
+    actionable_evidence_floor: float = 0.55
+    ice_point_evidence_floor: float = 0.70
+    wake_min_confidence: float = 0.70
+    wake_min_impact: int = 2
+    negative_min_confidence: float = 0.70
+
+    # ── 证据包（复用 v3 原语）──
+    evidence_missing_value: float = 0.5
+    evidence_min_match_confidence: float = 0.75
+    evidence_coverage_floor: float = 0.0
+
+    # ── 仓位（沿用 v3 公式）──
+    position_cap: float = 0.8
+    transition_penalty: float = 0.8
+    transition_penalty_min_count: int = 5
+    position_missing_fallback: float = 0.5
+
+    def snapshot(self) -> dict:
+        """归档快照（全部标量，可直接 json.dump）。"""
+        return asdict(self)
+
+
 def resolve_veto_set(policy: Any = None) -> tuple[str, ...]:
     """把 `veto_pack` 解析为实际生效的否决键集合（A1）。
 
@@ -144,6 +189,22 @@ def resolve_veto_set(policy: Any = None) -> tuple[str, ...]:
     return tuple(VETO_PACKS[pack])
 
 
+def node6_shadow_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
+    """`GOT_NODE6_SHADOW` 真值判定（缺省 `1` = 影子旁路开启）。
+
+    v5 纪律：请求 `GOT_NODE6_CORE=v5_defensive` 时，影子开启则实际生效仍为
+    `v2`（零侵入），v5 只写旁路产物；显式 `GOT_NODE6_SHADOW=0` 才真正切换。
+    """
+    raw = (env if env is not None else os.environ).get(NODE6_SHADOW_ENV, "1")
+    value = str(raw if raw is not None else "1").strip().lower()
+    return value not in {"", "0", "false", "no", "off", "n", "f"}
+
+
+def resolve_requested_core(env: Optional[Mapping[str, str]] = None) -> str:
+    """请求的 Node 6 核心（含非法值回落 v2），不解析影子降级。"""
+    return _read_core_env(env)
+
+
 def _read_core_env(env: Optional[Mapping[str, str]] = None) -> str:
     raw = (env if env is not None else os.environ).get(NODE6_CORE_ENV, POLICY_VERSION_V2)
     value = str(raw or "").strip().lower()
@@ -156,13 +217,28 @@ def _read_core_env(env: Optional[Mapping[str, str]] = None) -> str:
     return value
 
 
-def load_node6_policy(env: Optional[Mapping[str, str]] = None) -> Node6V3Policy:
-    """读取 v3 policy；`requested_core` 与 `effective_core` 分离。
+def load_node6_policy(
+    env: Optional[Mapping[str, str]] = None,
+) -> Node6V3Policy | Node6V5Policy:
+    """读取 Node 6 核心策略；`requested_core` 与 `effective_core` 分离。
 
-    Phase 0：`V3_IMPLEMENTED=False`，effective 恒为 v2，即使请求 v3 也告警降级。
-    Phase 2 翻 `V3_IMPLEMENTED=True` 后 effective 才等于 requested。
+    - 缺省 / 非法值：v2（生产行为不变）。
+    - 请求 v3：沿用 v3 纪律（pending veto_pack 仍 fail-fast）。
+    - 请求 v5_defensive：`GOT_NODE6_SHADOW` 真值（缺省 1）时 effective 仍为 v2
+      （影子旁路，零侵入）；仅显式关闭影子才 effective=v5_defensive。
     """
     requested = _read_core_env(env)
+    if requested == POLICY_VERSION_V5_DEFENSIVE:
+        effective = (
+            POLICY_VERSION_V2
+            if node6_shadow_enabled(env)
+            else POLICY_VERSION_V5_DEFENSIVE
+        )
+        return Node6V5Policy(
+            requested_core=requested,
+            effective_core=effective,
+        )
+
     effective = requested
     if requested == POLICY_VERSION_V3 and not V3_IMPLEMENTED:
         logger.warning(
@@ -177,6 +253,17 @@ def load_node6_policy(env: Optional[Mapping[str, str]] = None) -> Node6V3Policy:
     return policy
 
 
+def load_node6_v5_policy(env: Optional[Mapping[str, str]] = None) -> Node6V5Policy:
+    """构造 v5 policy（requested/effective 与 `load_node6_policy` 保持一致）。"""
+    base = load_node6_policy(env)
+    if isinstance(base, Node6V5Policy):
+        return base
+    return Node6V5Policy(
+        requested_core=base.requested_core,
+        effective_core=base.effective_core,
+    )
+
+
 def resolve_policy_version(env: Optional[Mapping[str, str]] = None) -> str:
-    """当前实际生效的 policy 版本（Phase 0 恒 v2）。"""
+    """当前实际生效的 policy 版本（v2 / v3 / v5_defensive）。"""
     return load_node6_policy(env).effective_core

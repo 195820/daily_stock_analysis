@@ -1,0 +1,468 @@
+# -*- coding: utf-8 -*-
+"""Node 2 v5_defensive 供数模块单测（确定性合成面板，无网络/无真实文件依赖）。
+
+覆盖：
+* 三分类边界（健康股 <3 -> veto_shell、底部 30% -> dormant、其余 active_core）；
+* PIT 流通市值加权的派发占比；
+* 冰点宏观规则、涨停/跌停计数与四舍五入口径；
+* 13:30 截断篡改：追加未来行后重建同一日，``max|Δ| = 0``；
+* 快照 JSON-safe 读写（NaN/inf -> None）。
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from src.got.node2.defensive_supply import (
+    DefensiveSupply,
+    build_defensive_supply,
+    build_macro_context_readonly,
+    build_sector_supply_table,
+    build_stock_hygiene,
+    build_supply_for_date,
+    load_board_members,
+    load_supply_snapshot,
+    prepare_panel,
+    save_supply_snapshot,
+)
+
+DATES = [day.strftime("%Y-%m-%d") for day in pd.bdate_range("2026-08-21", periods=60)]
+AS_OF = DATES[-1]
+
+BOARD_MEMBERS = {
+    "880001": {
+        "name": "甲板块",
+        "type": "industry_t",
+        "codes": ["000001", "000002", "000003"],
+    },
+    "880002": {
+        "name": "乙板块",
+        "type": "concept_t",
+        "codes": ["000003", "000004", "000005"],
+    },
+    "880003": {
+        "name": "丙板块",
+        "type": "concept_t",
+        "codes": ["000006"],
+    },
+}
+
+# 冻结的截面读数：价值在于可手算排序，不依赖随机数。
+_PROFILE = {
+    "000001": {
+        "name": "股票一",
+        "vol": 0.012,
+        "abn": 0.5,
+        "neg": -0.01,
+        "shares": 1.0e9,
+        "base_amount": 200.0e6,
+        "final_amount": 200.0e6,
+        "final_close": 10.0,
+        "listed_days": 500.0,
+        "is_st": False,
+    },
+    "000002": {
+        "name": "股票二",
+        "vol": 0.020,
+        "abn": 1.0,
+        "neg": 0.01,
+        "shares": 1.0e9,
+        "base_amount": 200.0e6,
+        "final_amount": 200.0e6,
+        "final_close": 10.0,
+        "listed_days": 500.0,
+        "is_st": False,
+    },
+    "000003": {
+        "name": "股票三",
+        "vol": 0.005,
+        "abn": 3.5,
+        "neg": 0.06,
+        "shares": 10.0e9,
+        "base_amount": 200.0e6,
+        "final_amount": 200.0e6,
+        "final_close": 11.0,
+        "listed_days": 500.0,
+        "is_st": False,
+    },
+    "000004": {
+        "name": "股票四",
+        "vol": 0.015,
+        "abn": 3.0,
+        "neg": 0.05,
+        "shares": 1.0e9,
+        "base_amount": 120.0e6,
+        "final_amount": 5.0e6,
+        "final_close": 9.0,
+        "listed_days": 500.0,
+        "is_st": False,
+    },
+    "000005": {
+        "name": "股票五",
+        "vol": 0.010,
+        "abn": 2.0,
+        "neg": 0.00,
+        "shares": 1.0e9,
+        "base_amount": 120.0e6,
+        "final_amount": 5.0e6,
+        "final_close": 10.0,
+        "listed_days": 500.0,
+        "is_st": False,
+    },
+    "000006": {
+        "name": "ST丙股",
+        "vol": 0.080,
+        "abn": 0.5,
+        "neg": 0.04,
+        "shares": 0.5e9,
+        "base_amount": 10.0e6,
+        "final_amount": 10.0e6,
+        "final_close": 10.0,
+        "listed_days": 30.0,
+        "is_st": True,
+    },
+}
+
+
+def _make_panel(dates: list[str] = DATES, *, absurd_future: bool = False) -> pd.DataFrame:
+    """构造 6 股 / 60 交易日的确定性面板（最后一天含涨停/跌停）。"""
+    rows: list[dict] = []
+    for day in dates:
+        for code, profile in _PROFILE.items():
+            is_final = day == AS_OF and not absurd_future
+            close = profile["final_close"] if is_final else 10.0
+            amount = profile["final_amount"] if is_final else profile["base_amount"]
+            rows.append(
+                {
+                    "trade_date": day,
+                    "code": code,
+                    "name": profile["name"],
+                    "close": close,
+                    "amount": amount,
+                    "turnover": 1.0,
+                    # neg_vol_surge_ret_15d 由 -vol_surge_ret_15d 计算
+                    "vol_surge_ret_15d": -profile["neg"],
+                    # 冻结异常换手比，便于校验截面 midrank 排序
+                    "abn_turn_5_60": profile["abn"],
+                    "vol_20d": profile["vol"],
+                    "float_shares": profile["shares"],
+                    "listed_days": profile["listed_days"],
+                    "is_st": profile["is_st"],
+                    "is_suspended": False,
+                    "eligible": True,
+                    "ret_1330": 0.0,
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def _future_panel(panel: pd.DataFrame, days: int = 5) -> pd.DataFrame:
+    """追加 D+1..D+5 的荒谬未来行，用于篡改测试。"""
+    future_dates = [
+        day.strftime("%Y-%m-%d")
+        for day in pd.bdate_range(pd.Timestamp(DATES[-1]) + pd.Timedelta(days=1), periods=days)
+    ]
+    future_rows: list[dict] = []
+    for day in future_dates:
+        for code in _PROFILE:
+            future_rows.append(
+                {
+                    "trade_date": day,
+                    "code": code,
+                    "name": f"{code}-FUTURE",
+                    "close": 9999.0,
+                    "amount": 1.0e18,
+                    "turnover": 999.0,
+                    "vol_surge_ret_15d": -9.0,
+                    "abn_turn_5_60": 999.0,
+                    "vol_20d": 9.0,
+                    "float_shares": 1.0e18,
+                    "listed_days": 1.0,
+                    "is_st": True,
+                    "is_suspended": True,
+                    "eligible": False,
+                    "ret_1330": 0.99,
+                }
+            )
+    return pd.concat([panel, pd.DataFrame(future_rows)], ignore_index=True)
+
+
+def _max_abs_delta(left, right) -> float:
+    """嵌套结构最大绝对差；结构不一致返回 inf。"""
+    if isinstance(left, dict) and isinstance(right, dict):
+        if set(left) != set(right):
+            return math.inf
+        return max((_max_abs_delta(left[key], right[key]) for key in left), default=0.0)
+    if isinstance(left, list) and isinstance(right, list):
+        if len(left) != len(right):
+            return math.inf
+        return max((_max_abs_delta(a, b) for a, b in zip(left, right)), default=0.0)
+    if isinstance(left, bool) or isinstance(right, bool):
+        return 0.0 if left == right else math.inf
+    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+        return abs(float(left) - float(right))
+    return 0.0 if left == right else math.inf
+
+
+@pytest.fixture(scope="module")
+def supply():
+    return build_supply_for_date(_make_panel(), BOARD_MEMBERS, AS_OF, history_days=60)
+
+
+def test_stock_hygiene_filters_and_ranks(supply) -> None:
+    stocks = supply.stocks
+    assert len(stocks) == 6
+    assert stocks["000003"]["pct_abn_turn"] == pytest.approx(1.0)
+    assert stocks["000003"]["pct_neg_surge"] == pytest.approx(1.0)
+    assert stocks["000004"]["pct_abn_turn"] == pytest.approx(0.8)
+    assert stocks["000004"]["pct_neg_surge"] == pytest.approx(0.8)
+    assert stocks["000003"]["veto_score"] == pytest.approx(0.50)
+    assert stocks["000004"]["veto_score"] == pytest.approx(0.70)
+
+    # ST + 上市不足 60 日 + 20 日均额不足 1 亿 -> 三条硬过滤
+    assert stocks["000006"]["is_st"] is True
+    assert stocks["000006"]["is_healthy_tradeable"] is False
+    assert set(stocks["000006"]["hard_filter_reasons"]) >= {
+        "is_st",
+        "listed_days_lt_60",
+        "avg_amt_20d_lt_1e8",
+    }
+    assert stocks["000004"]["hard_filter_reasons"] == []
+    assert stocks["000004"]["is_healthy_tradeable"] is True
+    assert stocks["000003"]["is_healthy_tradeable"] is True
+
+
+def test_close_1330_alias_feeds_valid_close_and_tiers() -> None:
+    """v7 面板只有 close_1330；缺 close 时不得把全部板块判成 veto_shell。"""
+    panel = _make_panel().rename(columns={"close": "close_1330", "amount": "morning_amount"})
+    hygiene = build_stock_hygiene(panel, as_of=AS_OF)
+    assert hygiene["close"].notna().all()
+    sectors = build_sector_supply_table(hygiene, BOARD_MEMBERS, as_of=AS_OF)
+    assert sectors["880001"]["valid_close_count"] == 3
+    assert sectors["880001"]["tier"] != "veto_shell"
+
+
+def test_sector_tiers_and_distribution(supply) -> None:
+    sectors = supply.sectors
+    # 甲：3 只健康成分股 -> active_core
+    assert sectors["880001"]["healthy_tradeable_count"] == 3
+    assert sectors["880001"]["tier"] == "active_core"
+    # 乙：3 只健康但成交占比落入非空壳板块后 30% -> dormant
+    assert sectors["880002"]["tier"] == "dormant"
+    # 丙：仅 1 只成分股且不健康 -> veto_shell
+    assert sectors["880003"]["tier"] == "veto_shell"
+    assert sectors["880003"]["healthy_tradeable_count"] == 0
+    assert "healthy_lt_3" in sectors["880003"]["hard_reasons"]
+
+    # 乙板块派发：成分股 3 = 110e9，4 = 9e9；分母 3+4+5 = 129e9
+    expected_risk = 119.0e9 / 129.0e9
+    assert sectors["880002"]["distribution_risk"] == pytest.approx(
+        expected_risk, abs=6e-5
+    )
+    assert sectors["880002"]["distribution_risk_weighted"] == sectors["880002"][
+        "distribution_risk"
+    ]
+    assert sectors["880002"]["soft_downgrade"] is True
+    assert "distribution_risk" in sectors["880002"]["semantic_reasons"]
+    assert sectors["880001"]["distribution_risk"] == pytest.approx(
+        110.0e9 / 130.0e9, abs=6e-5
+    )
+
+
+def test_rounding_and_semantic_card(supply) -> None:
+    for row in supply.sectors.values():
+        assert row["turnover_share"] == round(row["turnover_share"], 6)
+        assert row["turnover_share_20d"] == round(row["turnover_share_20d"], 6)
+        assert row["distribution_risk"] == round(row["distribution_risk"], 4)
+        if row["turnover_share_pct60"] is not None:
+            assert row["turnover_share_pct60"] == round(
+                row["turnover_share_pct60"], 4
+            )
+        assert row["semantic_card"].startswith(f"状态:{row['tier']} | 位置:MA60")
+    card = supply.sectors["880001"]["semantic_card"]
+    assert "健康股:3/3" in card
+    assert "派发占比:85%(警戒)" in card
+    assert "资金:NA日连流(Z=NA)" in card
+    assert supply.sectors["880001"]["turnover_share_history_days"] == 20
+
+
+def test_macro_ice_point(supply) -> None:
+    macro = supply.macro
+    assert macro["readonly_context_only"] is True
+    assert macro["above_ma20_ratio"] == pytest.approx(1.0 / 6.0, abs=1e-4)
+    assert macro["amount_pct60"] == 0.0
+    assert macro["ice_point"] is True
+    assert macro["allow_zero_actionable"] is True
+    assert macro["limit_up_count"] == 1
+    assert macro["limit_down_count"] == 1
+    assert macro["limit_up_down_ratio"] == pytest.approx(1.0)
+    assert macro["breadth"] == pytest.approx(1.0 / 6.0, abs=1e-4)
+
+
+def test_crowded_divergence_and_capital_missing() -> None:
+    hygiene = build_stock_hygiene(_make_panel(), as_of=AS_OF)
+    history = {"880001": {day: 0.01 for day in DATES[:-1]}}
+    table = build_sector_supply_table(
+        hygiene,
+        BOARD_MEMBERS,
+        as_of=AS_OF,
+        flow_metrics={"880001": {"zscore_20d": -1.0, "streak_days": 3}},
+        board_flow_history=history,
+        board_position={"880001": {"ma60_bias_pct": 0.52}},
+    )
+    row = table["880001"]
+    assert row["capital_missing"] is False
+    assert row["zscore_20d"] == pytest.approx(-1.0)
+    assert row["streak_days"] == 3
+    assert row["crowded_divergence"] is True
+    assert row["soft_downgrade"] is True
+    assert "位置:MA60中位(P52)" in row["semantic_card"]
+    assert "资金:3日连流(Z=-1.0)" in row["semantic_card"]
+
+    # 无 flow_metrics 时全市场 capital_missing=True，但不硬否决。
+    table_none = build_sector_supply_table(
+        hygiene, BOARD_MEMBERS, as_of=AS_OF, flow_metrics=None
+    )
+    assert all(item["capital_missing"] for item in table_none.values())
+    assert table_none["880002"]["crowded_divergence"] is None
+
+
+def test_prepare_panel_adds_columns_without_mutating() -> None:
+    dates = [day.strftime("%Y-%m-%d") for day in pd.bdate_range("2026-01-05", periods=65)]
+    rows = []
+    for day in dates:
+        rows.append(
+            {
+                "trade_date": day,
+                "code": "000001",
+                "close": 10.0,
+                "amount": 200_000_000.0,
+                "turnover": 2.0,
+                "vol_surge_ret_15d": 0.02,
+            }
+        )
+    panel = pd.DataFrame(rows)
+    before = list(panel.columns)
+    prepared = prepare_panel(panel)
+
+    assert list(panel.columns) == before
+    assert prepared["trade_date"].is_monotonic_increasing
+    last = prepared.iloc[-1]
+    assert last["avg_amt_20d"] == pytest.approx(200_000_000.0)
+    assert last["abn_turn_5_60"] == pytest.approx(1.0)
+    assert last["neg_vol_surge_ret_15d"] == pytest.approx(-0.02)
+    assert last["limit_pct"] == pytest.approx(0.10)
+    assert prepared["vol_20d"].iloc[-1] == pytest.approx(0.0)
+
+
+def test_limit_pct_inference() -> None:
+    panel = pd.DataFrame(
+        [
+            {"trade_date": "2026-11-17", "code": code, "close": 10.0}
+            for code in ("000001", "688001", "830001")
+        ]
+        + [
+            {
+                "trade_date": "2026-11-17",
+                "code": "000002",
+                "close": 10.0,
+                "is_st": True,
+            }
+        ]
+    )
+    prepared = prepare_panel(panel).set_index("code")
+    assert prepared.loc["000001", "limit_pct"] == pytest.approx(0.10)
+    assert prepared.loc["688001", "limit_pct"] == pytest.approx(0.20)
+    assert prepared.loc["830001", "limit_pct"] == pytest.approx(0.30)
+    assert prepared.loc["000002", "limit_pct"] == pytest.approx(0.05)
+
+
+def test_snapshot_json_safe_roundtrip(tmp_path, supply) -> None:
+    broken = DefensiveSupply(
+        as_of=supply.as_of,
+        stocks={key: dict(value) for key, value in supply.stocks.items()},
+        sectors=supply.sectors,
+        macro=dict(supply.macro),
+        meta=supply.meta,
+    )
+    broken.stocks["000001"]["pct_vol_20d"] = float("nan")
+    broken.stocks["000001"]["veto_score"] = float("inf")
+    broken.macro["amount_pct60"] = float("-inf")
+
+    directory = tmp_path / "defensive_supply"
+    path = save_supply_snapshot(broken, directory)
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    assert raw["stocks"]["000001"]["pct_vol_20d"] is None
+    assert raw["stocks"]["000001"]["veto_score"] is None
+    assert raw["macro"]["amount_pct60"] is None
+
+    loaded = load_supply_snapshot(AS_OF, base_dir=directory)
+    assert loaded is not None
+    assert loaded.stocks["000001"]["pct_vol_20d"] is None
+    assert loaded.macro["amount_pct60"] is None
+    assert load_supply_snapshot("1999-01-01", base_dir=directory) is None
+
+
+def test_load_board_members(tmp_path) -> None:
+    path = tmp_path / "boards.json"
+    path.write_text(
+        json.dumps(
+            {
+                "boards": {
+                    "880901": {
+                        "name": "测试板块",
+                        "type": "concept_t",
+                        "codes": ["000001", "000002"],
+                    }
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_board_members(path)
+    assert loaded == {
+        "880901": {
+            "name": "测试板块",
+            "codes": ["000001", "000002"],
+            "type": "concept_t",
+        }
+    }
+
+
+def test_future_rows_do_not_change_past_snapshot(supply) -> None:
+    panel = _make_panel()
+    tampered = _future_panel(panel)
+    rebuilt = build_supply_for_date(tampered, BOARD_MEMBERS, AS_OF, history_days=60)
+
+    left = supply.to_dict()
+    right = rebuilt.to_dict()
+    assert left == right
+    assert _max_abs_delta(left, right) == 0.0
+    # 未来行确实存在于输入中，但不得影响 D 日快照。
+    assert tampered["trade_date"].max() > AS_OF
+    assert len(tampered) > len(panel)
+
+
+def test_build_defensive_supply_directly_slices_future() -> None:
+    panel = _make_panel()
+    tampered = _future_panel(panel)
+    base = build_defensive_supply(panel, BOARD_MEMBERS, as_of=AS_OF, history_days=60)
+    rebuilt = build_defensive_supply(
+        tampered, BOARD_MEMBERS, as_of=AS_OF, history_days=60
+    )
+    assert base.to_dict() == rebuilt.to_dict()
+    assert _max_abs_delta(base.to_dict(), rebuilt.to_dict()) == 0.0
+
+
+def test_macro_on_empty_panel_is_safe() -> None:
+    panel = _make_panel()
+    macro = build_macro_context_readonly(panel.iloc[0:0], as_of=AS_OF)
+    assert macro["readonly_context_only"] is True
+    assert macro["ice_point"] is False
+    assert "empty_panel" in macro["notes"]

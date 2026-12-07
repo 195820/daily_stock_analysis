@@ -351,6 +351,31 @@ class SectorAnalysisNode(Node2Constants, DataMixin, FeaturesMixin, LifecycleMixi
             # Step 4: LLM 生成 reasoning
             result.reasoning = self._fallback_reasoning(result)
 
+            # Step 4.5: v5-defensive 供数快照挂载（2026-12-06，影子旁路）
+            # 只读 data/defensive_supply/YYYY-MM-DD.json；缺失/异常一律 no-op，
+            # 不参与 Node 2 任何评分与候选资格，v2 生产零侵入。
+            try:
+                from src.got.node2.defensive_supply import load_supply_snapshot
+
+                _supply_date = os.getenv("GOT_DEFENSIVE_SUPPLY_DATE") or date.today()
+                _supply = load_supply_snapshot(_supply_date)
+                if _supply is not None:
+                    result.defensive_supply = _supply.to_dict()
+                    _meta = getattr(_supply, "meta", {}) or {}
+                    _n_stocks = _meta.get("n_stocks", _meta.get("stocks", 0))
+                    _n_sectors = _meta.get("n_sectors", _meta.get("sectors", 0))
+                    result.notes.append(
+                        "ℹ️ [v5-defensive] 供数快照已挂载: "
+                        f"stocks={_n_stocks} sectors={_n_sectors} "
+                        f"as_of={getattr(_supply, 'as_of', '')}"
+                    )
+                    logger.info(
+                        "[Node 2] v5-defensive 供数快照已挂载: stocks=%s sectors=%s",
+                        _n_stocks, _n_sectors,
+                    )
+            except Exception as _supply_exc:  # noqa: BLE001 — 供数旁路失败不得击穿 Node 2
+                logger.warning("[Node 2] v5-defensive 供数快照挂载失败（已忽略）: %s", _supply_exc)
+
             lane_counts: dict[str, int] = {}
             for detail in result.features:
                 lane_counts[detail.lane_hint or "neutral"] = (

@@ -440,7 +440,9 @@ class CapitalAnalysisNode:
         2. 基础分双写：v2 = 剔通道 Top N 均值 + 资金宽度微调；v1 = 旧口径
            （含通道、无宽度）。`GOT_NODE3_FLOW_SCORE_V1=1` 一键回滚 v1
         3. 主线板块加分（强度×持续性，上限 0.15）
-        4. 从归档回读多日序列，计算板块级 3d/5d 日均映射
+        4. 从归档回读多日序列，计算板块级 3d/5d 日均映射（仍按末 5 日口径）
+        5. 水位/状态字段（只增不改分）：每板块 20d Z（样本标准差）、连续正流入天数、
+           历史天数；归档不可用时退化为当日单点读数，不抛错
         """
         if data is None:
             return None
@@ -486,19 +488,35 @@ class CapitalAnalysisNode:
         mainline_consistency_days_map: dict[str, int] = {}
         acceleration: Optional[float] = None
 
+        # 水位/状态字段（v2.2，只增不改）：多读 16 日仅服务新字段，
+        # 既有 3d/5d/主线连流仍按末 5 日口径（legacy_sector_series）。
+        _HISTORY_MAX_DAYS = 20
+        _ZSCORE_MIN_OBS = 5
+        archive_sector_series: dict[str, list[tuple[str, float]]] = {}
+
         if _multiday_disabled:
             logger.info("[Node 3] DISABLE_NODE3_MULTIDAY=true，回退单日模式")
         else:
+            # 两次回读：days=5 保持旧 3d/5d/主线连流逐字节口径；days=21 只服务
+            # zscore_20d/streak_days 新字段。合并成单次 days=21 会因 loader 的
+            # 连续缺失剪枝改变旧口径覆盖，不能用于 v2 生产。
+            legacy_sector_series: dict[str, list[tuple[str, float]]] = {}
             try:
                 from src.got.persistence import load_capital_flow_series
-                archive_sector_series, _ = load_capital_flow_series(days=5)
+                legacy_sector_series, _ = load_capital_flow_series(days=5)
             except Exception as e:
-                logger.warning(f"[Node 3] 归档回读失败，多窗口降级: {e}")
+                logger.warning(f"[Node 3] 归档 5 日回读失败，多窗口降级: {e}")
+                legacy_sector_series = {}
+            try:
+                from src.got.persistence import load_capital_flow_series
+                archive_sector_series, _ = load_capital_flow_series(days=21)
+            except Exception as e:
+                logger.warning(f"[Node 3] 归档 21 日回读失败，水位字段降级: {e}")
                 archive_sector_series = {}
 
-            if archive_sector_series:
+            if legacy_sector_series:
                 # 板块级 3d/5d 日均映射（通道聚合项不进下游板块排名）
-                for sector_name, series in archive_sector_series.items():
+                for sector_name, series in legacy_sector_series.items():
                     if is_capital_channel(sector_name):
                         continue
                     flows = [flow for _, flow in series]
@@ -518,7 +536,7 @@ class CapitalAnalysisNode:
                         if f.lane_hint in ("mainline", "launch")
                     }
                     for ml_name in mainline_names:
-                        series = archive_sector_series.get(ml_name, [])
+                        series = legacy_sector_series.get(ml_name, [])
                         if not series:
                             continue
                         # 从最近一天往前数连续正流入天数
@@ -537,6 +555,60 @@ class CapitalAnalysisNode:
                 avg_5d_common = sum(sector_flow_all_5d[b] for b in common_boards)
                 if today_common > 0 and avg_5d_common > 0:
                     acceleration = round(avg_5d_common / today_common - 1, 3)
+
+        # === 水位/状态字段（v2.2，只增不改分）===
+        # 历史窗口：归档序列末 20 日（当前日由 sector_flow_all 补入，总计 ≤21 个观测）。
+        history_by_board: dict[str, list[float]] = {}
+        for _name, _series in archive_sector_series.items():
+            history_by_board[_name] = [
+                float(flow) for _, flow in _series[-_HISTORY_MAX_DAYS:]
+            ]
+
+        boards_with_history = 0
+        zscore_ready = 0
+        for board_name, metrics in block["sector_flow_metrics"].items():
+            current = sector_flow_all.get(board_name)
+            current_f = float(current) if current is not None else None
+            history = history_by_board.get(board_name) or []
+            if history:
+                boards_with_history += 1
+
+            # 连续正流入：从最新（当日）往前数，含当日
+            streak_days = 0
+            if current_f is not None and current_f > 0:
+                streak_days = 1
+                for flow in reversed(history):
+                    if flow > 0:
+                        streak_days += 1
+                    else:
+                        break
+
+            observations = history + ([current_f] if current_f is not None else [])
+            zscore_20d = None
+            if current_f is not None and len(observations) >= _ZSCORE_MIN_OBS:
+                mean = sum(observations) / len(observations)
+                # 样本标准差（ddof=1），与 node6/recall.py 的 z-score 口径一致
+                variance = sum(
+                    (value - mean) ** 2 for value in observations
+                ) / (len(observations) - 1)
+                if variance > 0:
+                    zscore_20d = round((current_f - mean) / (variance ** 0.5), 4)
+
+            metrics["zscore_20d"] = zscore_20d
+            metrics["zscore_20d_n"] = len(observations)
+            metrics["streak_days"] = streak_days
+            metrics["flow_history_days"] = len(history)
+            if zscore_20d is not None:
+                zscore_ready += 1
+
+        flow_metrics_meta = {
+            "archived_days": max(
+                (len(history) for history in history_by_board.values()), default=0
+            ),
+            "boards_with_history": boards_with_history,
+            "zscore_ready": zscore_ready,
+            "source": "capital_flow_series",
+        }
 
         # === 主线板块加分：强度×持续性（上限 0.15）===
         mainline_bonus = 0.0
@@ -578,6 +650,7 @@ class CapitalAnalysisNode:
             "sector_flow_all_3d": sector_flow_all_3d,
             "sector_flow_all_5d": sector_flow_all_5d,
             "mainline_consistency_days": mainline_consistency_days_map,
+            "flow_metrics_meta": flow_metrics_meta,
             "acceleration": acceleration,
             "mainline_bonus": mainline_bonus > 0,
             "timestamp": data.get("timestamp"),

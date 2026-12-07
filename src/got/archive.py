@@ -174,6 +174,12 @@ def archive_daily_run(
             ctx.model_dump(mode="python"),
         )
 
+    # v5-defensive 供数快照单独落盘（SectorContext.defensive_supply 为 exclude 字段，
+    # 不进 sector.json；缺失时零文件、v2 零侵入）。
+    _defensive_supply = getattr(sector_ctx, "defensive_supply", None)
+    if _defensive_supply:
+        _write_json(tmp_dir / "defensive_supply.json", _defensive_supply)
+
     # ④ 写入 reasoning.md 到 tmp 目录
     _write_reasoning_md(tmp_dir / "reasoning.md", contexts, run_date)
 
@@ -812,6 +818,9 @@ GLUE_ARTIFACT = "agent_glue.json"
 SHADOW_T1_ARTIFACT = "shadow_t1.json"
 SHADOW_T1H_ARTIFACT = "shadow_t1h.json"
 SHADOW_REGIME_JUMP_ARTIFACT = "shadow_regime_jump.json"
+# v5-defensive（2026-12-06）：aggregator 在归档前直写当日目录，必须随原子替换搬运。
+SHADOW_NODE6_V5_ARTIFACT = "shadow_node6_v5_defensive.json"
+DEFENSIVE_SUPPLY_ARTIFACT = "defensive_supply.json"
 SHADOW_MEG_ARTIFACT = "shadow_meg.json"
 SHADOW_FTS_ARTIFACT = "shadow_fts.json"
 SHADOW_BEAR_GATE_ARTIFACT = "shadow_bear_gate.json"
@@ -832,6 +841,8 @@ THEME_LEDGER_ARTIFACT = "theme_ledger.json"
 
 PRE_ARCHIVE_ARTIFACTS = (
     THEME_LEDGER_ARTIFACT,
+    SHADOW_NODE6_V5_ARTIFACT,
+    DEFENSIVE_SUPPLY_ARTIFACT,
     SHADOW_LOW_EVENTS_ARTIFACT,
     SHADOW_AMBUSH_EXIT_GRACE_ARTIFACT,
     NEWS_RETRIEVAL_TRACE_ARTIFACT,
@@ -2352,6 +2363,20 @@ _CONTEXT_MODEL_MAP = {
 }
 
 
+def _attach_defensive_supply(ctx: object, archive_dir: Path) -> None:
+    """回放时挂载 `defensive_supply.json`（存在才挂；缺失不改变任何 v2 行为）。"""
+    path = archive_dir / "defensive_supply.json"
+    if not path.exists():
+        return
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("[Archive] defensive_supply.json 读取失败（已忽略）: %s", exc)
+        return
+    if isinstance(payload, dict):
+        setattr(ctx, "defensive_supply", payload)
+
+
 def load_daily_contexts(
     run_date: date,
     *,
@@ -2393,10 +2418,13 @@ def load_daily_contexts(
 
                 if is_v1_payload(data):
                     result[key] = sector_context_from_v1(data)
+                    _attach_defensive_supply(result[key], archive_dir)
                     logger.info("[Archive] sector.json 为 v1 结构，已按 v1 reader 投影为 node2.v2")
                     continue
             model_cls = _CONTEXT_MODEL_MAP[key]
             result[key] = model_cls(**data)
+            if key == "sector":
+                _attach_defensive_supply(result[key], archive_dir)
         except Exception as e:
             logger.error("[Archive] 回放文件加载失败 %s: %s", filepath, e)
 

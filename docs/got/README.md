@@ -50,6 +50,8 @@
 
 | 21 | [`plans/GOT_V7_5_RESIDUAL_VALUE_PREREGISTRATION.md`](plans/GOT_V7_5_RESIDUAL_VALUE_PREREGISTRATION.md) + [模块一+二报告](plans/GOT_V7_5_OVERLAY_REPORT.md) + [模块三报告](plans/GOT_V7_5_SECTOR_MICRO_REPORT.md) — v7.5 底座剩余价值：13:30 宏观仓位 / 三维排雷 / 板块微观 T3 | **Gate M1+M2 FAIL；Gate M3 FAIL（2026-12-04）**：三池回撤收窄 **8.8–20.1pp**、0.30% 成本下仍同向，但 Arm3 Sharpe 全线劣化（如 amt65 −1.92 vs Arm0 −1.14）、季度 Sharpe 仅 1–2/4 胜、宏观切换 **13 次 > 12**、Calmar 未同时胜单臂；模块三 T3 与 ma60 Top10 重合度 **15.2%**、零泄漏 `max|Δ|=0`、覆盖 100%，但风格切换日等容量替换 Recall **−3.69pp**（要求 ≥+5pp）。只读雷达 `scripts/run_1330_risk_radar.py` 已备并标注 FAIL；**不接生产、不调参重跑、封存** | —（stop） |
 
+| 22 | [`plans/GOT_NODE2_NODE6_V5_DEFENSIVE_20261206.md`](plans/GOT_NODE2_NODE6_V5_DEFENSIVE_20261206.md) — Node 2 全量卫生/成分反推供数 + Node 6 防御/唤醒中枢（v5-defensive） | **代码已落地，影子待前瞻（2026-12-06）**：新增 `src/got/node2/defensive_supply.py`、`src/got/node6/v5_defensive.py`、`scripts/{census_node2_sector_tiers,build_defensive_supply}.py`；`GOT_NODE6_CORE=v5_defensive` + `GOT_NODE6_SHADOW=1`（缺省）只落 `shadow_node6_v5_defensive.json`，默认 v2 零侵入；`GOT_NODE6_SHADOW=0` 才生效。Stage 0 普查脚本输出 `data/_replay/node2_sector_tier_census_120d.json`（data 产物，不入库）；Stage 3 需 fresh ≥15–20 个真实交易日，不与 2026 OOS 调参混用 | 无（不依赖硬资金源）；Stage 3 前瞻数据到位后按登记表四项指标判定 enable/retire |
+
 ### 2026-11 主题/Node 2 分析稿（`plans/`，非计划；2026-11-16 自仓库根移入）
 
 | 文档 | 性质 / 当前结论 |
