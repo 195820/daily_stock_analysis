@@ -1,0 +1,227 @@
+# -*- coding: utf-8 -*-
+"""Tests for the fresh 13:30 snapshot / 75-day window pipeline."""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts" / "collect_intraday_1330_snapshot.py"
+spec = importlib.util.spec_from_file_location("collect_intraday_1330", SCRIPT)
+assert spec and spec.loader
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+
+def _ef_frame() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "股票代码": ["000001", "600000", "510300", "301311", "000002", "000003"],
+            "股票名称": ["平安银行", "浦发银行", "沪深300ETF", "昆船智能", "*ST示例", "停牌股"],
+            "最新价": [10.0, 20.0, 5.0, 20.2, 3.0, 8.0],
+            "昨日收盘": [9.5, 20.5, 5.0, 16.83, 3.2, 8.0],
+            "成交量": [1000, 2000, 3000, 221956, 100, 0],
+            "成交额": [1e7, 2e7, 3e7, 4.349e8, 1e5, 0.0],
+            "换手率": [1.0, 2.0, 3.0, 9.25, 0.5, 1.0],
+            "流通市值": [1e10, 2e10, 3e10, 4.848e9, 1e9, 2e9],
+            "今开": [9.8, 20.0, 5.0, 18.46, 3.1, 8.0],
+            "最高": [10.2, 20.3, 5.1, 20.2, 3.3, 8.0],
+            "最低": [9.4, 19.8, 4.9, 18.46, 2.9, 8.0],
+            "市场类型": ["深A", "沪A", "沪A", "深A", "深A", "深A"],
+        }
+    )
+
+
+def test_normalize_spot_frame_units_and_a_share_filter():
+    out = module.normalize_spot_frame(
+        _ef_frame(),
+        trade_date="2026-12-08",
+        captured_at="2026-12-08T13:30:05",
+        source="efinance",
+    )
+    assert list(out["code"]) == ["000001", "000002", "000003", "301311", "600000"]
+    assert "510300" not in set(out["code"])
+    row = out.loc[out["code"] == "000001"].iloc[0]
+    assert row["morning_volume"] == 100_000.0
+    assert abs(row["turnover_1330"] - 0.01) < 1e-12
+    assert abs(row["float_shares"] - 1e9) < 1e-3
+    assert row["limit_pct"] == 0.10
+    st = out.loc[out["code"] == "000002"].iloc[0]
+    assert bool(st["is_st"]) is True
+    assert st["limit_pct"] == 0.05
+    halted = out.loc[out["code"] == "000003"].iloc[0]
+    assert bool(halted["is_suspended"]) is True
+    assert bool(halted["eligible"]) is False
+
+
+def test_normalize_akshare_without_market_type_keeps_rows():
+    frame = pd.DataFrame(
+        {
+            "代码": ["000001"],
+            "名称": ["平安银行"],
+            "最新价": [10.0],
+            "昨收": [9.5],
+            "成交量": [100],
+            "成交额": [10000.0],
+            "换手率": [1.0],
+            "流通市值": [1e10],
+            "今开": [9.8],
+            "最高": [10.1],
+            "最低": [9.4],
+        }
+    )
+    out = module.normalize_spot_frame(
+        frame,
+        trade_date="2026-12-08",
+        captured_at="2026-12-08T13:30:05",
+        source="akshare",
+    )
+    assert list(out["code"]) == ["000001"]
+    assert out.iloc[0]["source"] == "akshare"
+
+
+def _fresh_frame(day: str, close: float) -> pd.DataFrame:
+    raw = _ef_frame().iloc[[0]].copy()
+    raw.loc[:, "最新价"] = close
+    return module.normalize_spot_frame(
+        raw,
+        trade_date=day,
+        captured_at=f"{day}T13:30:05",
+        source="efinance",
+    )
+
+
+def test_build_window_fresh_wins_and_backfills_listed_days(tmp_path: Path):
+    fresh_dir = tmp_path / "fresh"
+    fresh_dir.mkdir()
+    for day, close in (("2026-12-08", 10.0), ("2026-12-09", 10.2)):
+        module.write_snapshot(
+            _fresh_frame(day, close),
+            out_dir=fresh_dir,
+            as_of=day,
+            source="efinance",
+            captured_at=f"{day}T13:30:05",
+            force=True,
+        )
+
+    bootstrap = pd.DataFrame(
+        {
+            "code": ["000001", "000001", "000001", "000001"],
+            "trade_date": ["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-08"],
+            "name": ["平安银行"] * 4,
+            "is_st": [False] * 4,
+            "limit_pct": [0.10] * 4,
+            "prev_close": [9.0, 9.2, 9.4, 9.8],
+            "close_1330": [9.1, 9.3, 9.5, 99.0],
+            "day_open": [9.0, 9.2, 9.4, 9.8],
+            "high_1330": [9.2, 9.4, 9.6, 99.0],
+            "low_1330": [8.9, 9.1, 9.3, 9.8],
+            "morning_volume": [1e5] * 4,
+            "morning_amount": [1e7] * 4,
+            "turnover_1330": [0.01] * 4,
+            "turnover_full": [0.01] * 4,
+            "float_shares": [1e9] * 4,
+            "eligible": [True] * 4,
+            "is_suspended": [False] * 4,
+            "ret_1330": [0.01] * 4,
+            "amount": [1e7] * 4,
+            "turnover": [0.01] * 4,
+            "list_trading_days": [500.0] * 4,
+            "industry": ["银行"] * 4,
+        }
+    )
+    bootstrap_path = tmp_path / "bootstrap.parquet"
+    bootstrap.to_parquet(bootstrap_path, index=False)
+
+    window, meta = module.build_window(
+        out_dir=fresh_dir,
+        as_of="2026-12-09",
+        history_days=5,
+        bootstrap_panel=bootstrap_path,
+    )
+    assert meta["window_dates"] == [
+        "2026-12-01",
+        "2026-12-02",
+        "2026-12-03",
+        "2026-12-08",
+        "2026-12-09",
+    ]
+    assert "2026-12-08" in meta["fresh_dates"]
+    assert "2026-12-08" not in meta["bootstrap_dates"]
+    assert set(meta["bootstrap_dates"]) == {"2026-12-01", "2026-12-02", "2026-12-03"}
+    fresh = window.loc[window["trade_date"] == "2026-12-08"].iloc[0]
+    assert fresh["close_1330"] == 10.0
+    assert fresh["listed_days"] == 500.0
+    assert fresh["source"] == "efinance"
+    assert "2026-12-10" not in set(window["trade_date"])
+
+
+def test_run_got_refuses_bootstrap_only_window(tmp_path: Path):
+    bootstrap = pd.DataFrame(
+        {
+            "code": ["000001"] * 5,
+            "trade_date": [
+                "2026-12-01",
+                "2026-12-02",
+                "2026-12-03",
+                "2026-12-04",
+                "2026-12-05",
+            ],
+            "close_1330": [10.0] * 5,
+            "morning_amount": [1e7] * 5,
+            "turnover_1330": [0.01] * 5,
+            "list_trading_days": [500.0] * 5,
+        }
+    )
+    bootstrap_path = tmp_path / "bootstrap.parquet"
+    bootstrap.to_parquet(bootstrap_path, index=False)
+    with pytest.raises(SystemExit, match="no fresh 13:30 snapshot"):
+        module.main(
+            [
+                "--skip-fetch",
+                "--run-got",
+                "--date",
+                "2026-12-09",
+                "--out-dir",
+                str(tmp_path / "fresh"),
+                "--bootstrap-panel",
+                str(bootstrap_path),
+                "--history-days",
+                "5",
+            ]
+        )
+
+
+def test_build_window_excludes_future_dates(tmp_path: Path):
+    fresh_dir = tmp_path / "fresh"
+    fresh_dir.mkdir()
+    module.write_snapshot(
+        _fresh_frame("2026-12-08", 10.0),
+        out_dir=fresh_dir,
+        as_of="2026-12-08",
+        source="efinance",
+        captured_at="2026-12-08T13:30:05",
+        force=True,
+    )
+    # A later file is visible in the directory but must be filtered by as_of.
+    module.write_snapshot(
+        _fresh_frame("2026-12-09", 11.0),
+        out_dir=fresh_dir,
+        as_of="2026-12-09",
+        source="efinance",
+        captured_at="2026-12-09T13:30:05",
+        force=True,
+    )
+    window, meta = module.build_window(
+        out_dir=fresh_dir,
+        as_of="2026-12-08",
+        history_days=5,
+        bootstrap_panel=None,
+        allow_cold_start=True,
+    )
+    assert meta["window_dates"] == ["2026-12-08"]
+    assert set(window["trade_date"]) == {"2026-12-08"}

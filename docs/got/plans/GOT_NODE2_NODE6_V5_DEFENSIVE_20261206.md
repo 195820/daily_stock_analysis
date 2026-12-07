@@ -1,8 +1,14 @@
 # GOT 下一阶段工程计划：Node 2 只读供数反指化 + Node 6 防御/唤醒中枢（v5-defensive）
 
-> **文档状态**：Draft Plan (`v5-defensive`)；2026-12-06 代码落地（Stage 0–2），Stage 3 前瞻待执行
+> **文档状态**：Draft Plan (`v5-defensive`)；2026-12-07 代码落地（Stage 0–2），**Stage 2 的 10 归档日验收仍待补证**，Stage 3 fresh 前瞻未启动（BLOCKED）；新增 13:30 快照 + PIT 成分归档两条采集管道。
 >
-> **实施状态（2026-12-06）**：`src/got/node2/defensive_supply.py`、`src/got/node6/v5_defensive.py`、`scripts/{census_node2_sector_tiers,build_defensive_supply}.py` 已落；`GOT_NODE6_CORE=v5_defensive` + `GOT_NODE6_SHADOW=1`（缺省）只写 `shadow_node6_v5_defensive.json`，默认 v2 零侵入；`GOT_NODE6_SHADOW=0` 才生效。Stage 0 零标签普查结果见脚本输出 `data/_replay/node2_sector_tier_census_120d.json`（data 产物，不入库；120 日含 2026 Locked OOS，仅工程容量计数，不作收益验证/调参）；Stage 3 需 fresh ≥15–20 个真实交易日，不在 2026 OOS 上调参；当前缺口：`data/_replay/v7_panel.parquet` 与 `data/_intraday_30m/` 均截止 **2026-11-09**，且无每日 PIT `block_gn.dat` 归档/13:30 全市场采集器，因此不能直接把 stale 面板当前瞻样本。
+> **实施状态（2026-12-06）**：`src/got/node2/defensive_supply.py`、`src/got/node6/v5_defensive.py`、`scripts/{census_node2_sector_tiers,build_defensive_supply}.py` 已落；`GOT_NODE6_CORE=v5_defensive` + `GOT_NODE6_SHADOW=1`（缺省）只写 `shadow_node6_v5_defensive.json`，默认 v2 零侵入；`GOT_NODE6_SHADOW=0` 才生效。Stage 0 零标签普查结果见脚本输出 `data/_replay/node2_sector_tier_census_120d.json`（data 产物，不入库；120 日含 2026 Locked OOS，仅工程容量计数，不作收益验证/调参）；Stage 3 需 fresh ≥15–20 个真实交易日，不在 2026 OOS 上调参；当前缺口：`data/_replay/v7_panel.parquet` 与 `data/_intraday_30m/` 仍截止 **2026-11-09**；13:30 快照与每日 PIT 成分归档脚本已于 2026-12-07 落地，但首日 13:30 快照尚未写入，因此不能把 stale 面板当前瞻样本。
+
+> **Stage 2/3 证据分层（2026-12-07）**：
+> - **Stage 0**：普查已跑，`data/_replay/node2_sector_tier_census_120d.json`。
+> - **Stage 1**：代码与单日影子已验证；只见到 `data/_replay/v5_shadow_20261103/20261103/shadow_node6_v5_defensive.json`，尚无连续多日。
+> - **Stage 2**：代码已落（`src/got/node6/semantic_verify.py` + `recall.py strict=True`），但 **连续 10 归档日 dry-run / `S2_parse_failed+max_tokens` 截断率 `<5%` / `evidence_ids` 闭包 100%** 的报告尚未落盘；Stage 3 前必须补证，不能把“代码落地”记为“验收通过”。
+> - **Stage 3**：只有 `data/_replay/v5_shadow_20261103/` 单日影子，不是 fresh 前瞻；需 `≥15–20` 个真实交易日。
 >
 > **创建日期**：2026-12-06
 >
@@ -96,8 +102,39 @@
 
 ---
 
-## 5. 下一步直接起手点（Stage 0）
+## 4.1 3 日解除 Stage 3 BLOCKED 的操作序列（2026-12-07）
 
-按最小验证成本原则，第一步先动手跑 **Stage 0（半天，零外部依赖、零 LLM 费用、零生产改动）**：
-1. 跑 `scripts/census_node2_sector_tiers.py`，拿到 `veto_shell`（对比健康股 $< 3$ 与 $< 5$）和 `dormant`（底部 $30\%$ 成交占比）在 358 个板块上的每日真实家数分布，以及被删空壳的具体板块名单，人工核验确认没有误杀核心主线；
-2. 顺手排查并定位生产侧 `sector_flow_metrics` 归档为空的代码根因，为 Stage 1 扫清障碍。
+目标：先让每日鲜数据进入 `data/intraday_1330/`，再做首批 fresh 对比；**不把 `Ind-1+Con-A2` 写进 `src/got/`**，对比只读已落盘的 fresh 快照。
+
+1. **13:15 归档 TDX PIT 成分**
+   ```bash
+   python scripts/archive_pit_tdx_snapshot.py --refresh
+   ```
+   产物：`data/pit/tdx/YYYY-MM-DD/`（10 个原始文件 + `tdx_board_constituents.json` + `_manifest.json`）。`--refresh` 失败时不得静默使用 stale 缓存；仅显式 `--allow-stale` 才允许。
+
+2. **13:30 抓全市场快照并构建 75 日供数**
+   ```bash
+   python scripts/collect_intraday_1330_snapshot.py --build-supply
+   ```
+   - 默认时钟窗口为 13:30–13:35；非窗口运行必须显式 `--allow-after-close`（仅 smoke，不写 fresh 样本）。
+   - 首次运行允许 `--bootstrap-panel data/_replay/v7_panel.parquet` 做 60 日滚动特征的 warm-up；fresh 行在重复日期上覆盖 bootstrap，`supply.meta` 区分 `fresh_dates` / `bootstrap_dates`。
+   - 成分默认强制 `data/pit/tdx/YYYY-MM-DD/tdx_board_constituents.json`；只有显式 `--allow-static-constituents` 才回退可变静态表。
+   - 产物：`data/intraday_1330/YYYY-MM-DD.parquet` + `.meta.json`、`data/defensive_supply/YYYY-MM-DD.json`。
+
+3. **首日联调（可选，收盘后显式开启）**
+   ```bash
+   python scripts/collect_intraday_1330_snapshot.py --skip-fetch --build-supply \
+     --run-got --verify-flow
+   ```
+   `--run-got` **默认关闭**；只有显式传入时才用 `GOT_NODE6_CORE=v5_defensive GOT_NODE6_SHADOW=1 GOT_DEFENSIVE_SUPPLY_DATE=YYYY-MM-DD` 跑 `main.py --got`，不会在采集脚本里隐式调用 LLM。`--verify-flow` 检查 `capital.json` 的 `evidence.sector_flow.sector_flow_metrics` 非空。
+
+4. **15–20 个 fresh 交易日后**，只用 `fresh_dates` 做现状口径 vs `Ind-1+Con-A2` 的离线对比；bootstrap 只用于特征 warm-up，不作为前瞻证据。Stage 2 的 10 归档日验收证据必须在 Stage 3 正式计数前补齐。
+
+定时参考：`scripts/intraday_1330_cron.txt`（13:15 PIT / 13:30 快照 / 15:35 可选 GOT）。`--run-got` 隐含 fresh 校验；没有当日 fresh 快照时拒绝启动，避免把 bootstrap 旧面板伪装成前瞻样本。
+
+## 5. 当前起手点（Stage 3 解阻）
+
+Stage 0 已完成（见 `data/_replay/node2_sector_tier_census_120d.json`），不再重复跑历史普查。当前直接起手点是 §4.1 的三步：
+1. 13:15 `archive_pit_tdx_snapshot.py --refresh` 归档当日 PIT 成分；
+2. 13:30 `collect_intraday_1330_snapshot.py --build-supply` 写 fresh 快照与 75 日供数；
+3. 收盘后显式 `--skip-fetch --build-supply --run-got --verify-flow` 做首日联调；之后连续 15–20 个 fresh 交易日再做前瞻对比，且先补 Stage 2 的 10 归档日验收证据。

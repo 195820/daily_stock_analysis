@@ -1,0 +1,828 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""Daily 13:30 full-market snapshot + rolling PIT supply pipeline.
+
+Purpose
+-------
+Stage 3 must run on fresh 13:30 data, not on the stale `v7_panel.parquet`
+(which ends at 2026-11-09). This script:
+
+1. fetches the full A-share spot table at/just after 13:30;
+2. normalizes it to the panel columns consumed by Node 2;
+3. writes one atomic `<date>.parquet` snapshot under `data/intraday_1330/`;
+4. optionally builds a 75-trading-day window (fresh + bootstrap warm-up),
+   writes `data/defensive_supply/<date>.json`;
+5. optionally runs `main.py --got` with
+   `GOT_NODE6_CORE=v5_defensive GOT_NODE6_SHADOW=1`.
+
+The bootstrap panel is only a warm-up source for the first 60 days of rolling
+features. Fresh rows always win on duplicate dates; metadata records exactly
+which dates were bootstrap and which were fresh. No Con-A2 rule is written to
+`src/got/`; the snapshot and supply JSON are plain data.
+
+Usage
+-----
+    # 13:30 schedule (network)
+    python scripts/collect_intraday_1330_snapshot.py --build-supply
+
+    # after the collector already wrote today's parquet
+    python scripts/collect_intraday_1330_snapshot.py --skip-fetch --build-supply
+
+    # full shadow run after close
+    python scripts/collect_intraday_1330_snapshot.py --skip-fetch --build-supply --run-got
+
+    # smoke check without writing
+    python scripts/collect_intraday_1330_snapshot.py --dry-run
+
+Discipline: no `.env` reads, no LLM in this script, no production DB writes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+from datetime import date, datetime, time
+from pathlib import Path
+from typing import Any, Mapping, Optional, Sequence
+
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+DEFAULT_OUT = ROOT / "data" / "intraday_1330"
+DEFAULT_SUPPLY = ROOT / "data" / "defensive_supply"
+DEFAULT_BOOTSTRAP = ROOT / "data" / "_replay" / "v7_panel.parquet"
+DEFAULT_CONSTITUENTS_ROOT = ROOT / "data" / "pit" / "tdx"
+DEFAULT_STATIC_CONSTITUENTS = ROOT / "data" / "_replay" / "tdx_board_constituents.json"
+DEFAULT_HISTORY_DAYS = 75
+CUTOFF = time(13, 30)
+MAX_DELAY_MINUTES = 5
+A_SHARE_PREFIXES = (
+    "600", "601", "603", "605", "688", "689",
+    "000", "001", "002", "003", "300", "301",
+    "8", "4", "92",
+)
+
+# Canonical columns used by Node 2's defensive_supply.prepare_panel.
+OUTPUT_COLUMNS = [
+    "trade_date",
+    "code",
+    "name",
+    "is_st",
+    "limit_pct",
+    "prev_close",
+    "close_1330",
+    "day_open",
+    "high_1330",
+    "low_1330",
+    "morning_volume",
+    "morning_amount",
+    "turnover_1330",
+    "turnover_full",
+    "float_shares",
+    "eligible",
+    "is_suspended",
+    "ret_1330",
+    "amount",
+    "turnover",
+    "source",
+    "captured_at",
+]
+
+BOOTSTRAP_COLUMNS = [
+    "code",
+    "trade_date",
+    "name",
+    "is_st",
+    "limit_pct",
+    "prev_close",
+    "close_1330",
+    "day_open",
+    "high_1330",
+    "low_1330",
+    "morning_volume",
+    "morning_amount",
+    "turnover_1330",
+    "turnover_full",
+    "float_shares",
+    "eligible",
+    "is_suspended",
+    "ret_1330",
+    "amount",
+    "turnover",
+    "list_trading_days",
+    "industry",
+]
+
+_EF_COLUMNS = {
+    "code": "股票代码",
+    "name": "股票名称",
+    "close": "最新价",
+    "prev_close": "昨日收盘",
+    "volume_lots": "成交量",
+    "amount": "成交额",
+    "turnover_pct": "换手率",
+    "circ_mv": "流通市值",
+    "day_open": "今开",
+    "high": "最高",
+    "low": "最低",
+    "market_type": "市场类型",
+    "latest_trade_date": "最新交易日",
+}
+_AK_COLUMNS = {
+    "code": "代码",
+    "name": "名称",
+    "close": "最新价",
+    "prev_close": "昨收",
+    "volume_lots": "成交量",
+    "amount": "成交额",
+    "turnover_pct": "换手率",
+    "circ_mv": "流通市值",
+    "day_open": "今开",
+    "high": "最高",
+    "low": "最低",
+}
+
+
+# ---------------------------------------------------------------------------
+# pure normalization
+# ---------------------------------------------------------------------------
+
+
+def _pick(frame: pd.DataFrame, names: Sequence[str]) -> pd.Series:
+    for name in names:
+        if name in frame.columns:
+            return frame[name]
+    return pd.Series([None] * len(frame), index=frame.index, dtype="object")
+
+
+def _number(series: pd.Series) -> pd.Series:
+    text = (
+        series.astype(str)
+        .str.strip()
+        .str.replace(",", "", regex=False)
+        .str.replace("，", "", regex=False)
+        .str.replace("%", "", regex=False)
+        .str.replace(" ", "", regex=False)
+    )
+    text = text.mask(text.isin({"", "-", "--", "—", "None", "nan", "NaN", "null"}))
+    return pd.to_numeric(text, errors="coerce")
+
+
+def _code(value: Any) -> str:
+    text = str(value).strip()
+    if text.endswith(".0") and text[:-2].isdigit():
+        text = text[:-2]
+    core = text.split(".")[0]
+    return core.zfill(6) if core.isdigit() and len(core) <= 6 else core
+
+
+def _a_share(code: str) -> bool:
+    return len(code) == 6 and code.isdigit() and code.startswith(A_SHARE_PREFIXES)
+
+
+def _limit_pct(code: str, is_st: bool) -> float:
+    if is_st:
+        return 0.05
+    if code.startswith(("688", "689", "300", "301")):
+        return 0.20
+    if code.startswith(("8", "4", "92")):
+        return 0.30
+    return 0.10
+
+
+def normalize_spot_frame(
+    frame: pd.DataFrame,
+    *,
+    trade_date: str,
+    captured_at: str,
+    source: str,
+    volume_multiplier: float = 100.0,
+) -> pd.DataFrame:
+    """Normalize efinance/akshare spot columns into Node 2 panel columns.
+
+    `成交量` from both public spot APIs is in lots (手); the canonical
+    `morning_volume` is shares, hence the default 100x multiplier. `换手率` is
+    in percent and becomes a 0-1 ratio. All non-A-share rows (ETFs, indices,
+    B shares) are dropped.
+    """
+    if frame is None or frame.empty:
+        return pd.DataFrame(columns=OUTPUT_COLUMNS)
+
+    code = _pick(frame, [_EF_COLUMNS["code"], _AK_COLUMNS["code"], "code"]).map(_code)
+    close = _number(_pick(frame, [_EF_COLUMNS["close"], _AK_COLUMNS["close"], "close"]))
+    prev_close = _number(
+        _pick(frame, [_EF_COLUMNS["prev_close"], _AK_COLUMNS["prev_close"], "prev_close"])
+    )
+    volume = _number(
+        _pick(frame, [_EF_COLUMNS["volume_lots"], _AK_COLUMNS["volume_lots"], "volume"])
+    ) * float(volume_multiplier)
+    amount = _number(_pick(frame, [_EF_COLUMNS["amount"], _AK_COLUMNS["amount"], "amount"]))
+    turnover_pct = _number(
+        _pick(frame, [_EF_COLUMNS["turnover_pct"], _AK_COLUMNS["turnover_pct"], "turnover"])
+    )
+    circ_mv = _number(_pick(frame, [_EF_COLUMNS["circ_mv"], _AK_COLUMNS["circ_mv"], "circ_mv"]))
+    name = _pick(frame, [_EF_COLUMNS["name"], _AK_COLUMNS["name"], "name"]).astype(str).str.strip()
+    day_open = _number(_pick(frame, [_EF_COLUMNS["day_open"], _AK_COLUMNS["day_open"], "open"]))
+    high = _number(_pick(frame, [_EF_COLUMNS["high"], _AK_COLUMNS["high"], "high"]))
+    low = _number(_pick(frame, [_EF_COLUMNS["low"], _AK_COLUMNS["low"], "low"]))
+    market_type = _pick(frame, [_EF_COLUMNS["market_type"], "market_type"]).astype(str).str.upper()
+
+    is_st = name.str.contains("ST", case=False, na=False)
+    is_suspended = (
+        close.isna()
+        | volume.isna()
+        | amount.isna()
+        | (close <= 0.0)
+        | (volume <= 0.0)
+        | (amount <= 0.0)
+    )
+    eligible = (~is_suspended) & (close > 0.0)
+    float_shares = circ_mv / close.where(close > 0.0)
+    turnover = (turnover_pct / 100.0).where(turnover_pct.notna())
+    turnover_full = (volume / float_shares.where(float_shares > 0.0)).where(
+        float_shares > 0.0, turnover
+    )
+    ret_1330 = (close / prev_close.where(prev_close > 0.0) - 1.0).where(
+        prev_close > 0.0
+    )
+
+    result = pd.DataFrame(
+        {
+            "trade_date": str(trade_date),
+            "code": code,
+            "name": name,
+            "is_st": is_st,
+            "limit_pct": [_limit_pct(c, bool(s)) for c, s in zip(code, is_st)],
+            "prev_close": prev_close,
+            "close_1330": close,
+            "day_open": day_open,
+            "high_1330": high,
+            "low_1330": low,
+            "morning_volume": volume,
+            "morning_amount": amount,
+            "turnover_1330": turnover,
+            "turnover_full": turnover_full,
+            "float_shares": float_shares,
+            "eligible": eligible,
+            "is_suspended": is_suspended,
+            "ret_1330": ret_1330,
+            "amount": amount,
+            "turnover": turnover,
+            "source": str(source),
+            "captured_at": str(captured_at),
+        }
+    )
+    # Keep only A shares. Some spot endpoints also include B shares / ETFs.
+    keep = result["code"].map(_a_share)
+    if _EF_COLUMNS["market_type"] in frame.columns:
+        market = market_type.str.strip()
+        keep &= market.isin({"", "NAN", "沪A", "深A", "京A", "北A", "A股"})
+    result = result.loc[keep].copy()
+    result = result.drop_duplicates("code", keep="last").sort_values(
+        "code", kind="mergesort"
+    )
+    return result.reset_index(drop=True)[OUTPUT_COLUMNS]
+
+
+# ---------------------------------------------------------------------------
+# fetch / write
+# ---------------------------------------------------------------------------
+
+
+def _fetch_efinance() -> tuple[pd.DataFrame, str]:
+    import efinance as ef
+
+    frame = ef.stock.get_realtime_quotes()
+    return frame, "efinance.stock.get_realtime_quotes"
+
+
+def _fetch_akshare() -> tuple[pd.DataFrame, str]:
+    import akshare as ak
+
+    frame = ak.stock_zh_a_spot_em()
+    return frame, "akshare.stock_zh_a_spot_em"
+
+
+def fetch_spot(source: str = "auto", *, attempts: int = 2) -> tuple[pd.DataFrame, str]:
+    """Fetch full-market A-share spot table. No `.env` keys are read.
+
+    A 13:30 pipeline has no second chance later in the day, so each source gets
+    a small bounded retry before falling back to the other public endpoint.
+    """
+    import time as _time
+
+    errors: list[str] = []
+    choices = ("efinance", "akshare") if source == "auto" else (source,)
+    for name in choices:
+        for attempt in range(1, max(1, int(attempts)) + 1):
+            try:
+                if name == "efinance":
+                    frame, source_name = _fetch_efinance()
+                elif name == "akshare":
+                    frame, source_name = _fetch_akshare()
+                else:
+                    raise ValueError(f"unknown source {name!r}")
+                if frame is not None and not frame.empty:
+                    return frame, source_name
+                errors.append(f"{name}[{attempt}]: empty")
+            except Exception as exc:  # noqa: BLE001 - fallback chain
+                errors.append(f"{name}[{attempt}]: {type(exc).__name__}: {exc}")
+            if attempt < attempts:
+                _time.sleep(0.5 * attempt)
+    raise RuntimeError("all spot sources failed: " + "; ".join(errors))
+
+
+def _atomic_parquet(frame: pd.DataFrame, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{path.stem}.", suffix=".parquet.tmp", dir=str(path.parent)
+    )
+    os.close(fd)
+    temp = Path(temp_name)
+    try:
+        frame.to_parquet(temp, index=False, engine="pyarrow")
+        os.replace(temp, path)
+    finally:
+        if temp.exists():
+            temp.unlink()
+
+
+def _atomic_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(temp, path)
+
+
+def snapshot_paths(out_dir: Path, as_of: str) -> tuple[Path, Path]:
+    day = str(as_of)[:10]
+    return Path(out_dir) / f"{day}.parquet", Path(out_dir) / f"{day}.meta.json"
+
+
+def write_snapshot(
+    frame: pd.DataFrame,
+    *,
+    out_dir: Path,
+    as_of: str,
+    source: str,
+    captured_at: str,
+    force: bool = False,
+    extra_meta: Optional[Mapping[str, Any]] = None,
+) -> tuple[Path, Path]:
+    parquet_path, meta_path = snapshot_paths(out_dir, as_of)
+    if parquet_path.exists() and not force:
+        raise SystemExit(
+            f"snapshot exists: {parquet_path}; rerun with --force to overwrite"
+        )
+    _atomic_parquet(frame, parquet_path)
+    meta = {
+        "trade_date": str(as_of)[:10],
+        "captured_at": captured_at,
+        "source": source,
+        "rows": int(len(frame)),
+        "codes": int(frame["code"].nunique()) if not frame.empty else 0,
+        "columns": list(frame.columns),
+        "total_morning_amount": float(frame["morning_amount"].sum())
+        if not frame.empty else 0.0,
+        "suspended": int(frame["is_suspended"].sum()) if not frame.empty else 0,
+    }
+    if extra_meta:
+        meta.update(dict(extra_meta))
+    _atomic_json(meta_path, meta)
+    return parquet_path, meta_path
+
+
+def read_snapshot_store(out_dir: Path, as_of: str) -> pd.DataFrame:
+    root = Path(out_dir)
+    frames: list[pd.DataFrame] = []
+    for path in sorted(root.glob("*.parquet")):
+        day = path.stem
+        if day > str(as_of)[:10]:
+            continue
+        try:
+            frame = pd.read_parquet(path)
+        except Exception:  # noqa: BLE001 - corrupt snapshot should be visible, not fatal
+            continue
+        if "trade_date" not in frame.columns:
+            frame["trade_date"] = day
+        frames.append(frame)
+    if not frames:
+        return pd.DataFrame(columns=OUTPUT_COLUMNS)
+    return pd.concat(frames, ignore_index=True)
+
+
+def _read_bootstrap(
+    path: Path,
+    *,
+    as_of: str,
+    days: int,
+    exclude_dates: set[str],
+) -> pd.DataFrame:
+    if not path.exists() or days <= 0:
+        return pd.DataFrame()
+    try:
+        dates = pd.read_parquet(path, columns=["trade_date"])
+    except Exception:  # noqa: BLE001 - optional warm-up only
+        return pd.DataFrame()
+    ordered = sorted(
+        {
+            str(value)[:10]
+            for value in dates["trade_date"].dropna().unique()
+            if str(value)[:10] <= str(as_of)[:10]
+            and str(value)[:10] not in exclude_dates
+        }
+    )
+    if not ordered:
+        return pd.DataFrame()
+    available = set(ordered[-int(days):])
+    try:
+        import pyarrow.parquet as pq
+
+        schema_names = set(pq.ParquetFile(path).schema.names)
+        columns = [c for c in BOOTSTRAP_COLUMNS if c in schema_names]
+        frame = pd.read_parquet(path, columns=columns or None)
+    except Exception:  # noqa: BLE001 - fallback to full-column read
+        frame = pd.read_parquet(path)
+    frame = frame.copy()
+    frame["trade_date"] = frame["trade_date"].astype(str).str.slice(0, 10)
+    frame = frame.loc[frame["trade_date"].isin(available)].copy()
+    if frame.empty:
+        return frame
+    if "list_trading_days" in frame.columns and "listed_days" not in frame.columns:
+        frame = frame.rename(columns={"list_trading_days": "listed_days"})
+    if "amount" not in frame.columns and "morning_amount" in frame.columns:
+        frame["amount"] = frame["morning_amount"]
+    if "turnover" not in frame.columns and "turnover_1330" in frame.columns:
+        frame["turnover"] = frame["turnover_1330"]
+    if "source" not in frame.columns:
+        frame["source"] = "bootstrap_v7_panel"
+    if "captured_at" not in frame.columns:
+        frame["captured_at"] = None
+    return frame
+
+
+def build_window(
+    *,
+    out_dir: Path,
+    as_of: str,
+    history_days: int,
+    bootstrap_panel: Optional[Path] = DEFAULT_BOOTSTRAP,
+    allow_cold_start: bool = False,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Build the last `history_days` trading dates, fresh rows winning."""
+    day = str(as_of)[:10]
+    fresh = read_snapshot_store(out_dir, day)
+    fresh_dates = sorted(
+        {
+            str(value)[:10]
+            for value in fresh.get("trade_date", pd.Series(dtype=str)).dropna().unique()
+        }
+    ) if not fresh.empty else []
+
+    bootstrap_dates: list[str] = []
+    bootstrap = pd.DataFrame()
+    if bootstrap_panel is not None and len(fresh_dates) < history_days:
+        missing_days = history_days - len(fresh_dates)
+        bootstrap = _read_bootstrap(
+            Path(bootstrap_panel),
+            as_of=day,
+            days=missing_days,
+            exclude_dates=set(fresh_dates),
+        )
+        if not bootstrap.empty:
+            bootstrap_dates = sorted(bootstrap["trade_date"].unique().tolist())
+
+    frames = [frame for frame in (bootstrap, fresh) if frame is not None and not frame.empty]
+    if not frames:
+        raise SystemExit(
+            f"no 13:30 data <= {day}; run the collector first and/or provide --bootstrap-panel"
+        )
+    window = pd.concat(frames, ignore_index=True)
+    window["trade_date"] = window["trade_date"].astype(str).str.slice(0, 10)
+    window = window.loc[window["trade_date"] <= day].copy()
+    # Fresh wins on a duplicate (code, date), even if bootstrap was read first.
+    rank = window["source"].eq("bootstrap_v7_panel").astype(int)
+    window = (
+        window.assign(_src_rank=rank)
+        .sort_values(["trade_date", "code", "_src_rank"], kind="mergesort")
+        .drop_duplicates(["trade_date", "code"], keep="first")
+        .drop(columns="_src_rank")
+    )
+    dates = sorted(window["trade_date"].unique())[-int(history_days):]
+    window = window.loc[window["trade_date"].isin(dates)].copy()
+
+    if not allow_cold_start and len(dates) < min(20, int(history_days)):
+        raise SystemExit(
+            f"window only has {len(dates)} dates; need >=20 for vol/abn features. "
+            "Provide --bootstrap-panel or --allow-cold-start."
+        )
+
+    # Attach latest listing age / industry from the bootstrap for fresh rows.
+    # Fresh rows do not carry listing age (the spot APIs do not expose it).
+    if not bootstrap.empty:
+        for column in ("listed_days", "industry"):
+            if column not in bootstrap.columns:
+                continue
+            latest = (
+                bootstrap.sort_values("trade_date")
+                .groupby("code", sort=False)[column]
+                .last()
+                .dropna()
+            )
+            if latest.empty:
+                continue
+            if column in window.columns:
+                window[column] = window[column].where(
+                    window[column].notna(), window["code"].map(latest)
+                )
+            else:
+                window[column] = window["code"].map(latest)
+
+    meta = {
+        "as_of": day,
+        "history_days": int(history_days),
+        "window_dates": dates,
+        "fresh_dates": fresh_dates,
+        "bootstrap_dates": bootstrap_dates,
+        "bootstrap_panel": str(bootstrap_panel) if bootstrap_panel else None,
+        "bootstrap_used": bool(bootstrap_dates),
+        "rows": int(len(window)),
+        "codes": int(window["code"].nunique()),
+    }
+    return window.reset_index(drop=True), meta
+
+
+# ---------------------------------------------------------------------------
+# supply / GOT
+# ---------------------------------------------------------------------------
+
+
+def _constituents_path(
+    as_of: str, root: Path, static: Path, *, allow_static: bool = False
+) -> Path:
+    candidate = Path(root) / str(as_of)[:10] / "tdx_board_constituents.json"
+    if candidate.exists():
+        return candidate
+    if allow_static:
+        return Path(static)
+    return candidate
+
+
+def _flow_metrics(archives: Path, as_of: str) -> Any:
+    day_dir = Path(archives) / str(as_of).replace("-", "")
+    path = day_dir / "capital.json"
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    flow = ((payload.get("evidence") or {}).get("sector_flow") or {})
+    return flow.get("sector_flow_metrics") or None
+
+
+def build_supply(
+    *,
+    window: pd.DataFrame,
+    as_of: str,
+    constituents: Path,
+    supply_dir: Path,
+    history_days: int,
+    archives: Path = ROOT / "data" / "got_daily",
+) -> dict[str, Any]:
+    from src.got.node2.defensive_supply import (
+        build_supply_for_date,
+        load_board_members,
+        save_supply_snapshot,
+    )
+
+    members = load_board_members(constituents)
+    if not members:
+        raise SystemExit(f"constituents empty/missing: {constituents}")
+    supply = build_supply_for_date(
+        window,
+        members,
+        as_of,
+        history_days=history_days,
+        flow_metrics=_flow_metrics(archives, as_of),
+    )
+    supply.meta["input_constituents"] = str(constituents)
+    supply.meta["input_window_dates"] = sorted(window["trade_date"].unique().tolist())
+    supply.meta["input_window_sources"] = sorted(
+        window.get("source", pd.Series(dtype=str)).dropna().unique().tolist()
+    )
+    path = save_supply_snapshot(supply, supply_dir)
+    return {
+        "supply_path": path,
+        "tier_counts": supply.meta.get("tier_counts", {}),
+        "stocks": len(supply.stocks),
+        "sectors": len(supply.sectors),
+    }
+
+
+def _run_got(as_of: str, got_args: Sequence[str], timeout: int) -> None:
+    env = os.environ.copy()
+    env["GOT_NODE6_CORE"] = "v5_defensive"
+    env["GOT_NODE6_SHADOW"] = "1"
+    env["GOT_DEFENSIVE_SUPPLY_DATE"] = str(as_of)[:10]
+    command = [sys.executable, str(ROOT / "main.py"), "--got", *got_args]
+    result = subprocess.run(
+        command,
+        cwd=str(ROOT),
+        env=env,
+        timeout=timeout,
+    )
+    if result.returncode != 0:
+        raise SystemExit(f"GOT shadow run failed with code {result.returncode}")
+
+
+def _verify_flow(as_of: str) -> dict[str, Any]:
+    day_dir = ROOT / "data" / "got_daily" / str(as_of).replace("-", "")
+    path = day_dir / "capital.json"
+    if not path.exists():
+        return {"ok": False, "reason": f"missing {path}"}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
+    flow = ((payload.get("evidence") or {}).get("sector_flow") or {})
+    metrics = flow.get("sector_flow_metrics")
+    ok = isinstance(metrics, dict) and bool(metrics)
+    return {
+        "ok": ok,
+        "path": str(path),
+        "metrics": len(metrics) if isinstance(metrics, dict) else 0,
+        "capital_missing": flow.get("capital_missing"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def _clock_check(now: datetime, max_delay_minutes: int) -> bool:
+    current = now.time()
+    if current < CUTOFF:
+        return False
+    delay = (now - now.replace(hour=13, minute=30, second=0, microsecond=0)).total_seconds() / 60.0
+    return delay <= float(max_delay_minutes)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Collect 13:30 A-share snapshot and build v5 defensive supply"
+    )
+    parser.add_argument("--date", default=date.today().isoformat(), help="trade date YYYY-MM-DD")
+    parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT, help="daily snapshot root")
+    parser.add_argument("--source", choices=("auto", "efinance", "akshare"), default="auto")
+    parser.add_argument("--force", action="store_true", help="overwrite today's snapshot")
+    parser.add_argument("--dry-run", action="store_true", help="fetch and normalize, do not write")
+    parser.add_argument("--allow-after-close", action="store_true", help="bypass clock guard (smoke only)")
+    parser.add_argument("--max-delay-minutes", type=int, default=MAX_DELAY_MINUTES)
+    parser.add_argument("--skip-fetch", action="store_true", help="use an existing snapshot")
+    parser.add_argument("--build-supply", action="store_true", help="build data/defensive_supply/<date>.json")
+    parser.add_argument("--history-days", type=int, default=DEFAULT_HISTORY_DAYS)
+    parser.add_argument("--bootstrap-panel", type=Path, default=DEFAULT_BOOTSTRAP)
+    parser.add_argument("--no-bootstrap", action="store_true", help="fail instead of using warm-up panel")
+    parser.add_argument("--allow-cold-start", action="store_true")
+    parser.add_argument("--supply-dir", type=Path, default=DEFAULT_SUPPLY)
+    parser.add_argument("--constituents-root", type=Path, default=DEFAULT_CONSTITUENTS_ROOT)
+    parser.add_argument("--static-constituents", type=Path, default=DEFAULT_STATIC_CONSTITUENTS)
+    parser.add_argument(
+        "--allow-static-constituents",
+        action="store_true",
+        help="explicitly allow the mutable static table when today's PIT snapshot is absent",
+    )
+    parser.add_argument("--require-fresh", action="store_true", help="require a fresh snapshot for --date")
+    parser.add_argument("--run-got", action="store_true", help="run main.py --got with v5 shadow env")
+    parser.add_argument("--got-args", default="", help="extra args for main.py --got")
+    parser.add_argument("--got-timeout", type=int, default=5400)
+    parser.add_argument("--verify-flow", action="store_true", help="check Node 3 sector_flow_metrics")
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    as_of = str(args.date)[:10]
+    captured_at = datetime.now().isoformat(timespec="seconds")
+
+    if not args.skip_fetch:
+        if not args.allow_after_close and not _clock_check(
+            datetime.now(), args.max_delay_minutes
+        ):
+            raise SystemExit(
+                "outside 13:30 capture window; schedule at 13:30 or pass "
+                "--allow-after-close for a smoke run"
+            )
+        if args.allow_after_close and not args.dry_run:
+            raise SystemExit(
+                "--allow-after-close is smoke-only; add --dry-run, or collect "
+                "inside the 13:30-13:35 window"
+            )
+        raw, source = fetch_spot(args.source)
+        frame = normalize_spot_frame(
+            raw, trade_date=as_of, captured_at=captured_at, source=source
+        )
+        if frame.empty:
+            raise SystemExit("normalized snapshot is empty")
+        if "最新交易日" in raw.columns:
+            latest = str(raw["最新交易日"].dropna().iloc[0])[:10]
+            if latest and latest != as_of:
+                raise SystemExit(
+                    f"spot data is for {latest}, not requested {as_of}; refusing stale snapshot"
+                )
+        print(
+            f"[1330] {as_of} source={source} raw={len(raw)} kept={len(frame)} "
+            f"amount={frame['morning_amount'].sum():.0f}"
+        )
+        if args.dry_run:
+            print(frame.head(3).to_string())
+            return 0
+        parquet_path, meta_path = write_snapshot(
+            frame,
+            out_dir=args.out_dir,
+            as_of=as_of,
+            source=source,
+            captured_at=captured_at,
+            force=args.force,
+        )
+        print(f"[1330] wrote {parquet_path} / {meta_path}")
+    elif args.dry_run:
+        raise SystemExit("--skip-fetch and --dry-run are mutually exclusive")
+
+    if not args.build_supply and not args.run_got and not args.verify_flow:
+        return 0
+
+    bootstrap = None if args.no_bootstrap else args.bootstrap_panel
+    window, window_meta = build_window(
+        out_dir=args.out_dir,
+        as_of=as_of,
+        history_days=int(args.history_days),
+        bootstrap_panel=bootstrap,
+        allow_cold_start=args.allow_cold_start,
+    )
+    print(
+        f"[1330] window dates={len(window_meta['window_dates'])} "
+        f"fresh={len(window_meta['fresh_dates'])} "
+        f"bootstrap={len(window_meta['bootstrap_dates'])}"
+    )
+    # A GOT shadow run must never be backed by the bootstrap warm-up alone.
+    # Without this check, a stale panel could masquerade as a fresh snapshot.
+    if args.require_fresh or args.run_got:
+        if as_of not in set(window_meta["fresh_dates"]):
+            raise SystemExit(
+                f"no fresh 13:30 snapshot for {as_of}; refusing stale/bootstrap-only run "
+                "(use --require-fresh for build-only checks, or collect first)"
+            )
+
+    if args.build_supply:
+        constituents = _constituents_path(
+            as_of,
+            args.constituents_root,
+            args.static_constituents,
+            allow_static=args.allow_static_constituents,
+        )
+        if not constituents.exists():
+            raise SystemExit(
+                f"constituents missing: {constituents}; run "
+                "scripts/archive_pit_tdx_snapshot.py --refresh first"
+            )
+        supply = build_supply(
+            window=window,
+            as_of=as_of,
+            constituents=constituents,
+            supply_dir=args.supply_dir,
+            history_days=int(args.history_days),
+        )
+        print(
+            f"[1330] supply={supply['supply_path']} stocks={supply['stocks']} "
+            f"sectors={supply['sectors']} tiers={supply['tier_counts']}"
+        )
+
+    if args.run_got:
+        _run_got(as_of, shlex.split(args.got_args), int(args.got_timeout))
+        print(f"[1330] GOT shadow finished for {as_of}")
+
+    if args.verify_flow:
+        result = _verify_flow(as_of)
+        print("[1330] Node3 sector_flow_metrics:", json.dumps(result, ensure_ascii=False))
+        if not result.get("ok"):
+            raise SystemExit("Node 3 sector_flow_metrics missing; inspect capital.json")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
