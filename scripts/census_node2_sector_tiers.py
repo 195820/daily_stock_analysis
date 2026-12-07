@@ -60,7 +60,23 @@ SENTINEL_INDUSTRY: dict[str, str] = {
 SENTINEL_CONCEPT: dict[str, str] = {
     "880966": "消费电子概念",
     "880948": "人工智能",
+    "880588": "MLCC概念",
+    "880672": "存储芯片",
+    "880670": "光通信",
+    "880528": "军工信息化",
+    "880557": "生物疫苗",
+    "880960": "仿制药",
+    "880973": "医美概念",
 }
+
+# Con-A2 protections: relative eff_amt cuts must not override a concept that
+# has independent liquidity/quality. Both predicates are deliberately simple
+# and k-free; a concept is kept when either one holds.
+CON_A2_HIGH_PURITY_RATIO = 0.45
+CON_A2_HIGH_PURITY_MEDIAN_AMT = 1.0e8
+CON_A2_HIGH_PURITY_EFF_H = 3.5
+CON_A2_WIDE_EFF_H = 5.0
+CON_A2_WIDE_RATIO = 0.30
 
 # 普查只需要 13:30 口径与卫生/反推所需列；缺列由 defensive_supply fail-open。
 PANEL_COLUMNS = [
@@ -636,6 +652,24 @@ def _concept_quality(row: Mapping[str, Any]) -> bool:
     )
 
 
+def _concept_a2_protected(row: Mapping[str, Any]) -> bool:
+    """Whether Con-A2 must ignore the relative eff_amt cut for this concept.
+
+    A: high purity / single-name liquidity (protects MLCC-like names diluted
+    by k). B: independent width (protects broad, temporarily cold industries).
+    """
+    high_purity = bool(
+        row["healthy_ratio_tradable"] >= CON_A2_HIGH_PURITY_RATIO
+        and row["median_morning_amt_20d"] >= CON_A2_HIGH_PURITY_MEDIAN_AMT
+        and row["eff_healthy_count"] >= CON_A2_HIGH_PURITY_EFF_H
+    )
+    wide = bool(
+        row["eff_healthy_count"] >= CON_A2_WIDE_EFF_H
+        and row["healthy_ratio_tradable"] >= CON_A2_WIDE_RATIO
+    )
+    return high_purity or wide
+
+
 def classify_con_day(
     sectors: Mapping[str, dict],
     members: dict[str, dict],
@@ -660,6 +694,21 @@ def classify_con_day(
             tiers_a[code] = "dormant"
         else:
             tiers_a[code] = "active_core"
+    tiers_a2: dict[str, str] = {}
+    for code in concepts:
+        if tiers0[code] == "veto_shell":
+            tiers_a2[code] = "veto_shell"
+        elif tiers0[code] == "dormant":
+            # Con-A2 never resurrects a Con-0 sleeper.
+            tiers_a2[code] = "dormant"
+        elif (
+            threshold is not None
+            and metrics[code]["eff_morning_amt_20d"] <= threshold
+            and not _concept_a2_protected(metrics[code])
+        ):
+            tiers_a2[code] = "dormant"
+        else:
+            tiers_a2[code] = "active_core"
     tiers_b = dict(tiers0)
     for code, tier in tiers0.items():
         if tier == "active_core" and _concept_quality(metrics[code]):
@@ -683,6 +732,10 @@ def classify_con_day(
         1 for code in concepts
         if tiers_a[code] == "active_core" and tiers0[code] == "dormant"
     )
+    restored_a2 = sum(
+        1 for code in concepts
+        if tiers_a2[code] == "active_core" and tiers0[code] == "dormant"
+    )
     restored_c = sum(
         1 for code in concepts
         if tiers_c[code] == "active_core" and tiers0[code] == "dormant"
@@ -693,6 +746,11 @@ def classify_con_day(
             "tiers": tiers_a,
             "counts": _tier_counts(tiers_a),
             "restored_dormant_count": restored_a,
+        },
+        "Con-A2": {
+            "tiers": tiers_a2,
+            "counts": _tier_counts(tiers_a2),
+            "restored_dormant_count": restored_a2,
         },
         "Con-B": {
             "tiers": tiers_b,
@@ -901,7 +959,7 @@ def run_debias_audit(
             "name": name,
             **{
                 arm: con_arms[arm]["tiers"].get(code, "missing")
-                for arm in ("Con-0", "Con-A", "Con-B", "Con-C")
+                for arm in ("Con-0", "Con-A", "Con-A2", "Con-B", "Con-C")
             },
         }
         for code, name in SENTINEL_CONCEPT.items()
@@ -981,7 +1039,7 @@ def run_debias_audit(
             for key in ("veto_shell", "dormant", "active_core")
         }
     con_report = {}
-    for arm in ("Con-0", "Con-A", "Con-B", "Con-C"):
+    for arm in ("Con-0", "Con-A", "Con-A2", "Con-B", "Con-C"):
         con_report[arm] = {
             "counts": con_arms[arm]["counts"],
             "restored_dormant_count": int(
@@ -1025,6 +1083,14 @@ def run_debias_audit(
             "market_date": concept_market_date,
             "concept_count": len(concept),
             "arms": con_report,
+            "con_a2_protection": {
+                "high_purity_ratio_min": CON_A2_HIGH_PURITY_RATIO,
+                "high_purity_median_amt_min": CON_A2_HIGH_PURITY_MEDIAN_AMT,
+                "high_purity_eff_healthy_min": CON_A2_HIGH_PURITY_EFF_H,
+                "wide_eff_healthy_min": CON_A2_WIDE_EFF_H,
+                "wide_ratio_min": CON_A2_WIDE_RATIO,
+                "logic": "keep_active_if_high_purity_or_wide",
+            },
         },
         "overlap": {
             "parent_pairs_count": len(parent_pairs),

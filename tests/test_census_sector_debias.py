@@ -9,6 +9,7 @@ import pandas as pd
 import pytest
 
 from scripts.census_node2_sector_tiers import (
+    _concept_a2_protected,
     board_metrics,
     classify_con_day,
     classify_pair,
@@ -161,6 +162,96 @@ def test_con_b_is_strict_subset_of_con_0() -> None:
         code for code, tier in base.items() if tier == "active_core"
     }
     assert arms["Con-B"]["restored_dormant_count"] == 0
+
+
+def test_con_a2_protection_truth_table() -> None:
+    assert _concept_a2_protected(
+        {
+            "healthy_ratio_tradable": 0.76,
+            "median_morning_amt_20d": 2.76e8,
+            "eff_healthy_count": 3.64,
+        }
+    )
+    assert _concept_a2_protected(
+        {
+            "healthy_ratio_tradable": 0.35,
+            "median_morning_amt_20d": 0.50e8,
+            "eff_healthy_count": 5.50,
+        }
+    )
+    assert not _concept_a2_protected(
+        {
+            "healthy_ratio_tradable": 0.29,
+            "median_morning_amt_20d": 2.00e8,
+            "eff_healthy_count": 4.90,
+        }
+    )
+    # A narrow concept with good ratio/liquidity but weak independent width
+    # must not be protected by branch A alone (e.g. 电子纸-like).
+    assert not _concept_a2_protected(
+        {
+            "healthy_ratio_tradable": 0.76,
+            "median_morning_amt_20d": 2.76e8,
+            "eff_healthy_count": 1.14,
+        }
+    )
+
+
+def test_con_a2_keeps_protected_bottom_quantile_concept() -> None:
+    members = {
+        "con_a": {
+            "name": "概念 A",
+            "type": "concept",
+            "codes": ["a", "b", "c", "d"],
+            "join": {},
+        },
+        "con_b": {
+            "name": "概念 B",
+            "type": "concept",
+            "codes": ["x"],
+            "join": {},
+        },
+    }
+    stocks = {
+        code: {
+            "code": code,
+            "is_st": False,
+            "is_suspended": False,
+            "is_healthy_tradeable": True,
+            "avg_amt_20d": amount,
+            "close": 10.0,
+            "float_mv": 1.0e9,
+        }
+        for code, amount in (
+            ("a", 1.0e8),
+            ("b", 1.0e8),
+            ("c", 1.0e8),
+            ("d", 1.0e8),
+            ("x", 1.0e9),
+        )
+    }
+    sectors = {
+        "con_a": {"tier": "active_core"},
+        "con_b": {"tier": "active_core"},
+    }
+    k_map = concept_k_map(members, ["con_a", "con_b"])
+    arms = classify_con_day(sectors, members, stocks, ["con_a", "con_b"], k_map)
+    assert arms["Con-A"]["tiers"]["con_a"] == "dormant"
+    assert arms["Con-A2"]["tiers"]["con_a"] == "active_core"
+    assert arms["Con-A2"]["restored_dormant_count"] == 0
+
+
+def test_con_a2_zero_restore() -> None:
+    members = _members()
+    stocks = _stocks()
+    sectors = {
+        "con_a": {"tier": "active_core"},
+        "con_b": {"tier": "dormant"},
+    }
+    k_map = concept_k_map(members, ["con_a", "con_b"])
+    arms = classify_con_day(sectors, members, stocks, ["con_a", "con_b"], k_map)
+    assert arms["Con-A2"]["tiers"]["con_b"] == "dormant"
+    assert arms["Con-A2"]["restored_dormant_count"] == 0
 
 
 def test_1330_no_future_leak() -> None:
