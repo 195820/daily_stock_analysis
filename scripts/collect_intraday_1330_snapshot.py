@@ -593,6 +593,28 @@ def _flow_metrics(archives: Path, as_of: str) -> Any:
     return flow.get("sector_flow_metrics") or None
 
 
+def _load_defensive_supply():
+    """Load the standalone Node 2 module without importing the GOT package.
+
+    The ECS runtime can be a hybrid during a staged rollout; importing
+    ``src.got.node2`` executes ``src/got/__init__.py`` and drags in the whole
+    orchestrator. This module has no ``src.got`` imports, so file loading keeps
+    the fresh-data pipeline independent from unrelated runtime drift.
+    """
+    import importlib.util
+
+    path = ROOT / "src" / "got" / "node2" / "defensive_supply.py"
+    spec = importlib.util.spec_from_file_location("dsa_defensive_supply", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    # Python 3.14 dataclasses look the defining module up in sys.modules while
+    # processing fields; a file-loaded module must be registered first.
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def build_supply(
     *,
     window: pd.DataFrame,
@@ -602,11 +624,10 @@ def build_supply(
     history_days: int,
     archives: Path = ROOT / "data" / "got_daily",
 ) -> dict[str, Any]:
-    from src.got.node2.defensive_supply import (
-        build_supply_for_date,
-        load_board_members,
-        save_supply_snapshot,
-    )
+    supply_module = _load_defensive_supply()
+    build_supply_for_date = supply_module.build_supply_for_date
+    load_board_members = supply_module.load_board_members
+    save_supply_snapshot = supply_module.save_supply_snapshot
 
     members = load_board_members(constituents)
     if not members:

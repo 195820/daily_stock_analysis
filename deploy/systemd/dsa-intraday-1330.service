@@ -1,0 +1,15 @@
+[Unit]
+Description=DSA fresh 13:30 full-market snapshot and 75-day supply
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=dsa
+Group=dsa
+WorkingDirectory=/opt/dsa/code
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/dsa/venv/bin/python scripts/collect_intraday_1330_snapshot.py --build-supply
+SyslogIdentifier=dsa-intraday-1330
+TimeoutStartSec=1800
+MemoryMax=1200M

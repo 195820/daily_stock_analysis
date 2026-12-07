@@ -132,6 +132,8 @@
 
 定时参考：`scripts/intraday_1330_cron.txt`（13:15 PIT / 13:30 快照 / 15:35 可选 GOT）。`--run-got` 隐含 fresh 校验；没有当日 fresh 快照时拒绝启动，避免把 bootstrap 旧面板伪装成前瞻样本。
 
+**ECS 部署（2026-12-07）**：`dsa-pit-tdx.timer`（13:15）与 `dsa-intraday-1330.timer`（13:30）已安装并 enable，`AccuracySec=1s`、不设 Persistent；现有 `dsa-got.timer` 13:20 未改，未新增每日 15:35 GOT。远端备份 `/opt/dsa/backup/stage3-20261207/code-before.tar.gz`；只上传 Stage 3 新脚本/`defensive_supply.py`/bootstrap/units，未全量推进 `sync_server`（远端 archive/config 与 HEAD 分叉）。
+
 ## 5. 当前起手点（Stage 3 解阻）
 
 Stage 0 已完成（见 `data/_replay/node2_sector_tier_census_120d.json`），不再重复跑历史普查。当前直接起手点是 §4.1 的三步：

@@ -1,0 +1,12 @@
+[Unit]
+Description=DSA TDX PIT snapshot timer (weekdays 13:15 CST)
+
+[Timer]
+# Before the 13:30 market snapshot and before the existing 13:20 GOT run.
+# No Persistent: a missed PIT snapshot must not be backfilled with stale TDX files.
+OnCalendar=Mon..Fri 13:15
+AccuracySec=1s
+Unit=dsa-pit-tdx.service
+
+[Install]
+WantedBy=timers.target

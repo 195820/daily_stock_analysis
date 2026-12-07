@@ -160,6 +160,12 @@ def test_build_window_fresh_wins_and_backfills_listed_days(tmp_path: Path):
     assert "2026-12-10" not in set(window["trade_date"])
 
 
+def test_defensive_supply_loads_without_got_package_import():
+    supply = module._load_defensive_supply()
+    assert hasattr(supply, "build_supply_for_date")
+    assert hasattr(supply, "load_board_members")
+
+
 def test_got_env_sets_explicit_shadow_and_semantic_flags():
     env = module._got_env("2026-12-08", semantic_verify=True)
     assert env["GOT_NODE6_CORE"] == "v5_defensive"

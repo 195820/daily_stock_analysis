@@ -95,6 +95,43 @@ journalctl -u dsa-got.service -n 30 --no-pager
 - 15:30 前手动跑也能跑，只是归档标 `bar_complete=false`，被 P6 兑现追踪当盘中快照分组；要干净归档就收盘后跑。
 - 旧方案的 `main.py --schedule` 跑的是「选股 + 常规分析」链，**不含 GOT**，与本次目标不符，已下线。
 
+## 定时任务：Stage 3 fresh data（2026-12-07 上线）
+
+Stage 3 不新增每日 `main.py --got` 定时；现有 `dsa-got.timer`（工作日 13:20）保持不动，避免重复归档/通知。
+新增两个纯数据 timer：
+
+| 文件 | 作用 |
+|---|---|
+| `deploy/systemd/dsa-pit-tdx.service` | `Type=oneshot`，`ExecStart=/opt/dsa/venv/bin/python scripts/archive_pit_tdx_snapshot.py --refresh`；按日归档 `block_gn.dat` 等 10 个 TDX 原始文件 + 派生成分表 |
+| `deploy/systemd/dsa-pit-tdx.timer` | `OnCalendar=Mon..Fri 13:15`，`AccuracySec=1s`，**不设 Persistent**（错过不补 stale 快照） |
+| `deploy/systemd/dsa-intraday-1330.service` | `Type=oneshot`，`ExecStart=/opt/dsa/venv/bin/python scripts/collect_intraday_1330_snapshot.py --build-supply`；写 fresh 13:30 快照 + 75 日 supply |
+| `deploy/systemd/dsa-intraday-1330.timer` | `OnCalendar=Mon..Fri 13:30`，`AccuracySec=1s`，**不设 Persistent**（收盘后不得补 13:30 样本） |
+
+```bash
+install -m 644 deploy/systemd/dsa-pit-tdx.{service,timer} \
+  deploy/systemd/dsa-intraday-1330.{service,timer} /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now dsa-pit-tdx.timer dsa-intraday-1330.timer
+systemctl list-timers dsa-pit-tdx.timer dsa-intraday-1330.timer
+```
+
+前置：
+
+- `/opt/dsa/data/_replay/board_ohlcv_cache.json` 供 TDX 成分构建使用；
+- `/opt/dsa/data/_replay/v7_panel.parquet` 是压缩后的 75 日 warm-up 面板（fresh 行覆盖 bootstrap；不是前瞻证据）；
+- 服务器 venv 需 `pyarrow`（2026-12-07 已装 26.0.1）；
+- 当日 PIT 成分由 13:15 timer 生成；13:30 collector 默认只读 `data/pit/tdx/YYYY-MM-DD/tdx_board_constituents.json`，不回退静态表。
+
+首日 GOT 影子联调仍是**手工一次性**：
+
+```bash
+cd /opt/dsa/code && sudo -u dsa /opt/dsa/venv/bin/python \
+  scripts/collect_intraday_1330_snapshot.py --skip-fetch --build-supply \
+  --run-got --semantic-verify --verify-flow
+```
+
+`--run-got` 默认关闭，且要求当日 fresh 快照；不要把它加进每日 timer，避免与 13:20 生产 GOT 重复归档/通知。
+
 ## 定时任务：dsa-news-collect.timer（新闻快照，零 LLM）
 
 Node 4 的滚动源保留窗口只有数小时（**CLS 电报 1–3h**、华尔街见闻/东财/NewsNow 数小时、新浪 21h 归档）。
