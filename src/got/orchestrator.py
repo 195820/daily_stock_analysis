@@ -203,7 +203,9 @@ class GOTOrchestrator:
 
         # Step 2: 并行执行两路
         tech_path_task = self._run_tech_path(holdings_ctx)
-        data_path_task = self._run_data_path(bar_complete, as_of=target_date)
+        data_path_task = self._run_data_path(
+            bar_complete, as_of=target_date, holdings_ctx=holdings_ctx,
+        )
 
         tech_result, data_result = await asyncio.gather(
             tech_path_task,
@@ -222,10 +224,46 @@ class GOTOrchestrator:
         market_ctx, sector_ctx, capital_ctx = tech_result
         news_ctx, sentiment_ctx = data_result
 
+        # Step 2.15（Node 4 v2.0）：资金异动板块 → 台账历史证据回拉（Node 2/3 后、
+        # Node 6 前）。只写 NewsContext.board_ledger_evidence 供数旁路，fail-open。
+        from src.got.catalyst_config import GOT_NODE4_V2_ENABLED
+        if GOT_NODE4_V2_ENABLED and not self.use_mock:
+            try:
+                from src.got.node4.pull import pull_for_capital_anomalies
+
+                pull_summary = await asyncio.to_thread(
+                    pull_for_capital_anomalies,
+                    news_ctx,
+                    capital_ctx,
+                    target_date,
+                )
+                logger.info(
+                    "[GOT] Node4 Pull: boards=%s evidence=%s status=%s",
+                    pull_summary.get("boards"),
+                    pull_summary.get("evidence_rows"),
+                    pull_summary.get("status"),
+                )
+            except Exception as exc:  # noqa: BLE001 — 旁路供数，失败不阻断
+                logger.warning("[GOT] Node4 Pull 失败（已忽略）: %s", exc)
+
         # Step 2.2（Phase 1）：Node 4 AI 新闻→K=30 板块归属（Node 2 后、Node 6/A6 前）
         # 默认关；供数旁路，失败 fail-open。证据只写 NewsContext，不改任何决策字段。
-        from src.got.catalyst_config import GOT_BOARD_NEWS_ATTRIBUTION
-        if GOT_BOARD_NEWS_ATTRIBUTION and not self.use_mock:
+        from src.got.catalyst_config import GOT_BOARD_NEWS_ATTRIBUTION, GOT_NODE4_V2_ENABLED
+        v2_evidence = (
+            getattr(news_ctx, "board_news_evidence", None)
+            if GOT_NODE4_V2_ENABLED else None
+        )
+        if not isinstance(v2_evidence, dict):
+            v2_evidence = {}
+        skip_v2_evidence = bool(v2_evidence)
+        if GOT_BOARD_NEWS_ATTRIBUTION and not self.use_mock and skip_v2_evidence:
+            logger.info(
+                "[GOT] 板块新闻归属: Node 4 v2 已产出 board_news_evidence"
+                "（boards=%d, rows=%d），跳过 legacy 归属（零 LLM）",
+                len(v2_evidence),
+                sum(len(rows or []) for rows in v2_evidence.values()),
+            )
+        elif GOT_BOARD_NEWS_ATTRIBUTION and not self.use_mock:
             try:
                 from src.got.archive import BOARD_NEWS_ATTRIBUTION_ARTIFACT
                 from src.got.catalyst_config import (
@@ -630,12 +668,25 @@ class GOTOrchestrator:
 
         return market_ctx, sector_ctx, capital_ctx
 
-    async def _run_data_path(self, bar_complete: bool = True, as_of: Optional[date] = None) -> tuple:
-        """独立数据路：并行（消息面 ‖ 情绪面）"""
+    async def _run_data_path(
+        self,
+        bar_complete: bool = True,
+        as_of: Optional[date] = None,
+        holdings_ctx=None,
+    ) -> tuple:
+        """独立数据路：并行（消息面 ‖ 情绪面）
+
+        Args:
+            holdings_ctx: H1 持仓上下文（Node 4 利空精准路由用；None=无持仓）。
+        """
         logger.info("[GOT] 独立数据路：开始（并行）")
 
         news_ctx, sentiment_ctx = await asyncio.gather(
-            self.news_node.run(bar_complete=bar_complete, as_of=as_of),
+            self.news_node.run(
+                bar_complete=bar_complete,
+                as_of=as_of,
+                holdings_context=holdings_ctx,
+            ),
             self.sentiment_node.run(),
         )
 

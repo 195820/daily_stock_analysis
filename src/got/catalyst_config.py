@@ -23,6 +23,23 @@ def _bounded_int(name: str, value: int, low: int, high: int) -> int:
     return value
 
 
+def _bounded_float(name: str, value: float, low: float, high: float) -> float:
+    """环境变量浮点钳制：越界钳到 [low, high] 并 warning（与 _bounded_int 同风格）。"""
+    if value < low or value > high:
+        clamped = max(low, min(high, value))
+        logger.warning("[config] %s=%s 越界 [%s, %s]，钳制为 %s", name, value, low, high, clamped)
+        return clamped
+    return value
+
+
+def _env_bool(name: str, default: bool = True) -> bool:
+    """布尔环境变量：1/true/on/yes（大小写不敏感）为真，缺省取 default。"""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "on", "yes")
+
+
 # =============================================================================
 # 全球→A股映射表 v1.2
 # =============================================================================
@@ -430,6 +447,69 @@ INDUSTRY_RECALL_KEYWORDS = {
         "自主可控", "产业链", "供应链",
     ],
 }
+
+# =============================================================================
+# Node 4 v2.0（2026-12-08）：四桶抽取 + 314 板块台账 + 负面告警 + 公告/商品异步源
+# =============================================================================
+# 总开关：=0 一键回滚到 v1 单段抽取路径（逐字节同改造前，零新持久化副作用）。
+GOT_NODE4_V2_ENABLED = _env_bool("GOT_NODE4_V2_ENABLED", True)
+# 台账保留窗口（自然日）：query_board_ledger / ledger_total_items 的缺省 lookback 上限。
+GOT_NODE4_LEDGER_DAYS = _bounded_int(
+    "GOT_NODE4_LEDGER_DAYS", int(os.environ.get("GOT_NODE4_LEDGER_DAYS", "30")), 7, 90,
+)
+# 发酵簇回看窗口 / 最小提及次数（跨日重复才算发酵）。
+GOT_NODE4_FERMENT_LOOKBACK_DAYS = _bounded_int(
+    "GOT_NODE4_FERMENT_LOOKBACK_DAYS",
+    int(os.environ.get("GOT_NODE4_FERMENT_LOOKBACK_DAYS", "14")), 7, 30,
+)
+GOT_NODE4_FERMENT_MIN_MENTIONS = _bounded_int(
+    "GOT_NODE4_FERMENT_MIN_MENTIONS",
+    int(os.environ.get("GOT_NODE4_FERMENT_MIN_MENTIONS", "3")), 2, 10,
+)
+# 桶抽取输入条数上限（FrugalGPT cascade：进 prompt 的条目越多噪声越大，成本线性上升）。
+GOT_NODE4_BUCKET_ITEM_CAP = _bounded_int(
+    "GOT_NODE4_BUCKET_ITEM_CAP", int(os.environ.get("GOT_NODE4_BUCKET_ITEM_CAP", "60")), 20, 120,
+)
+GOT_NODE4_BUCKET_MAX_TOKENS = _bounded_int(
+    "GOT_NODE4_BUCKET_MAX_TOKENS",
+    int(os.environ.get("GOT_NODE4_BUCKET_MAX_TOKENS", "1600")), 800, 3000,
+)
+# 负面告警置信度闸（低于阈值只进台账，不推送）。
+GOT_NODE4_NEGATIVE_MIN_CONFIDENCE = _bounded_float(
+    "GOT_NODE4_NEGATIVE_MIN_CONFIDENCE",
+    float(os.environ.get("GOT_NODE4_NEGATIVE_MIN_CONFIDENCE", "0.70")), 0.5, 0.95,
+)
+# 板块龙头抽取：Top N 与单只权重上限（防止龙一吃掉整个板块预算）。
+GOT_NODE4_LEADER_TOP_N = _bounded_int(
+    "GOT_NODE4_LEADER_TOP_N", int(os.environ.get("GOT_NODE4_LEADER_TOP_N", "3")), 1, 10,
+)
+GOT_NODE4_LEADER_WEIGHT_PCT = _bounded_float(
+    "GOT_NODE4_LEADER_WEIGHT_PCT",
+    float(os.environ.get("GOT_NODE4_LEADER_WEIGHT_PCT", "0.10")), 0.02, 0.30,
+)
+# 发酵簇最小成分股数（少于该值视为个股噪声，不成簇）。
+GOT_NODE4_CLUSTER_MIN_STOCKS = _bounded_int(
+    "GOT_NODE4_CLUSTER_MIN_STOCKS",
+    int(os.environ.get("GOT_NODE4_CLUSTER_MIN_STOCKS", "3")), 2, 10,
+)
+# 异步信息源（缺省开；失败 fail-open，仅记 feed_status=degraded）。
+GOT_NODE4_ANNOUNCEMENTS_ENABLED = _env_bool("GOT_NODE4_ANNOUNCEMENTS_ENABLED", True)
+GOT_NODE4_COMMODITY_ENABLED = _env_bool("GOT_NODE4_COMMODITY_ENABLED", True)
+# 商品周涨跌幅触发阈值（%）：只把 ≥阈值的品种映射成供给冲击事件。
+GOT_NODE4_COMMODITY_THRESHOLD_PCT = _bounded_float(
+    "GOT_NODE4_COMMODITY_THRESHOLD_PCT",
+    float(os.environ.get("GOT_NODE4_COMMODITY_THRESHOLD_PCT", "3.0")), 0.5, 10.0,
+)
+GOT_NODE4_COMMODITY_HISTORY_PATH = os.environ.get(
+    "GOT_NODE4_COMMODITY_HISTORY_PATH", "data/got_node4/commodity_history.json",
+)
+# 主动拉取（资金异动板块 → 台账历史证据）回看窗口与板块数上限。
+GOT_NODE4_PULL_LOOKBACK_DAYS = _bounded_int(
+    "GOT_NODE4_PULL_LOOKBACK_DAYS", int(os.environ.get("GOT_NODE4_PULL_LOOKBACK_DAYS", "14")), 7, 30,
+)
+GOT_NODE4_PULL_MAX_BOARDS = _bounded_int(
+    "GOT_NODE4_PULL_MAX_BOARDS", int(os.environ.get("GOT_NODE4_PULL_MAX_BOARDS", "10")), 1, 30,
+)
 
 # =============================================================================
 # Phase 6-1: 盘中 0→1 确认闸门（docs/got/plans/Phase6-1_盘中闸门影子期实施稿_20261015.md）

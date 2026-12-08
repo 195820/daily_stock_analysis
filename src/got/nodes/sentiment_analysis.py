@@ -191,7 +191,7 @@ class SentimentAnalysisNode:
             hot_stocks, breadth_data, search_data, nga_data,
             dispersion_info=dispersion_info,
         )
-        hot_topics: List[str] = []
+        hot_topics = await self._fetch_migrated_hot_topics()
 
         # 情绪评分 → 恐贪指数（0=极度恐惧, 1=极度贪婪）
         fear_greed = (sentiment_score + 1) / 2  # [-1,1] → [0,1]
@@ -245,6 +245,56 @@ class SentimentAnalysisNode:
             persistence_regime,
         )
         return result
+
+    # =================================================================
+    # v2.0：热榜话题迁移（同花顺话题 + NewsNow 跨平台热榜）
+    # =================================================================
+
+    async def _fetch_migrated_hot_topics(self) -> List[str]:
+        """抓取迁移后的热榜话题（title 去重、保序、封顶 20、fail-open）。
+
+        仅 ``GOT_NODE4_V2_ENABLED`` 时启用；两源并发（各自在线程池），
+        任一源失败不影响另一源。Node 6 A6 仍可在其后覆盖/回填。
+        """
+        try:
+            from src.got.catalyst_config import GOT_NODE4_V2_ENABLED
+
+            if not GOT_NODE4_V2_ENABLED:
+                return []
+
+            async def _fetch_ths() -> List[Dict[str, Any]]:
+                from src.services.ths_hot_list import fetch_hot_topics
+
+                return await asyncio.to_thread(fetch_hot_topics)
+
+            async def _fetch_newsnow() -> List[Dict[str, Any]]:
+                from src.got.news_feeds import fetch_newsnow_hot
+
+                return await asyncio.to_thread(fetch_newsnow_hot)
+
+            results = await asyncio.gather(
+                _fetch_ths(), _fetch_newsnow(), return_exceptions=True,
+            )
+            topics: List[str] = []
+            seen: set[str] = set()
+            for result in results:
+                if isinstance(result, Exception) or not result:
+                    continue
+                for item in result:
+                    if isinstance(item, dict):
+                        title = str(item.get("title") or "").strip()
+                    else:
+                        title = str(item or "").strip()
+                    if not title or title in seen:
+                        continue
+                    seen.add(title)
+                    topics.append(title)
+                    if len(topics) >= 20:
+                        return topics
+            return topics
+        except Exception as exc:  # noqa: BLE001 — 旁路供数，失败不阻断
+            logger.warning("[Node 5] 热榜话题抓取失败（fail-open）: %s", exc)
+            return []
 
     # =================================================================
     # Step 1: 并发数据采集

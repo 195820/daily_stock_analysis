@@ -8,7 +8,7 @@ GOT 节点输入输出 Pydantic Schema
 """
 
 from datetime import date, datetime
-from typing import Any, Optional
+from typing import Any, Optional, Union
 from pydantic import BaseModel, Field
 
 # B2 词表同源：CONTROLLED_FAMILIES 从单一权威源导入
@@ -62,6 +62,35 @@ class DataQuality(BaseModel):
     sector_vetoed_count: Optional[int] = Field(
         default=None,
         description="vetoed 中因板块失效被否决的候选数",
+    )
+    # ── Node 4 v2.0 观测字段（2026-12-08，全部 optional：旧构造点/归档回读不受影响）──
+    llm_truncation_rate: Optional[float] = Field(
+        default=None, ge=0.0, le=1.0,
+        description="桶抽取 LLM 输出截断率（truncated 调用数 / 总调用数）",
+    )
+    board_hallucination_rate: Optional[float] = Field(
+        default=None, ge=0.0, le=1.0,
+        description="板块幻觉率（白名单外 board 引用 / 全部 board 引用）",
+    )
+    evidence_dropped: Optional[int] = Field(
+        default=None, ge=0,
+        description="因证据 ID 不在输入集合而被丢弃的引用数",
+    )
+    bucket_counts: Optional[dict[str, int]] = Field(
+        default=None,
+        description="四桶事件计数 {macro_policy, supply_shock, earnings_breakthrough, negative_risk}",
+    )
+    negative_alerts_by_scope: Optional[dict[str, int]] = Field(
+        default=None,
+        description="负面告警按作用域计数 {holding, watchlist, market}",
+    )
+    ledger_total_items_30d: Optional[int] = Field(
+        default=None, ge=0,
+        description="板块台账近 30 日条目总数（覆盖度观测）",
+    )
+    feed_status: Optional[Union[str, dict[str, str]]] = Field(
+        default=None,
+        description="公告/商品异步信息源状态（ok / disabled / degraded:原因，或按源拆分的 dict）",
     )
 
 
@@ -667,8 +696,9 @@ class NewsEvent(BaseModel):
     source_url: Optional[str] = Field(default=None, description="新闻出处链接（采集层透传）")
     evidence_tier: Optional[str] = Field(default=None, description="证据档：confirmed/reported/rumor")
     # 埋伏通道专用（2026-10-22 架构修正，方案 local://node4-ambush-events-plan.md）：
-    # 不新增 confidence —— 刻意避开与 CalendarEvent.confidence 同语义，防下游把
+    # 该通道不使用 confidence —— 刻意避开与 CalendarEvent.confidence 同语义，防下游把
     # 「排序权重」误当「概率/准入闸」混用（Ordinal Gates 文献：LLM 自报置信度只适合排序）。
+    # 注：Node 4 v2.0 新增的 NewsEvent.confidence 仅为抽取自报值（排序/留痕），同样不作准入闸。
     catalyst_weight: float = Field(
         default=0.0, ge=0.0, le=1.0,
         description="伏通道专用权重（非概率）：impact_level×sentiment 映射，供 ambush 准入与 B 公式",
@@ -676,6 +706,31 @@ class NewsEvent(BaseModel):
     catalyst_onset_days: Optional[int] = Field(
         default=None,
         description="LLM 估计的事件生效滞后期（交易日）；None=未知，按中位默认",
+    )
+    # ── Node 4 v2.0 字段（2026-12-08，全部 optional：旧归档/构造点不受影响）──
+    board_codes: list[str] = Field(
+        default_factory=list,
+        description="314 板块白名单内的 board_code 列表（桶抽取接地后回填）",
+    )
+    event_bucket: Optional[str] = Field(
+        default=None,
+        description="事件桶：macro_policy / supply_shock / earnings_breakthrough / negative_risk",
+    )
+    novelty: Optional[str] = Field(
+        default=None,
+        description="新颖度：new / followup / stale（跨日台账比对）",
+    )
+    ferment_days: Optional[int] = Field(
+        default=None,
+        description="发酵天数（首次出现至今的交易日跨度；None=未知）",
+    )
+    confidence: Optional[float] = Field(
+        default=None, ge=0.0, le=1.0,
+        description="v2 抽取自报置信度（仅排序/留痕，不作准入闸）",
+    )
+    evidence_ids: list[str] = Field(
+        default_factory=list,
+        description="支撑该事件的输入条目 ID（必须是 prompt 输入集合的子集）",
     )
 
 
@@ -686,6 +741,10 @@ class CatalystEvent(BaseModel):
     event_type: str = Field(..., description="earnings / lockup / macro / narrative / global")
     title: str = Field(..., description="事件描述")
     sector: str = Field(..., description="映射到的 A 股板块名")
+    board_code: Optional[str] = Field(
+        default=None,
+        description="314 板块白名单内的 board_code（v2 新增；None=未接地/旧归档）",
+    )
     impact_level: int = Field(default=1, ge=1, le=3, description="1=★ 2=★★ 3=★★★")
     direction: str = Field(default="positive", description="价格方向：positive / negative / binary（二元事件）。与 category_tag（事件类型 drift/fade/binary）正交，不得填 drift/fade")
     confidence: float = Field(default=1.0, ge=0.0, le=1.0, description="< 0.7 不入评分")
@@ -733,8 +792,10 @@ class NewsContext(BaseModel):
         default_factory=dict,
         description="板块证据：{board_code: [{cluster_id, title, direction, impact, confidence, "
                     "relevance, match_method, match_confidence, reviewed}]}。"
-                    "只在 GOT_BOARD_NEWS_ATTRIBUTION=1 时由 news_attribution 填充；"
-                    "A6 仅在 GOT_A6_BOARD_NEWS=1 时读取",
+                    "GOT_NODE4_V2_ENABLED=1 时由 node4.v2 pipeline 从 board_events/"
+                    "negative_alerts 投影填充（relevance 为数值置信度，"
+                    "match_method='node4_v2'）；否则在 GOT_BOARD_NEWS_ATTRIBUTION=1 时由 "
+                    "news_attribution 填充。A6 仅在 GOT_A6_BOARD_NEWS=1 时读取",
     )
     board_attribution_coverage: Optional[dict] = Field(
         default=None,
@@ -743,6 +804,31 @@ class NewsContext(BaseModel):
     attribution_trace: Optional[dict] = Field(
         default=None,
         description="归属 trace（cluster/shard/llm_calls/prompt_hash/unread_clusters/day_void）",
+    )
+    # ── Node 4 v2.0（2026-12-08，全部默认空：旧归档回读/旧构造点不受影响）──
+    board_events: dict[str, list[dict]] = Field(
+        default_factory=dict,
+        description="板块事件：{board_code: [bucket event dict]}，来自四桶抽取 + 台账接地",
+    )
+    negative_alerts: list[dict] = Field(
+        default_factory=list,
+        description="负面风险告警（持仓/自选/市场三作用域；过了置信度闸后才在此）",
+    )
+    fermenting_clusters: list[dict] = Field(
+        default_factory=list,
+        description="跨日发酵簇（台账 mention_count 聚合，≥min_mentions 且跨日）",
+    )
+    macro_events: list[dict] = Field(
+        default_factory=list,
+        description="宏观/政策桶事件（无板块归属，供 regime 与日历消费）",
+    )
+    board_ledger_evidence: dict[str, list[dict]] = Field(
+        default_factory=dict,
+        description="台账证据：{board_code: [ledger row dict]}（近 N 日历史提及）",
+    )
+    node4_v2_meta: Optional[dict] = Field(
+        default=None,
+        description="v2 运行元数据（桶计数/截断率/幻觉率/feed_status/台账覆盖度等）",
     )
 
 

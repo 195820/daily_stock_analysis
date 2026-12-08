@@ -215,12 +215,18 @@ class NewsAnalysisNode:
         self.use_mock = use_mock
         self.got_runtime = got_runtime
 
-    async def run(self, bar_complete: bool = True, as_of: Optional[date] = None) -> NewsContext:
+    async def run(
+        self,
+        bar_complete: bool = True,
+        as_of: Optional[date] = None,
+        holdings_context: Any = None,
+    ) -> NewsContext:
         """执行消息面分析
 
         Args:
             bar_complete: 数据完整性标记（True=收盘后数据, False=盘中快照）
             as_of: 业务日（回放/补跑必须与归档/Phase 2 同源）；缺省=当日
+            holdings_context: 全账户持仓上下文（v2 负面告警作用域判定；旧链路忽略）
         """
         business_date = as_of or date.today()
         self._as_of = business_date
@@ -236,6 +242,12 @@ class NewsAnalysisNode:
             initialize_builtin_sources()
         except Exception as e:
             logger.warning("[Node 4] Intelligence 初始化失败（降级跳过）: %s", e)
+
+        # Node 4 v2.0 三态开关：打开时走事实源主链路，关闭时逐字保留旧链路。
+        from src.got.catalyst_config import GOT_NODE4_V2_ENABLED
+        if GOT_NODE4_V2_ENABLED:
+            from src.got.node4.pipeline import run_v2
+            return await run_v2(self, bar_complete, business_date, holdings_context)
 
         # Step 1: 并发采集新闻
         raw_news, raw_pool, data_quality = await self._fetch_news()
@@ -1039,77 +1051,15 @@ class NewsAnalysisNode:
 
     @staticmethod
     def _extract_json(text: str) -> Optional[Dict]:
-        """从 LLM 输出中提取 JSON（兼容 markdown 代码块）。"""
-        if not text:
-            return None
-        # 去除 markdown 代码块标记
-        cleaned = re.sub(r"```(?:json)?\s*", "", text)
-        cleaned = cleaned.strip()
-        try:
-            return json.loads(cleaned)
-        except json.JSONDecodeError:
-            # 尝试提取第一个 { ... } 块
-            match = re.search(r"\{.*\}", cleaned, re.DOTALL)
-            if match:
-                try:
-                    return json.loads(match.group())
-                except json.JSONDecodeError:
-                    pass
-            # 处理截断 JSON：补齐未闭合的括号
-            repaired = NewsAnalysisNode._repair_truncated_json(cleaned)
-            if repaired:
-                return repaired
-        return None
+        """从 LLM 输出中提取 JSON（实现见 node4.llm_json，全仓唯一口径）。"""
+        from src.got.node4.llm_json import extract_json
+        return extract_json(text)
 
     @staticmethod
     def _repair_truncated_json(text: str) -> Optional[Dict]:
-        """尝试修复被 max_tokens 截断的 JSON（补齐未闭合括号）。"""
-        if not text or "{" not in text:
-            return None
-
-        # 从第一个 { 开始
-        start = text.index("{")
-        truncated = text[start:]
-
-        # 移除尾部不完整的键值对（以逗号或不完整字符串结尾）
-        truncated = re.sub(r',\s*"[^"]*"?$', "", truncated)
-        truncated = re.sub(r',\s*\}$', "}", truncated)
-
-        # 统计未闭合的括号，从后往前补
-        stack = []
-        in_string = False
-        escape_next = False
-        for ch in truncated:
-            if escape_next:
-                escape_next = False
-                continue
-            if ch == "\\":
-                escape_next = True
-                continue
-            if ch == '"':
-                in_string = not in_string
-                continue
-            if in_string:
-                continue
-            if ch in ("{", "["):
-                stack.append(ch)
-            elif ch == "}" and stack and stack[-1] == "{":
-                stack.pop()
-            elif ch == "]" and stack and stack[-1] == "[":
-                stack.pop()
-
-        # 如果在字符串中截断，先关闭字符串
-        if in_string:
-            truncated += '"'
-
-        # 补齐括号
-        for opener in reversed(stack):
-            truncated += "}" if opener == "{" else "]"
-
-        try:
-            return json.loads(truncated)
-        except json.JSONDecodeError:
-            return None
+        """尝试修复被 max_tokens 截断的 JSON（实现见 node4.llm_json）。"""
+        from src.got.node4.llm_json import repair_truncated_json
+        return repair_truncated_json(text)
 
     # 埋伏通道催化剂权重映射（2026-10-22）：impact_level 为基数，负面事件减半。
     # 非概率：仅用于 ambush 准入过滤与 B 公式排序（替代 CalendarEvent.confidence 语义）。

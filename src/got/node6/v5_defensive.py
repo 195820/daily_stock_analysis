@@ -296,6 +296,32 @@ def _negative_reasons(
         if direction == "negative" and confidence >= threshold:
             title = str(row.get("title") or row.get("summary") or "").strip()
             reasons.append(f"negative_catalyst:{title or sector_code}")
+    # v2.0 负面告警（sector_wide / leader_spillover 才跨板块生效；
+    # holding_direct 只打个股、suppressed_to_ledger 已降级，均不进板块理由）
+    alerts = getattr(news, "negative_alerts", None) or []
+    for alert in alerts:
+        if not isinstance(alert, Mapping):
+            continue
+        scope = str(alert.get("alert_scope") or "")
+        if scope not in {"sector_wide", "leader_spillover"}:
+            continue
+        confidence = _num(alert.get("confidence")) or 0.0
+        if confidence < threshold:
+            continue
+        codes = [str(alert.get("board_code") or "")]
+        codes.extend(str(code or "") for code in (alert.get("board_codes") or ()))
+        matched = sector_code in {code for code in codes if code}
+        if not matched:
+            board_name = alert.get("board_name")
+            names = [str(board_name)] if board_name else []
+            matched = _names_match_board(names, sector_code, identity)
+        if not matched:
+            continue
+        event_type = str(alert.get("event_type") or "negative")
+        alert_id = str(alert.get("alert_id") or "").strip()
+        reason = f"negative_alert:{event_type}:{alert_id or sector_code}"
+        if reason not in reasons:
+            reasons.append(reason)
     return reasons
 
 
@@ -323,6 +349,30 @@ def _positive_wake(
         impact = _num(row.get("impact", 1)) or 1.0
         if direction == "positive" and confidence >= min_conf and impact >= min_impact:
             details.append(str(row.get("title") or row.get("summary") or "positive_event"))
+    # v2.0 板块事件（bucket events）：置信度→impact 映射（≥0.8→3 / ≥0.7→2 / 其余 1）
+    board_events = getattr(news, "board_events", None) or {}
+    if isinstance(board_events, Mapping):
+        for key, rows in board_events.items():
+            matched = str(key) == sector_code
+            if not matched and identity is not None:
+                match = identity.match(str(key))
+                matched = bool(match and match.code == sector_code)
+            if not matched:
+                continue
+            for row in rows or ():
+                if not isinstance(row, Mapping):
+                    continue
+                if str(row.get("direction") or "").lower() != "positive":
+                    continue
+                confidence = _num(row.get("confidence")) or 0.0
+                if confidence < min_conf:
+                    continue
+                impact = 3 if confidence >= 0.8 else 2 if confidence >= 0.7 else 1
+                if impact < min_impact:
+                    continue
+                details.append(
+                    str(row.get("title") or row.get("summary") or "positive_event")
+                )
     return bool(details), details
 
 

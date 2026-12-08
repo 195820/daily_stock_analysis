@@ -61,6 +61,7 @@ class TestPartialFailureStatus(unittest.IsolatedAsyncioTestCase):
              patch.object(node, "_rescue_low_events", AsyncMock(return_value=[])), \
              patch.object(node, "_write_attention_shadow"), \
              patch("src.got.catalyst_calendar.CatalystCalendarBuilder", return_value=builder), \
+             patch("src.got.catalyst_config.GOT_NODE4_V2_ENABLED", False), \
              patch("src.got.intelligence_service.initialize_builtin_sources", return_value=0):
             return await node.run()
 

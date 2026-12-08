@@ -3,6 +3,69 @@
 
 ---
 
+## 2026-12-08 Node 4 v2.0 事实催化与潜伏事件供数引擎：代码落地，10 归档日 / 5 新鲜日验收待执行
+
+**性质**：本地代码落地 + 定向回归；**运行期验收尚未开始**（需真实 LLM 与新鲜交易日，本轮按
+`.env` API key 边界不触网）。实现依据：仓库根 `got_node_4_v2_0.md` 修正稿 v1.1。
+
+- **已落地**：`src/got/node4/` 十个模块——`vocabulary.py`（Node 2 `Ind-1+Con-A2` 314 词表，
+  108 叶行业 + 206 概念，排除 21 父级 + 4 风格）、`lexicon.py`、`llm_json.py`、`buckets.py`
+  （四桶独立配额 + 314 白名单 + `evidence_ids` 闭包 + 截断修复/统计）、`ledger.py`
+  （`node4_board_ledger` 30 天台账、100% 挂载含 unmapped、`fermenting_cluster`、`query_board_ledger`）、
+  `negative.py`（四档 `alert_scope`）、`announcements.py`（东财公告零 LLM 直聚 314 板）、
+  `commodity.py`（同花顺期货 5 日复利涨跌 → `supply_shock`）、`pipeline.py`（v2 主链路 +
+  `node4_v2_trace.json`）、`pull.py`（Node 3 资金异动板块 → 台账历史证据回拉）。
+- **契约**：`NewsContext` 新增 `board_events / negative_alerts / fermenting_clusters /
+  macro_events / board_ledger_evidence / node4_v2_meta`；`DataQuality` 新增
+  `llm_truncation_rate / board_hallucination_rate / evidence_dropped / bucket_counts /
+  negative_alerts_by_scope / ledger_total_items_30d / feed_status`；`NewsEvent` 新增
+  `board_codes / event_bucket / novelty / ferment_days / confidence / evidence_ids`。
+- **开关/回滚**：`GOT_NODE4_V2_ENABLED=1` 缺省走 v2；`=0` 回到旧单段抽取（逐字保留）。
+  四桶输入上限/`max_tokens`、台账 30 日、发酵 14 日/3 次、负面 0.70 闸、龙头 Top3/10%、
+  集群 3 只、公告/商品源、商品 3% 阈值、Pull 14 日/10 板均有独立 env（见 `.env.example`
+  Node 4 v2.0 段）。**无新增 `*_SHADOW`**。
+- **去噪与排序**：v2 粗筛池剥离 NewsNow/NGA/同花顺热榜；NGA 原已在 Node 5，
+  NewsNow/THS 话题由 Node 5 `_fetch_migrated_hot_topics()` 承接；删除
+  `source_count>=3 ×1.5` 加成，新增 `novelty`（first_seen/recurring）与 `ferment_days`。
+- **Push/Pull 接线**：Push 1 `negative_alerts`（A 持仓直连 / B 板块级 / C 龙头外溢 /
+  拦截入账）；Push 2 `board_events`；Push 3 `fermenting_clusters`；Push 4 `macro_events`
+  + 既有 `catalyst_calendar`；Pull `query_board_ledger` → orchestrator Step 2.15 按 Node 3
+  `board_capital_state` 的 `probing/confirming/climax` 板块回拉，只写
+  `board_ledger_evidence`（confidence 封顶 0.6），不污染 `board_news_evidence`。Node 6
+  v5 防御中枢增量消费 `negative_alerts`（仅 `sector_wide/leader_spillover`）与
+  `board_events`（正/中性，confidence→impact 3/2/1）。v2 同时把 `board_events`/
+  `negative_alerts` 投影为既有 `board_news_evidence` 行（`relevance` 为数值置信度、
+  `match_method='node4_v2'`），orchestrator 在 v2 已产证据时跳过 legacy
+  `news_attribution`，避免 K=30 归属重复 LLM 花费；v2 无证据时回退 legacy。
+  `novelty` 固定 `first_seen`/`recurring`；Bucket 4 独立通道不设输出条数上限；
+  A 档 `holding_direct` 读持仓 + `STOCK_LIST` 自选股；台账先读 `node4_raw_news`
+  再以带 snippet 的 `raw_pool` 二次 UPSERT 补全文本。**Pull 的小池 LLM 逻辑证伪/佐证仍属
+  Node 6 裁决层**（§1.2 明确 Node 4 不做），本轮只交付可反查接口与证据缓存。
+- **已跑检查**：新增 8 个 Node 4 v2 测试文件 **127 passed**；相邻 Node 4/5/6 + catalyst +
+  archive + news 回归 **434 passed**（`GOT_AMBUSH_G4_FREEZE=0` 清环境；本机
+  `GOT_AMBUSH_G4_FREEZE=1` 会让 `test_node6_ambush_funnel` 的 G4 用例按冻结放行，
+  清变量即过）。既有测试分组复跑 **57 passed**（`test_node4_realization` 27 /
+  `test_storage` 19 / `test_got_runtime_consolidation` 11）。
+  **同批跑的两个既有隔离缺陷（非本次改动）**：① `test_node4_realization` 把
+  `DatabaseManager` 单例的 `get_session` 替换为 `MagicMock` 后未还原，后续
+  `test_got_runtime_consolidation` 的 `_load_unabsorbed_titles` 会拿到 mock session；
+  ② `test_storage` 两条会话消息同秒写入时 `get_conversation_messages` 仅按
+  `created_at` 排序，偶发顺序反转。二者都不涉及 Node 4 v2 生产代码。
+- **待过门禁（运行期，不得用本轮单测替代）**：
+  1. 连续 10 个归档日：`node4_v2_trace.json` 的 `llm_truncation_rate < 5%`、
+     `evidence_dropped` 对应闭包通过率 100%、`board_hallucination_rate` 仅白名单外引用、
+     `bucket_stats[*].output_items` 证明四桶均有输出；核对 `news.json` 零父级/风格板。
+  2. Phase 1 历史回放（含 2026-08 厄尔尼诺窗口）：`ledger_total_items_30d` 与原始新闻
+     可对账（100% 挂载含 unmapped）；`query_board_ledger` 反查延迟 <10ms；
+     非持仓小票单点利空 100% 进 `suppressed_to_ledger`。
+  3. 连续 5 个新鲜交易日：`feed_status.announcements/commodity = ok|empty`（非 failed），
+     结构化公告 `stock_code → board_code` 映射覆盖 100%，台账/公告/商品落盘无异常。
+  4. Node 6 v5 影子/生产读数：`negative_alerts` 的 `sector_wide/leader_spillover` 命中
+     板块否决/降权是否与人工复核一致；`board_events` 唤醒是否过门槛；Pull 证据是否
+     进入小池语义核验。未过门禁前不得把 v2 事件直接扩到评分/仓位新通道。
+- **观测入口**：`data/got_daily/YYYYMMDD/node4_v2_trace.json`（桶计数/截断/幻觉/证据丢弃/
+  台账/Pull 摘要）、`news.json` 的 v2 字段、`node4_board_ledger` 表。
+
 ## 2026-12-08 Node 3 v2.0 资金博弈观测引擎：代码落地，鲜数据 5 日验收待执行
 
 **性质**：本地代码落地 + 定向回归；**Phase 3 前瞻验收尚未开始**（需 ≥5 个 2026-12-08

@@ -1,0 +1,407 @@
+# -*- coding: utf-8 -*-
+"""Node 4 v2.0 板块台账测试（临时 SQLite，无网络/LLM）。
+
+覆盖：100% 挂载（含未挂载行）、多板扇出与 4 板封顶、跨日去重/mention 累加、
+窗口修剪、发酵簇门禁、查询返回形状、批量拉取与总量统计。
+"""
+
+import os
+import sys
+import tempfile
+import unittest
+from datetime import date, timedelta
+from unittest.mock import patch
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+
+from src.got.node4 import ledger
+from src.storage import DatabaseManager, Node4BoardLedgerRecord
+
+BOARD_CODES = {
+    "半导体": "881001",
+    "白酒": "881002",
+    "银行": "881003",
+    "券商": "881004",
+    "保险": "881005",
+}
+
+KEYWORDS = list(BOARD_CODES)
+
+
+class _Entry:
+    def __init__(self, code, name):
+        self.code = code
+        self.name = name
+        self.aliases = ()
+        self.board_type = "industry"
+
+
+class _FakeVocab:
+    """最小词汇表桩：by_code / by_name / resolve 与 BoardVocabulary 同形。"""
+
+    def __init__(self):
+        self.entries = [_Entry(code, name) for name, code in BOARD_CODES.items()]
+        self.by_code = {entry.code: entry for entry in self.entries}
+        self.by_name = {entry.name: entry for entry in self.entries}
+        self.stock_to_boards = {}
+        self.board_members = {}
+        self.status = "ok"
+
+    def resolve(self, ref):
+        text = str(ref or "").strip()
+        if text in self.by_code:
+            return self.by_code[text]
+        return self.by_name.get(text)
+
+    def validate(self, code, name=""):
+        return str(code or "") in self.by_code
+
+    def prompt_lines(self):
+        return []
+
+
+class Node4LedgerTest(unittest.TestCase):
+
+    def setUp(self):
+        DatabaseManager.reset_instance()
+        self._tmpdir = tempfile.TemporaryDirectory()
+        db_path = os.path.join(self._tmpdir.name, "ledger.db")
+        self.db = DatabaseManager(db_url=f"sqlite:///{db_path}")
+        self.vocab = _FakeVocab()
+        self.day = date(2026, 12, 8)
+
+        self._patches = [
+            patch.object(ledger, "extract_board_mentions", side_effect=self._fake_mentions),
+            patch.object(ledger, "classify_event_bucket", return_value="macro_policy"),
+            patch.object(ledger, "detect_direction", return_value="positive"),
+            patch.object(ledger, "_config_int", side_effect=self._config_int),
+        ]
+        for patcher in self._patches:
+            patcher.start()
+
+    def tearDown(self):
+        for patcher in self._patches:
+            patcher.stop()
+        DatabaseManager.reset_instance()
+        self._tmpdir.cleanup()
+
+    # ── 测试辅助 ──
+
+    def _fake_mentions(self, text, vocab, max_boards=4):
+        """按关键词顺序返回命中（返回全部，让 build 自己执行 4 板封顶）。"""
+        hits = []
+        for keyword in KEYWORDS:
+            code = BOARD_CODES[keyword]
+            if keyword in (text or "") and code in vocab.by_code:
+                hits.append((code, keyword))
+        return hits
+
+    def _config_int(self, name, default):
+        """固定台账窗口/发酵门禁，隔离运行环境变量。"""
+        overrides = {
+            "GOT_NODE4_LEDGER_DAYS": 30,
+            "GOT_NODE4_FERMENT_MIN_MENTIONS": 3,
+        }
+        return overrides.get(name, default)
+
+    def _mount(self, items, as_of=None, event_kind=None):
+        if event_kind:
+            return ledger.mount_events(
+                items, self.vocab, as_of or self.day, event_kind=event_kind
+            )
+        return ledger.mount_raw_news(items, self.vocab, as_of or self.day)
+
+    def _db_rows(self):
+        with self.db.get_session() as session:
+            rows = (
+                session.query(Node4BoardLedgerRecord)
+                .order_by(Node4BoardLedgerRecord.id)
+                .all()
+            )
+            return [
+                {
+                    "item_id": row.item_id,
+                    "event_kind": row.event_kind,
+                    "board_code": row.board_code,
+                    "board_name": row.board_name,
+                    "title": row.title,
+                    "summary": row.summary,
+                    "signal_bucket": row.signal_bucket,
+                    "direction": row.direction,
+                    "confidence": row.confidence,
+                    "trigger_terms": row.trigger_terms,
+                    "mention_count": row.mention_count,
+                    "first_seen_date": row.first_seen_date,
+                    "last_seen_date": row.last_seen_date,
+                }
+                for row in rows
+            ]
+
+    def _news(self, title, source="cls", **extra):
+        item = {"title": title, "source": source, "summary": ""}
+        item.update(extra)
+        return item
+
+    # ── item_id 与默认置信度 ──
+
+    def test_item_id_schemes_and_confidence(self):
+        raw = ledger.build_ledger_rows(
+            [self._news("半导体设备订单爆发")], self.vocab, self.day
+        )
+        self.assertEqual(len(raw), 1)
+        self.assertTrue(raw[0]["item_id"].startswith("news:cls:"))
+        self.assertEqual(len(raw[0]["item_id"]), len("news:cls:") + 12)
+        self.assertEqual(raw[0]["confidence"], 0.5)
+
+        announce = ledger.build_ledger_rows(
+            [{"art_code": "AN2026", "title": "年报预亏", "board_code": "881001"}],
+            self.vocab,
+            self.day,
+            event_kind="announcement",
+        )
+        self.assertEqual(announce[0]["item_id"], "ann:AN2026")
+        self.assertEqual(announce[0]["confidence"], 1.0)
+
+        commodity = ledger.build_ledger_rows(
+            [
+                {
+                    "code": "RB0",
+                    "title": "螺纹钢主力异动",
+                    "date": "2026-12-08",
+                    "board_code": "881003",
+                }
+            ],
+            self.vocab,
+            self.day,
+            event_kind="commodity",
+        )
+        self.assertEqual(commodity[0]["item_id"], "commodity:RB0:2026-12-08")
+        self.assertEqual(commodity[0]["confidence"], 0.7)
+
+    def test_announcement_art_code_from_evidence_ids(self):
+        rows = ledger.build_ledger_rows(
+            [
+                {
+                    "title": "股东减持计划",
+                    "evidence_ids": ["ann:A1B2C3"],
+                    "board_code": "881002",
+                }
+            ],
+            self.vocab,
+            self.day,
+            event_kind="announcement",
+        )
+        self.assertEqual(rows[0]["item_id"], "ann:A1B2C3")
+
+    # ── 100% 挂载 ──
+
+    def test_mounting_includes_unmapped_row(self):
+        stats = self._mount(
+            [
+                self._news("半导体设备订单爆发"),
+                self._news("今日晴转多云，适合出行", source="sina"),
+            ]
+        )
+        self.assertEqual(stats["rows"], 2)
+        self.assertEqual(stats["inserted"], 2)
+        self.assertEqual(stats["unmapped"], 1)
+
+        rows = self._db_rows()
+        self.assertEqual(len(rows), 2)
+        unmapped = [row for row in rows if row["board_code"] == ""]
+        self.assertEqual(len(unmapped), 1)
+        self.assertEqual(unmapped[0]["board_name"], "unmapped")
+
+    def test_multi_board_fanout_capped_at_four(self):
+        stats = self._mount([self._news("半导体 白酒 银行 券商 保险 全线联动")])
+        self.assertEqual(stats["inserted"], 4)
+        self.assertEqual(stats["unmapped"], 0)
+        codes = {row["board_code"] for row in self._db_rows()}
+        self.assertEqual(codes, {"881001", "881002", "881003", "881004"})
+
+    # ── 去重与 mention 累加 ──
+
+    def test_dedupe_and_mention_increment_across_days(self):
+        item = self._news("储能招标放量")
+        day1 = self.day - timedelta(days=1)
+
+        first = self._mount([item], as_of=day1)
+        self.assertEqual(first["inserted"], 1)
+        self.assertEqual(first["updated"], 0)
+
+        second = self._mount([item], as_of=self.day)
+        self.assertEqual(second["inserted"], 0)
+        self.assertEqual(second["updated"], 1)
+
+        third = self._mount([item], as_of=self.day)
+        self.assertEqual(third["updated"], 1)
+
+        rows = self._db_rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["mention_count"], 2)
+        self.assertEqual(rows[0]["first_seen_date"], day1)
+        self.assertEqual(rows[0]["last_seen_date"], self.day)
+
+    def test_prune_drops_rows_older_than_ledger_days(self):
+        old_day = self.day - timedelta(days=40)
+        self._mount([self._news("旧闻一条", source="sina")], as_of=old_day)
+        self.assertEqual(len(self._db_rows()), 1)
+
+        stats = self._mount([self._news("新闻一条", source="sina")], as_of=self.day)
+        self.assertEqual(stats["pruned"], 1)
+
+        rows = self._db_rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["title"], "新闻一条")
+
+    # ── 发酵簇 ──
+
+    def test_fermenting_cluster_requires_three_items_and_two_days(self):
+        day1 = self.day - timedelta(days=1)
+        day2 = self.day
+
+        # 881001：3 个不同条目，跨 2 天 → 发酵簇
+        self._mount(
+            [
+                self._news("半导体 扩产一"),
+                self._news("半导体 扩产二", source="sina"),
+            ],
+            as_of=day1,
+        )
+        self._mount(
+            [
+                self._news("半导体 扩产三"),
+                self._news("半导体 扩产一"),
+            ],
+            as_of=day2,
+        )
+        # 881002：2 个不同条目，跨 2 天 → 未达门禁
+        self._mount([self._news("白酒 动销一")], as_of=day1)
+        self._mount([self._news("白酒 动销二")], as_of=day2)
+
+        cluster = ledger.query_board_ledger("881001", 14, day2)
+        self.assertTrue(cluster["fermenting_cluster"])
+        self.assertEqual(cluster["ferment_days"], 2)
+
+        quiet = ledger.query_board_ledger("881002", 14, day2)
+        self.assertFalse(quiet["fermenting_cluster"])
+        self.assertEqual(quiet["ferment_days"], 2)
+
+        clusters = ledger.fermenting_clusters(day2, lookback_days=14, min_mentions=3)
+        self.assertEqual([item["board_code"] for item in clusters], ["881001"])
+        top = clusters[0]
+        self.assertEqual(top["mentions"], 3)
+        self.assertEqual(top["ferment_days"], 2)
+        self.assertEqual(len(top["titles"]), 3)
+        self.assertEqual(top["first_seen"], day1.isoformat())
+        self.assertEqual(top["last_seen"], day2.isoformat())
+
+    # ── 查询形状 ──
+
+    def test_query_result_shape(self):
+        self._mount(
+            [
+                self._news(
+                    "半导体 订单饱满",
+                    url="https://example.com/n1",
+                    time="2026-12-08 09:30",
+                )
+            ]
+        )
+        result = ledger.query_board_ledger("881001", 14, self.day)
+
+        for key in (
+            "board_code",
+            "lookback_days",
+            "items",
+            "count",
+            "fermenting_cluster",
+            "ferment_days",
+            "first_seen",
+            "last_seen",
+        ):
+            self.assertIn(key, result)
+        self.assertEqual(result["board_code"], "881001")
+        self.assertEqual(result["count"], 1)
+        self.assertEqual(result["first_seen"], self.day.isoformat())
+        self.assertEqual(result["last_seen"], self.day.isoformat())
+
+        item = result["items"][0]
+        for key in (
+            "item_id",
+            "event_kind",
+            "title",
+            "summary",
+            "source",
+            "url",
+            "published_at",
+            "stock_code",
+            "signal_bucket",
+            "direction",
+            "confidence",
+            "trigger_terms",
+            "mention_count",
+            "first_seen",
+            "last_seen",
+        ):
+            self.assertIn(key, item)
+        self.assertEqual(item["trigger_terms"], ["半导体"])
+        self.assertIsInstance(item["trigger_terms"], list)
+        self.assertEqual(item["url"], "https://example.com/n1")
+        self.assertEqual(item["mention_count"], 1)
+
+    # ── 批量拉取 / 总量 ──
+
+    def test_pull_ledger_for_boards(self):
+        self._mount([self._news("半导体 白酒 齐涨")])
+
+        result = ledger.pull_ledger_for_boards(
+            ["881001", "881002", "999999"], self.day
+        )
+        self.assertEqual(set(result), {"881001", "881002", "999999"})
+        self.assertEqual(result["881001"]["count"], 1)
+        self.assertEqual(result["881002"]["count"], 1)
+        self.assertEqual(result["999999"]["count"], 0)
+        self.assertEqual(result["999999"]["items"], [])
+
+    def test_ledger_total_items_counts_distinct_events(self):
+        self._mount(
+            [
+                self._news("半导体 新闻"),
+                self._news("今日天气晴朗", source="sina"),
+            ]
+        )
+        self.assertEqual(ledger.ledger_total_items(self.day, days=30), 2)
+        # 同日重跑不增加 distinct item 数
+        self._mount([self._news("半导体 新闻")])
+        self.assertEqual(ledger.ledger_total_items(self.day, days=30), 2)
+
+    # ── mount_events 显式板块 ──
+
+    def test_mount_events_fans_out_explicit_boards(self):
+        stats = self._mount(
+            [
+                {
+                    "event_id": "evt-1",
+                    "title": "政策发布",
+                    "summary": "供给侧收紧",
+                    "board_codes": ["881001", "881002"],
+                    "signal_bucket": "supply_shock",
+                    "direction": "negative",
+                }
+            ],
+            event_kind="bucket_event",
+        )
+        self.assertEqual(stats["inserted"], 2)
+
+        rows = self._db_rows()
+        self.assertEqual({row["board_code"] for row in rows}, {"881001", "881002"})
+        for row in rows:
+            self.assertEqual(row["item_id"], "evt:evt-1")
+            self.assertEqual(row["event_kind"], "bucket_event")
+            self.assertEqual(row["signal_bucket"], "supply_shock")
+            self.assertEqual(row["direction"], "negative")
+
+
+if __name__ == "__main__":
+    unittest.main()

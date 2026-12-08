@@ -1658,6 +1658,55 @@ class Node4RawNewsRecord(Base):
     )
 
 
+class Node4BoardLedgerRecord(Base):
+    """Node 4 v2.0 板块台账（item × board 事件行）。
+
+    每条原始新闻/抽取事件在 314 板块白名单接地后，按 (item_id, board_code, event_kind)
+    落一行，供跨日「板块是否被反复提及 / 发酵簇」查询与证据回连。
+
+    与 Node4RawNewsRecord 的区别：
+    - Node4RawNewsRecord: 按 (title_normalized, source) 去重的原始新闻粒度
+    - Node4BoardLedgerRecord: 按 (item_id, board_code, event_kind) 的板块归属粒度
+
+    唯一键保证同日重跑幂等（UPSERT）；first_seen_date/last_seen_date 支撑
+    lookback 窗口与 mention_count 聚合。新表由 Base.metadata.create_all 自动创建。
+    """
+
+    __tablename__ = 'node4_board_ledger'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    item_id = Column(String(64), nullable=False)  # 原始条目/事件稳定 ID
+    event_kind = Column(String(32), nullable=False, default='raw_news')  # raw_news / bucket_event / ...
+    board_code = Column(String(16), nullable=True)  # 314 白名单 board_code（未接地=NULL）
+    board_name = Column(String(64), nullable=True)  # 板块名（写入时快照，便于人读）
+    title = Column(Text, nullable=False)
+    summary = Column(Text, nullable=True)
+    source = Column(String(50), nullable=True)  # sina/cls/wallstreetcn/eastmoney/newsnow/...
+    url = Column(String(500), nullable=True)
+    published_at = Column(String(32), nullable=True)
+    stock_code = Column(String(16), nullable=True)  # 事件明确指向的个股（可空）
+    signal_bucket = Column(String(32), nullable=True)  # macro_policy/supply_shock/earnings_breakthrough/negative_risk
+    direction = Column(String(16), nullable=True)  # positive/negative/neutral
+    trigger_terms = Column(Text, nullable=True)  # 命中词（JSON 数组字符串）
+    confidence = Column(Float, nullable=True)
+    mention_count = Column(Integer, default=1)  # 同 (board) 跨日累计提及次数
+    first_seen_date = Column(Date, nullable=False)  # 首次出现日期
+    last_seen_date = Column(Date, nullable=False)  # 最近出现日期
+    # 时间戳
+    created_at = Column(DateTime, default=utc_naive_now)
+    updated_at = Column(DateTime, default=utc_naive_now, onupdate=utc_naive_now)
+
+    __table_args__ = (
+        UniqueConstraint('item_id', 'board_code', 'event_kind', name='uq_board_ledger_item_board_kind'),
+        Index('ix_board_ledger_item', 'item_id'),
+        Index('ix_board_ledger_board', 'board_code'),
+        Index('ix_board_ledger_stock', 'stock_code'),
+        Index('ix_board_ledger_bucket', 'signal_bucket'),
+        Index('ix_board_ledger_first_seen', 'first_seen_date'),
+        Index('ix_board_ledger_last_seen', 'last_seen_date'),
+    )
+
+
 class IntelligenceSourceRecord(Base):
     """Intelligence 情报源配置（§6 远端整合）。
 

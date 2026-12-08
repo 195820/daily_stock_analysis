@@ -1,0 +1,429 @@
+# -*- coding: utf-8 -*-
+"""Node 4 v2.0 接线测试：资金异动台账回拉 / 编排器持仓透传 / Node 5 热榜迁移 /
+Node 6 v5 消费负向告警与板块事件。
+
+全部离线：DB / 网络 / LLM 均以桩替代。
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import date
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from src.got.catalyst_config import GOT_NODE4_PULL_LOOKBACK_DAYS
+from src.got.node4.pull import (
+    detect_capital_anomaly_boards,
+    pull_for_capital_anomalies,
+)
+from src.got.node6.policy import Node6V5Policy
+from src.got.node6.v5_defensive import _negative_reasons, _positive_wake
+from src.got.nodes.sentiment_analysis import SentimentAnalysisNode
+from src.got.orchestrator import GOTOrchestrator
+
+D0 = date(2026, 12, 8)
+
+
+def _state(code: str, phase: str) -> SimpleNamespace:
+    return SimpleNamespace(board_code=code, board_name=f"板块{code}", capital_phase=phase)
+
+
+def _capital_ctx(**kwargs) -> SimpleNamespace:
+    defaults = {"board_capital_state": {}, "holdings_capital_alerts": []}
+    defaults.update(kwargs)
+    return SimpleNamespace(**defaults)
+
+
+def _news_ctx(**kwargs) -> SimpleNamespace:
+    defaults = {
+        "board_ledger_evidence": {},
+        "board_news_evidence": {},
+        "node4_v2_meta": {},
+    }
+    defaults.update(kwargs)
+    return SimpleNamespace(**defaults)
+
+
+class _FakeIdentity:
+    """最小 IdentityIndex 桩：名称 → code。"""
+
+    def __init__(self, mapping: dict[str, str]):
+        self._mapping = mapping
+
+    def match(self, name: str):
+        code = self._mapping.get(str(name))
+        return SimpleNamespace(code=code) if code else None
+
+
+# =============================================================================
+# pull.py
+# =============================================================================
+
+
+class TestPullAnomalyDetection:
+    def test_phases_and_holdings_alerts_ordered_and_capped(self):
+        ctx = _capital_ctx(
+            board_capital_state={
+                "881001": _state("881001", "probing"),
+                "881002": _state("881002", "climax"),
+                "881003": _state("881003", "silent"),
+                "881004": _state("881004", "fading"),
+                "881005": _state("881005", "confirming"),
+            },
+            holdings_capital_alerts=[{"board_code": "881006"}],
+        )
+        boards = detect_capital_anomaly_boards(ctx)
+        assert boards == ["881002", "881005", "881001", "881006"]
+        assert detect_capital_anomaly_boards(ctx, max_boards=2) == ["881002", "881005"]
+
+    def test_holdings_alert_keeps_phase_score_when_present(self):
+        ctx = _capital_ctx(
+            board_capital_state={"881001": _state("881001", "probing")},
+            holdings_capital_alerts=[{"board_code": "881001"}],
+        )
+        # 同一板块不重复，且沿用 probing（1）而非额外加权
+        assert detect_capital_anomaly_boards(ctx) == ["881001"]
+
+    def test_no_anomaly_returns_empty(self):
+        ctx = _capital_ctx(
+            board_capital_state={"881001": _state("881001", "silent")},
+        )
+        assert detect_capital_anomaly_boards(ctx) == []
+
+
+class TestPullEvidence:
+    def test_evidence_rows_mapping_and_isolation(self):
+        news = _news_ctx(
+            board_ledger_evidence={"999999": [{"title": "旧证据"}]},
+            board_news_evidence={"888888": [{"title": "新闻证据"}]},
+        )
+        ctx = _capital_ctx(board_capital_state={"881002": _state("881002", "climax")})
+        ledger_payload = {
+            "881002": {
+                "items": [
+                    {
+                        "item_id": "item-1",
+                        "title": "标题",
+                        "summary": "摘要",
+                        "direction": "positive",
+                        "confidence": 0.9,
+                        "event_kind": "bucket_event",
+                        "mention_count": 3,
+                    }
+                ]
+            }
+        }
+        with patch(
+            "src.got.node4.ledger.pull_ledger_for_boards",
+            return_value=ledger_payload,
+        ) as pull:
+            summary = pull_for_capital_anomalies(news, ctx, D0)
+
+        assert summary == {"boards": 1, "evidence_rows": 1, "status": "ok"}
+        pull.assert_called_once_with(
+            ["881002"], D0, lookback_days=GOT_NODE4_PULL_LOOKBACK_DAYS,
+        )
+        rows = news.board_ledger_evidence["881002"]
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["cluster_id"] == "item-1"
+        assert row["title"] == "标题"
+        assert row["direction"] == "positive"
+        assert row["impact"] == 1
+        assert row["confidence"] == 0.6  # 封顶
+        assert row["relevance"] == "ledger_pull"
+        assert row["match_method"] == "board_ledger"
+        assert row["match_confidence"] == 0.9
+        assert row["reviewed"] is False
+        assert row["summary"] == "摘要"
+        assert row["event_kind"] == "bucket_event"
+        assert row["mention_count"] == 3
+        # 只写 board_ledger_evidence，绝不污染 board_news_evidence
+        assert news.board_news_evidence == {"888888": [{"title": "新闻证据"}]}
+        assert news.node4_v2_meta["pull"] == summary
+
+    def test_no_boards_empty_and_no_ledger_call(self):
+        news = _news_ctx()
+        ctx = _capital_ctx(board_capital_state={"881001": _state("881001", "silent")})
+        with patch("src.got.node4.ledger.pull_ledger_for_boards") as pull:
+            summary = pull_for_capital_anomalies(news, ctx, D0)
+        assert summary == {"boards": 0, "evidence_rows": 0, "status": "empty"}
+        assert news.board_ledger_evidence == {}
+        assert news.node4_v2_meta["pull"]["status"] == "empty"
+        pull.assert_not_called()
+
+    def test_empty_ledger_status_empty(self):
+        news = _news_ctx()
+        ctx = _capital_ctx(board_capital_state={"881001": _state("881001", "probing")})
+        with patch(
+            "src.got.node4.ledger.pull_ledger_for_boards",
+            return_value={"881001": {"items": []}},
+        ):
+            summary = pull_for_capital_anomalies(news, ctx, D0)
+        assert summary == {"boards": 1, "evidence_rows": 0, "status": "empty"}
+        assert news.board_ledger_evidence == {}
+
+    def test_fail_open_on_ledger_exception(self):
+        news = _news_ctx()
+        ctx = _capital_ctx(board_capital_state={"881001": _state("881001", "probing")})
+        with patch(
+            "src.got.node4.ledger.pull_ledger_for_boards",
+            side_effect=RuntimeError("db down"),
+        ):
+            summary = pull_for_capital_anomalies(news, ctx, D0)
+        assert summary == {"boards": 0, "evidence_rows": 0, "status": "failed"}
+        assert news.node4_v2_meta["pull"]["status"] == "failed"
+        assert news.board_news_evidence == {}
+
+
+# =============================================================================
+# orchestrator._run_data_path
+# =============================================================================
+
+
+class _CapturingNode:
+    def __init__(self, return_value):
+        self.return_value = return_value
+        self.kwargs = None
+
+    async def run(self, **kwargs):
+        self.kwargs = kwargs
+        return self.return_value
+
+
+class TestOrchestratorDataPath:
+    def test_holdings_context_passed_to_news_node(self):
+        orch = GOTOrchestrator(use_mock=True)
+        news_ctx = SimpleNamespace(overall_impact="neutral")
+        sentiment_ctx = SimpleNamespace(overall_sentiment="neutral")
+        news_node = _CapturingNode(news_ctx)
+        sentiment_node = _CapturingNode(sentiment_ctx)
+        orch.news_node = news_node
+        orch.sentiment_node = sentiment_node
+
+        holdings_ctx = SimpleNamespace(status="ok", positions=[], sector_wishes=[])
+        result = asyncio.run(
+            orch._run_data_path(bar_complete=False, as_of=D0, holdings_ctx=holdings_ctx)
+        )
+
+        assert result == (news_ctx, sentiment_ctx)
+        assert news_node.kwargs == {
+            "bar_complete": False,
+            "as_of": D0,
+            "holdings_context": holdings_ctx,
+        }
+        assert sentiment_node.kwargs == {}
+
+
+# =============================================================================
+# Node 5 热榜迁移
+# =============================================================================
+
+
+class TestSentimentHotTopicsMigration:
+    def _node(self) -> SentimentAnalysisNode:
+        return SentimentAnalysisNode(use_mock=True)
+
+    def test_merges_dedupes_and_preserves_order(self):
+        ths = [{"title": "话题A"}, {"title": "话题B"}, {"title": "话题A"}]
+        newsnow = [{"title": "话题B"}, {"title": "话题C"}]
+        with patch(
+            "src.services.ths_hot_list.fetch_hot_topics", return_value=ths,
+        ), patch(
+            "src.got.news_feeds.fetch_newsnow_hot", return_value=newsnow,
+        ):
+            topics = asyncio.run(self._node()._fetch_migrated_hot_topics())
+        assert topics == ["话题A", "话题B", "话题C"]
+
+    def test_caps_at_twenty(self):
+        ths = [{"title": f"T{i}"} for i in range(15)]
+        newsnow = [{"title": f"N{i}"} for i in range(15)]
+        with patch(
+            "src.services.ths_hot_list.fetch_hot_topics", return_value=ths,
+        ), patch(
+            "src.got.news_feeds.fetch_newsnow_hot", return_value=newsnow,
+        ):
+            topics = asyncio.run(self._node()._fetch_migrated_hot_topics())
+        assert len(topics) == 20
+        assert topics[:2] == ["T0", "T1"]
+        assert topics[-1] == "N4"
+
+    def test_disabled_returns_empty_without_fetching(self):
+        ths = Mock(return_value=[{"title": "话题A"}])
+        newsnow = Mock(return_value=[{"title": "话题B"}])
+        with patch(
+            "src.got.catalyst_config.GOT_NODE4_V2_ENABLED", False,
+        ), patch(
+            "src.services.ths_hot_list.fetch_hot_topics", ths,
+        ), patch(
+            "src.got.news_feeds.fetch_newsnow_hot", newsnow,
+        ):
+            topics = asyncio.run(self._node()._fetch_migrated_hot_topics())
+        assert topics == []
+        ths.assert_not_called()
+        newsnow.assert_not_called()
+
+    def test_fail_open_when_one_source_raises(self):
+        with patch(
+            "src.services.ths_hot_list.fetch_hot_topics",
+            side_effect=RuntimeError("ths down"),
+        ), patch(
+            "src.got.news_feeds.fetch_newsnow_hot",
+            return_value=[{"title": "话题B"}],
+        ):
+            topics = asyncio.run(self._node()._fetch_migrated_hot_topics())
+        assert topics == ["话题B"]
+
+
+# =============================================================================
+# Node 6 v5：negative_alerts / board_events 增量消费
+# =============================================================================
+
+
+def _v5_news(**kwargs) -> SimpleNamespace:
+    defaults = {
+        "catalyst_calendar": None,
+        "board_news_evidence": {},
+        "negative_alerts": [],
+        "board_events": {},
+    }
+    defaults.update(kwargs)
+    return SimpleNamespace(**defaults)
+
+
+class TestV5NegativeAlerts:
+    def test_sector_wide_and_leader_spillover_consumed(self):
+        news = _v5_news(
+            negative_alerts=[
+                {
+                    "alert_scope": "sector_wide",
+                    "board_code": "881001",
+                    "board_codes": ["881001"],
+                    "board_name": "板块甲",
+                    "event_type": "supply_shock",
+                    "alert_id": "a1",
+                    "confidence": 0.8,
+                },
+                {
+                    "alert_scope": "leader_spillover",
+                    "board_code": "",
+                    "board_codes": ["881002"],
+                    "board_name": "板块乙",
+                    "event_type": "regulatory",
+                    "alert_id": "a2",
+                    "confidence": 0.75,
+                },
+            ]
+        )
+        policy = Node6V5Policy()
+        reasons_1 = _negative_reasons(news, "881001", None, policy)
+        reasons_2 = _negative_reasons(news, "881002", None, policy)
+        assert reasons_1 == ["negative_alert:supply_shock:a1"]
+        assert reasons_2 == ["negative_alert:regulatory:a2"]
+        # 无匹配板块不产生理由
+        assert _negative_reasons(news, "881099", None, policy) == []
+
+    def test_holding_direct_and_suppressed_ignored(self):
+        news = _v5_news(
+            negative_alerts=[
+                {
+                    "alert_scope": "holding_direct",
+                    "board_code": "881001",
+                    "board_codes": ["881001"],
+                    "board_name": "板块甲",
+                    "event_type": "reduce",
+                    "alert_id": "a1",
+                    "confidence": 0.95,
+                },
+                {
+                    "alert_scope": "suppressed_to_ledger",
+                    "board_code": "881001",
+                    "board_codes": ["881001"],
+                    "board_name": "板块甲",
+                    "event_type": "reduce",
+                    "alert_id": "a2",
+                    "confidence": 0.95,
+                },
+            ]
+        )
+        assert _negative_reasons(news, "881001", None, Node6V5Policy()) == []
+
+    def test_below_threshold_ignored_and_deduped(self):
+        alert = {
+            "alert_scope": "sector_wide",
+            "board_code": "881001",
+            "board_codes": ["881001"],
+            "board_name": "板块甲",
+            "event_type": "policy",
+            "alert_id": "dup",
+            "confidence": 0.8,
+        }
+        low = dict(alert, alert_id="low", confidence=0.4)
+        news = _v5_news(negative_alerts=[alert, alert, low])
+        reasons = _negative_reasons(news, "881001", None, Node6V5Policy())
+        assert reasons == ["negative_alert:policy:dup"]
+
+    def test_identity_name_match(self):
+        news = _v5_news(
+            negative_alerts=[
+                {
+                    "alert_scope": "sector_wide",
+                    "board_code": "",
+                    "board_codes": [],
+                    "board_name": "半导体",
+                    "event_type": "policy",
+                    "alert_id": "a9",
+                    "confidence": 0.8,
+                }
+            ]
+        )
+        identity = _FakeIdentity({"半导体": "881001"})
+        assert _negative_reasons(news, "881001", identity, Node6V5Policy()) == [
+            "negative_alert:policy:a9"
+        ]
+
+
+class TestV5PositiveWake:
+    def test_board_events_confidence_and_impact_gate(self):
+        news = _v5_news(
+            board_events={
+                "881001": [
+                    {"direction": "positive", "confidence": 0.85, "title": "强事件"},
+                    {"direction": "positive", "confidence": 0.72, "title": "中事件"},
+                    {"direction": "positive", "confidence": 0.60, "title": "弱事件"},
+                    {"direction": "negative", "confidence": 0.90, "title": "负事件"},
+                ]
+            }
+        )
+        woke, details = _positive_wake(news, "881001", None, Node6V5Policy())
+        assert woke is True
+        assert details == ["强事件", "中事件"]
+
+        high_bar = _positive_wake(
+            news, "881001", None, Node6V5Policy(wake_min_impact=3),
+        )
+        assert high_bar == (True, ["强事件"])
+
+    def test_board_events_identity_key_match(self):
+        news = _v5_news(
+            board_events={
+                "半导体": [
+                    {"direction": "positive", "confidence": 0.80, "title": "命名事件"},
+                ]
+            }
+        )
+        identity = _FakeIdentity({"半导体": "881001"})
+        woke, details = _positive_wake(news, "881001", identity, Node6V5Policy())
+        assert woke is True
+        assert details == ["命名事件"]
+
+    def test_no_positive_events_no_wake(self):
+        news = _v5_news(
+            board_events={
+                "881001": [
+                    {"direction": "neutral", "confidence": 0.9, "title": "中性"},
+                ]
+            }
+        )
+        assert _positive_wake(news, "881001", None, Node6V5Policy()) == (False, [])
