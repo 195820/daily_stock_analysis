@@ -262,6 +262,13 @@ _ARCHIVE_DIR = Path("data/got_daily")
 # 连续缺失天数阈值：超过此值则该板块序列降级为 None
 _MAX_CONSECUTIVE_MISSING = 5
 
+# 2026-12-08 P0：残缺资金流归档状态（分页截断/单侧降级日）——禁止进入 zscore 基准序列
+_UNCLEAN_CAPITAL_STATUSES = frozenset({
+    "failed",
+    "degraded_industry_only",
+    "degraded_concept_only",
+})
+
 # 排除的目录后缀（备份/修复前缀目录/原子替换临时目录）
 _SKIP_DIR_SUFFIXES = ("_backup", "_pre_fix", ".tmp", ".old")
 
@@ -326,6 +333,7 @@ def _load_capital_json(date_dir: Path) -> Optional[dict]:
 
 def load_capital_flow_series(
     days: int = 5,
+    require_clean: bool = False,
 ) -> tuple[dict[str, list[tuple[str, float]]], list[tuple[str, float]]]:
     """从归档回读板块逐日资金流序列 + DDE 序列。
 
@@ -334,6 +342,9 @@ def load_capital_flow_series(
 
     Args:
         days: 回读天数（交易日口径，默认 5）
+        require_clean: True 时剔除残缺日（THS 分页截断/降级日），只留干净样本。
+            2026-12-08 P0：`degraded_industry_only` / `degraded_concept_only` /
+            `data_quality_metrics.zscore_blocked` 的归档日禁止进入 zscore 基准序列。
 
     Returns:
         (sector_series, dde_series)
@@ -369,6 +380,16 @@ def load_capital_flow_series(
             continue
         if data.get("status") == "failed":
             continue
+        if require_clean:
+            metrics = data.get("data_quality_metrics") or {}
+            if data.get("status") in _UNCLEAN_CAPITAL_STATUSES or metrics.get(
+                "zscore_blocked"
+            ):
+                logger.info(
+                    f"[persistence] 跳过残缺归档日 {d.name}"
+                    f"（status={data.get('status')}, zscore_blocked={metrics.get('zscore_blocked')}）"
+                )
+                continue
 
         evidence = data.get("evidence") or {}
         sector_flow = evidence.get("sector_flow") or {}

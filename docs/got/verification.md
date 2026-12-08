@@ -3,6 +3,43 @@
 
 ---
 
+## 2026-12-08 Node 3 v2.0 资金博弈观测引擎：代码落地，鲜数据 5 日验收待执行
+
+**性质**：本地代码落地 + 定向回归；**Phase 3 前瞻验收尚未开始**（需 ≥5 个 2026-12-08
+之后的新鲜交易日），不得用旧归档或 2026 Locked OOS 充当验收。
+
+- **已落地**：`src/got/node3/{flow_base,position_game,netflow,state_machine,margin_cache}.py`
+  零 LLM；`CapitalContext.board_capital_state` 以 Node 2 定稿 314 `board_code` 为唯一主键，
+  含 Layer1 成交迁徙/价量承接/内部合力、Layer2 机构/游资/杠杆/大宗博弈、Layer3 同花顺
+  净流交叉验证；`migration_summary`、`semantic_card`（≤80 字）、`holdings_capital_alerts`、
+  `data_quality_metrics` 同步落 `capital.json`。
+- **P0 止损**：北向分钟死链摘除；同花顺行业 `<80`/概念 `<300` 行数门禁 + 重试 +
+  `degraded_industry_only`/`degraded_concept_only`；残缺日 `zscore_20d` 清空且
+  `load_capital_flow_series(require_clean=True)` 剔除；SSE 两融改为
+  `python -m src.got.node3.margin_cache --date YYYY-MM-DD` T-1 缓存，13:30 主链零同步
+  SSE 调用（缺失标 `sse_margin_missing=True`）。
+- **兼容/回滚**：旧 `institutional_score`、`institutional_attitude`、`evidence.sector_flow`
+  保留；`GOT_NODE3_GAME_ENGINE=0` 关闭新引擎，异常自动 `fallback_legacy`。Node 6
+  `capital_game_view` 与持仓 `capital_alert` 均为只读观测，不改评分/仓位。
+- **已跑检查**：Node3/Node6/capital_position 定向 **248 passed**；2026-11-09 真实供数快照离线核验
+  `tier=314 / universe=314 / layer1_coverage=1.0 / leaf=108`（旧快照，仅证明词表与聚合口径，
+  **不构成新鲜日验收**）。相邻 `test_aggregator_run_smoke` 等 64 passed（`.venv` 缺
+  `exchange-calendars` 导致的 `test_got_orchestrator_trading_day` 3 项失败为既有环境问题，
+  conda 环境 **4 passed**）。
+- **运行前置顺序（Phase 3 前必须固定）**：13:15 PIT 成分归档 → 13:30 行情快照与
+  `data/defensive_supply/<date>.json` 落盘 → `python -m src.got.node3.margin_cache --days-back 2`
+  预刷 T-1 SSE 缓存（或盘前/盘后独立定时）→ 再跑本地 GOT（用 conda
+  `daily_stock_analysis` 解释器）。**不得使用 ECS 13:20 GOT timer 做新鲜验收**（早于
+  13:30 供数），且 5 日门禁通过前保持远端同步关闭（`--no-verify`/停 auto-sync），
+  避免未验收代码进入服务器混合基线。若缺当日 supply，Node 3 会如实报
+  `layer1_coverage=0/layer2_coverage=0` 并在仅 Layer3 可用时置 `degraded`，不得
+  当作 314 覆盖通过。
+- **待过门禁**：连续 5 个新鲜交易日 `board_capital_state` 非空、`evidence.sector_flow.sector_flow_metrics`
+  非空、`data_quality_metrics.layer3_mapped_count > 0`、无 `zscore_blocked` 日混入基准序列，
+  且第 5 个 clean day 的 `zscore_ready > 0`（`zscore_unlocked`）；
+  `scripts/audit_node3_game_engine.py` 已把上述四项纳入 clean/ok 判定。执行 `--days 5`
+  得到 `ok=true` 前，不得将本引擎接入任何评分/仓位决策。
+
 ## 2026-11-23 Node 6 v3 直接切换判定：`hold`（不切换，保持 v2）
 
 **性质**：预注册离线直接切换判定（非影子期；无 v2 基准、无双跑）。预注册

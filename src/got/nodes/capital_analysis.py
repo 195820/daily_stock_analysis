@@ -4,14 +4,17 @@ Node 3: 资金面分析节点（实时版）
 职责：追踪盘中实时资金流向，为其他节点提供辅助验证信号。
 
 设计理念：
-- 实时维度：板块资金流（主）/ 北向资金分钟级（备用，已停披豁免）
-  （DDE 大单净流入维度随东财 push2 整域封锁长期失效，缺陷③A 已摘除）
-- 降级机制：某维度缺失时权重归一化 + 置信度下调
+- 实时维度：板块资金流（单维口径）
+  （DDE 大单净流入维度随东财 push2 整域封锁长期失效，缺陷③A 已摘除；
+   北向资金 2026-12-08 起物理摘除死链——2024-08 停披后接口恒返回全 0/NaN）
+- 降级机制：同花顺行业/概念分页完整性门禁 → 显式 degraded_* 状态（禁止伪 normal）
 - 盘中 T+0：概念/行业资金流为盘中实时数据
+- v2.0 观测引擎：`GOT_NODE3_GAME_ENGINE=1`（缺省）时按 314 `board_code` 产出
+  `board_capital_state` / `migration_summary` / `holdings_capital_alerts`，
+  旧 `institutional_score` 链路逐字节保留（可 `=0` 一键回滚与异常兜底）。
 
 数据源：
 - 板块资金流: akshare stock_fund_flow_concept/industry("即时") — 实时概念/行业净流入
-- 北向资金: akshare stock_hsgt_fund_min_em — 分钟级实时（2024-08 后全 0，自动降级）
 """
 
 from __future__ import annotations
@@ -19,15 +22,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from datetime import datetime
+import time
+from datetime import date, datetime
 from typing import Any, Optional
-
-import pandas as pd
 
 from data_provider.base import DataFetcherManager
 from src.got.capital_flow_metrics import compute_flow_block, is_capital_channel
 from src.got.indicators import clip
 from src.got.schemas import (
+    BoardCapitalState,
     CapitalContext,
     CapitalEvidence,
     DataQuality,
@@ -42,19 +45,21 @@ logger = logging.getLogger(__name__)
 # 常量配置
 # =============================================================================
 
-# 维度权重（缺陷③A：DDE 随东财 push2 整域封锁长期失效，已摘除死维度）
-# northbound_realtime 自 2024-08 起官方停披，永久豁免、不计入缺失维度。
-# 实际参与评分的维度当前仅 sector_flow 一维（单维资金口径）。
+# 维度权重（缺陷③A：DDE 已摘除；2026-12-08 北向死链物理摘除 → 有效维度仅 sector_flow 一维）
+# 单维权重视为 1.0：下游归一化后仍等于原始板块资金流分数。
 DIMENSION_WEIGHTS: dict[str, float] = {
-    "sector_flow": 0.85,
-    "northbound_realtime": 0.15,
+    "sector_flow": 1.0,
 }
 
 # 维度中文名称
 DIMENSION_LABELS: dict[str, str] = {
     "sector_flow": "板块资金流",
-    "northbound_realtime": "北向资金(实时)",
 }
+
+# 同花顺分页完整性门禁（2026-12-08 P0：实测行业 50/90 行丢页、概念首测 NoneType）
+_THS_INDUSTRY_MIN_ROWS = 80
+_THS_CONCEPT_MIN_ROWS = 300
+_THS_MAX_ATTEMPTS = 3
 
 # 态度判定阈值
 _BULLISH_THRESHOLD = 0.3
@@ -129,10 +134,16 @@ class CapitalAnalysisNode:
 
             # Step 2.6（位置轴）：三类资金个股级净进出（杠杆/机构/游资/大宗）。
             # 纯证据层：不进 institutional_score，板块归属由 Phase 2 用候选/持仓 sector join。
+            # v2.0：传入 sector_context → 优先用供数快照的 314 板 stock_boards 聚合，
+            # 避免 CSV 名称映射损耗（口径统一到 board_code）。
             try:
-                result.evidence.position = await self._fetch_position()
+                result.evidence.position = await self._fetch_position(sector_context)
             except Exception as exc:  # noqa: BLE001 — 位置轴失败不阻断 Node 3
                 logger.warning("[Node 3] position 构建失败（已忽略）: %s", exc)
+
+            # Step 2.7（v2.0 观测引擎）：314 board_code 资金状态机 + 迁徙摘要 + 持仓告警。
+            # 默认开启（GOT_NODE3_GAME_ENGINE=1）；异常/关闭时旧链路逐字节保留。
+            result = self._apply_game_engine(result, sector_context, holdings)
 
             # Step 3: 判定失败
             if result.status == "failed":
@@ -161,54 +172,103 @@ class CapitalAnalysisNode:
     async def _fetch_all_dimensions(
         self, quality: DataQuality,
     ) -> dict[str, Any]:
-        """并发获取可用维度数据（缺陷③A：DDE 已摘除）。"""
-        dimension_keys = ["sector_flow", "northbound_realtime"]
-        dimension_fetchers = [
-            self._fetch_sector_fund_flow(quality),
-            self._fetch_northbound_realtime(quality),
-        ]
-
-        raw_results = await asyncio.gather(*dimension_fetchers, return_exceptions=True)
-
-        results = {}
-        for key, result in zip(dimension_keys, raw_results):
-            if isinstance(result, Exception):
-                logger.warning(f"[Node 3] {DIMENSION_LABELS[key]} 获取失败: {result}")
-                results[key] = None
-            else:
-                results[key] = result
-
+        """获取可用维度数据（2026-12-08 北向死链已物理摘除，仅剩板块资金流）。"""
+        results: dict[str, Any] = {}
+        try:
+            results["sector_flow"] = await self._fetch_sector_fund_flow(quality)
+        except Exception as exc:  # noqa: BLE001 — 单维失败走旧 failed 逻辑
+            logger.warning(f"[Node 3] {DIMENSION_LABELS['sector_flow']} 获取失败: {exc}")
+            results["sector_flow"] = None
         return results
 
     async def _fetch_sector_fund_flow(self, quality: DataQuality) -> Optional[dict]:
-        """获取概念 + 行业板块实时资金流。通过 DataFetcherManager 代理。"""
-        def _fetch():
-            concept_df = self.fetcher.get_sector_fund_flow_concept()
-            industry_df = self.fetcher.get_sector_fund_flow_industry()
+        """获取概念 + 行业板块实时资金流（带分页完整性门禁）。
 
-            if concept_df is None and industry_df is None:
+        2026-12-08 P0：
+        - 行业表 <80 行 或 概念表 <300 行 → 判定分页截断，指数退避重试（0.5/1/2s，最多 3 次）；
+        - 单侧通过、另一侧失败 → 保留通过侧数据，gates 标记真实降级状态；
+        - 两侧均失败 → 返回 None（沿用旧 `failed` 逻辑，不进评分）。
+        """
+        def _fetch_side(fetch_fn, label: str, min_rows: int):
+            df = None
+            attempts = 0
+            for attempt in range(_THS_MAX_ATTEMPTS):
+                attempts = attempt + 1
+                try:
+                    df = fetch_fn()
+                except Exception as exc:  # noqa: BLE001 — 单次失败继续退避重试
+                    logger.warning(
+                        f"[Node 3] 同花顺{label}资金流第 {attempts} 次获取失败: {exc}"
+                    )
+                    df = None
+                rows = 0 if df is None else int(len(df))
+                if rows >= min_rows:
+                    return df, True, attempts, rows
+                if attempt < _THS_MAX_ATTEMPTS - 1:
+                    time.sleep(0.5 * (2 ** attempt))
+            rows = 0 if df is None else int(len(df))
+            logger.warning(
+                f"[Node 3] 同花顺{label}资金流分页不完整: {rows} 行 < {min_rows} 行"
+                f"（已重试 {attempts} 次）"
+            )
+            return df, False, attempts, rows
+
+        def _fetch():
+            concept_df, concept_ok, concept_attempts, concept_rows = _fetch_side(
+                self.fetcher.get_sector_fund_flow_concept,
+                "概念",
+                _THS_CONCEPT_MIN_ROWS,
+            )
+            industry_df, industry_ok, industry_attempts, industry_rows = _fetch_side(
+                self.fetcher.get_sector_fund_flow_industry,
+                "行业",
+                _THS_INDUSTRY_MIN_ROWS,
+            )
+
+            if not concept_ok and not industry_ok:
                 return None
 
             return {
                 "concept": concept_df,
                 "industry": industry_df,
                 "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "gates": {
+                    "industry_rows": industry_rows,
+                    "concept_rows": concept_rows,
+                    "industry_ok": bool(industry_ok),
+                    "concept_ok": bool(concept_ok),
+                    "attempts": {
+                        "industry": industry_attempts,
+                        "concept": concept_attempts,
+                    },
+                    # 残缺日禁止写入 zscore_20d 历史基准序列（P0 止损）
+                    "zscore_blocked": not (industry_ok and concept_ok),
+                },
             }
 
         return await asyncio.to_thread(_fetch)
 
-    async def _fetch_position(self) -> Optional[dict]:
+    async def _fetch_position(
+        self, sector_context: Optional[SectorContext] = None,
+    ) -> Optional[dict]:
         """三类资金位置（杠杆/机构/游资/大宗），个股级。
 
         `GOT_NODE3_POSITION_ENABLED=0` 关闭；任一源失败只降级该类型。
+        v2.0：优先用供数快照（`sector_context.defensive_supply`）的
+        stock→board_code 归属聚合，避免 CSV 名称映射损耗；快照缺失时回退
+        `load_board_map()`（磁盘缓存 `use_cache=True`）。
         """
         if os.getenv("GOT_NODE3_POSITION_ENABLED", "1") != "1":
             return None
+
+        supply = self._resolve_supply(sector_context)
+        stock_boards = self._build_stock_boards(supply)
 
         def _fetch():
             import akshare as ak
 
             from src.got.capital_position import compute_position_block
+            from src.got.node3.margin_cache import load_sse_margin
 
             def _billboard():
                 import efinance as ef
@@ -222,10 +282,16 @@ class CapitalAnalysisNode:
 
             return compute_position_block(
                 datetime.now().date(),
+                # SSE 两融走 T-1 本地缓存（零 60s 阻塞），SZSE 仍 inline
                 fetch_margin=True,
                 fetch_billboard=_billboard,
                 fetch_institution=_institution,
                 fetch_block_trade=_block_trade,
+                # 供数快照自带 314 口径 stock_boards → 截断前按 board_code 全量聚合；
+                # 快照缺失时回退 CSV 名称映射（load_board_map，磁盘缓存）
+                use_board_map=stock_boards is None,
+                stock_boards=stock_boards,
+                sse_margin_loader=load_sse_margin,
             )
 
         try:
@@ -233,35 +299,6 @@ class CapitalAnalysisNode:
         except Exception as exc:  # noqa: BLE001 — 位置轴失败不阻断 Node 3
             logger.warning(f"[Node 3 位置] 获取失败（已忽略）: {exc}")
             return None
-
-    async def _fetch_northbound_realtime(self, quality: DataQuality) -> Optional[pd.DataFrame]:
-        """获取北向资金分钟级实时数据。
-
-        注意：2024-08 后全 0（停披），自动降级。保留为备用维度。
-        """
-        def _fetch():
-            try:
-                df = self.fetcher.get_sector_fund_flow_concept()  # placeholder
-                # 实际调用北向分钟级 API
-                import akshare as ak
-                df = ak.stock_hsgt_fund_min_em(symbol="北向资金")
-                if df is None or df.empty:
-                    return None
-
-                # 检查是否有非零数据（停披后全 0）
-                last_col = df.columns[-1]
-                non_zero = df[last_col].dropna()
-                non_zero = non_zero[non_zero != 0]
-                if non_zero.empty:
-                    logger.info("北向资金分钟级数据全 0（2024-08 后停披），标记缺失")
-                    return None
-
-                return df
-            except Exception as e:
-                logger.warning(f"北向资金分钟级获取失败: {e}")
-                return None
-
-        return await asyncio.to_thread(_fetch)
 
     # =================================================================
     # 评分计算
@@ -279,29 +316,24 @@ class CapitalAnalysisNode:
         available_weights: list[float] = []
         missing_dimensions: list[str] = []
 
-        # --- 维度 1：板块资金流（权重 0.50）---
+        # --- 维度 1：板块资金流（唯一有效维度）---
         sf_score = self._score_sector_flow(raw_data.get("sector_flow"), sector_context)
+        gate_status = ""
         if sf_score is not None:
             score, ev_dict = sf_score
             evidence.sector_flow = ev_dict
             available_scores.append(score)
             available_weights.append(DIMENSION_WEIGHTS["sector_flow"])
             quality.available_fields.append("sector_flow")
+            # 同花顺分页门禁 → 显式降级状态（禁止残缺日伪 normal）
+            gates = ev_dict.get("gates") or {}
+            if gates.get("industry_ok") and not gates.get("concept_ok"):
+                gate_status = "degraded_industry_only"
+            elif gates.get("concept_ok") and not gates.get("industry_ok"):
+                gate_status = "degraded_concept_only"
         else:
             missing_dimensions.append(DIMENSION_LABELS["sector_flow"])
             quality.fetch_failed_fields.append("sector_flow")
-
-        # --- 维度 2：北向资金实时（永久豁免 — 2024-08 起官方停披，不计入缺失）---
-        # 注：原 DDE 维度（大单净流入）随东财 push2 整域封锁长期失效，缺陷③A 已摘除。
-        nb_score = self._score_northbound_realtime(raw_data.get("northbound_realtime"))
-        if nb_score is not None:
-            score, ev_dict = nb_score
-            evidence.northbound_realtime = ev_dict
-            available_scores.append(score)
-            available_weights.append(DIMENSION_WEIGHTS["northbound_realtime"])
-            quality.available_fields.append("northbound_realtime")
-        # 北向资金 2024-08 起官方停披，缺失时不标记 fetch_failed / missing
-        # （避免每天恒定 degraded）
 
         # === 降级处理 ===
         if not available_scores:
@@ -323,7 +355,7 @@ class CapitalAnalysisNode:
         institutional_score = clip(institutional_score, -1.0, 1.0)
 
         # 缺陷③A 诚实标注：机构态度仅由单一可用维度支撑时置位
-        # （摘除 DDE + 北向豁免后，sector_flow 可用即单维口径）
+        # （DDE 摘除 + 北向死链摘除后，sector_flow 可用即单维口径）
         # 原 `confidence_multiplier = 可用维度数 / 有效维度总数` 已于 2026-10-14 删除
         # （backlog §1.J 二）：分母已被推到 1，取值恒为 1.0/0.0，不携带信息量；
         # 降级程度统一由 status + single_dimension 承载。
@@ -337,7 +369,7 @@ class CapitalAnalysisNode:
         else:
             attitude = "neutral"
 
-        status = "degraded" if missing_dimensions else "normal"
+        status = gate_status or ("degraded" if missing_dimensions else "normal")
 
         return CapitalContext(
             status=status,
@@ -348,6 +380,271 @@ class CapitalAnalysisNode:
             missing_dimensions=missing_dimensions,
             data_quality=quality,
         )
+
+    # =================================================================
+    # v2.0 观测引擎（314 board_code 资金状态机）
+    # =================================================================
+
+    @staticmethod
+    def _resolve_supply(sector_context: Optional[SectorContext]) -> Optional[dict]:
+        """解析防御供数快照：优先 Node 2 内存挂载，其次按日期读盘（缓存快照）。"""
+        supply = (
+            getattr(sector_context, "defensive_supply", None)
+            if sector_context is not None
+            else None
+        )
+        if supply:
+            return supply if isinstance(supply, dict) else supply.to_dict()
+        try:
+            from src.got.node2.defensive_supply import load_supply_snapshot
+
+            supply_date = (
+                os.getenv("GOT_NODE3_SUPPLY_DATE")
+                or os.getenv("GOT_DEFENSIVE_SUPPLY_DATE")
+                or date.today()
+            )
+            snapshot = load_supply_snapshot(supply_date)
+        except Exception as exc:  # noqa: BLE001 — 供数旁路失败不得击穿 Node 3
+            logger.warning("[Node 3 v2] 供数快照读取失败（已忽略）: %s", exc)
+            return None
+        return snapshot.to_dict() if snapshot is not None else None
+
+    @staticmethod
+    def _build_stock_boards(supply: Optional[dict]) -> Optional[dict]:
+        """供数快照 → `{stock_code: [board_code, ...]}`（Node 2 314 词表口径）。
+
+        供数快照的 ``board_codes`` 是唯一映射真源（零名称匹配）；缺失快照返回 None，
+        由 `compute_position_block` 回退 CSV 成分表（磁盘缓存）。
+        """
+        if not supply:
+            return None
+        stocks = supply.get("stocks") or {}
+        sectors = supply.get("sectors") or {}
+        if not stocks or not sectors:
+            return None
+
+        known = {str(code) for code in sectors}
+        mapping: dict[str, list[str]] = {}
+        for stock_code, row in stocks.items():
+            if not isinstance(row, dict):
+                continue
+            boards = [
+                str(board_code)
+                for board_code in (row.get("board_codes") or [])
+                if str(board_code) in known
+            ]
+            if boards:
+                mapping[str(stock_code)] = sorted(set(boards))
+        return mapping or None
+
+    @staticmethod
+    def _resolve_leaf_industry_codes(universe: dict[str, dict]) -> list[str]:
+        """真·叶级行业 board_code（108）：TDX 元数据优先，缺失时退回 type 过滤。
+
+        Node 2 的 314 词表里 ``type == "industry_t"`` 可能混入父级层级行，
+        `migration_summary` 只能按叶级行业（`split_universe(...)["leaf_industry"]`）聚合。
+        本地 TDX 文件不可用/结果为空时 fail-open 回退旧过滤（Node 3 不因元数据缺失中断）。
+        """
+        universe_codes = {str(code) for code in universe}
+        try:
+            from src.got.node2.sector_tiers import (
+                load_board_members_raw,
+                load_leaf_industry_codes,
+                split_universe,
+            )
+
+            members = load_board_members_raw()
+            leaf_codes = load_leaf_industry_codes()
+            if members and leaf_codes:
+                split = split_universe(members, leaf_codes)
+                leaf = sorted(
+                    str(code)
+                    for code in (split.get("leaf_industry") or {})
+                    if str(code) in universe_codes
+                )
+                if leaf:
+                    return leaf
+        except Exception as exc:  # noqa: BLE001 — 元数据旁路失败不得击穿 Node 3
+            logger.info("[Node 3 v2] 叶级行业元数据不可用，退回 type 过滤: %s", exc)
+        return sorted(
+            str(code)
+            for code, row in universe.items()
+            if str((row or {}).get("type") or "") == "industry_t"
+        )
+
+    def _apply_game_engine(
+        self,
+        result: CapitalContext,
+        sector_context: Optional[SectorContext],
+        holdings=None,
+    ) -> CapitalContext:
+        """v2.0：按 314 board_code 装配资金状态机（默认开，异常/关闭回退旧口径）。
+
+        `GOT_NODE3_GAME_ENGINE=0` 直接跳过；任何异常只记 warning 并保留旧评分。
+        产出：`board_capital_state` / `migration_summary` / `holdings_capital_alerts`
+        / `data_quality_metrics`，并把持仓告警挂到
+        `evidence.holdings_flow_index['alerts']`。
+        """
+        sector_flow = result.evidence.sector_flow or {}
+        gates = sector_flow.get("gates") or {}
+        flow_meta = sector_flow.get("flow_metrics_meta") or {}
+        position = result.evidence.position or {}
+
+        metrics: dict[str, Any] = {
+            "status": result.status,
+            "layer1_coverage": 0.0,
+            "layer2_coverage": 0.0,
+            "layer3_mapped_count": 0,
+            "sse_margin_missing": bool(position.get("sse_margin_missing")),
+            "ths_industry_rows": int(gates.get("industry_rows") or 0),
+            "ths_concept_rows": int(gates.get("concept_rows") or 0),
+            "zscore_blocked": bool(
+                gates.get("zscore_blocked") or flow_meta.get("zscore_blocked")
+            ),
+            "game_engine": "off",
+            "universe_size": 0,
+        }
+
+        if os.getenv("GOT_NODE3_GAME_ENGINE", "1") == "0":
+            metrics["game_engine"] = "disabled"
+            result.data_quality_metrics = metrics
+            return result
+
+        try:
+            from src.got.node3.flow_base import (
+                build_layer1_flow,
+                build_migration_summary,
+                load_board_state_history,
+                resolve_board_universe,
+            )
+            from src.got.node3.netflow import build_layer3_netflow
+            from src.got.node3.position_game import build_layer2_game
+            from src.got.node3.state_machine import (
+                build_board_states,
+                build_holdings_alerts,
+                build_semantic_card,
+            )
+
+            supply = self._resolve_supply(sector_context)
+            universe = resolve_board_universe(sector_context, supply)
+            if not universe:
+                raise ValueError("板块 universe 为空（无 sector_tiers 且无 supply.sectors）")
+
+            codes = sorted(universe)
+            history = load_board_state_history(codes)
+            layer1 = build_layer1_flow(universe, supply, history=history)
+            layer2 = build_layer2_game(universe, position, supply, history=history)
+            macro = (supply or {}).get("macro") or {}
+            layer3 = build_layer3_netflow(
+                universe,
+                sector_flow.get("sector_flow_all"),
+                sector_flow_metrics=sector_flow.get("sector_flow_metrics"),
+                layer1=layer1,
+                gates=gates,
+                history=history,
+                market_amount_total=macro.get("amount_total"),
+            )
+            states = build_board_states(universe, layer1, layer2, layer3)
+            leaf_industry_codes = self._resolve_leaf_industry_codes(universe)
+            migration = build_migration_summary(
+                universe, layer1, leaf_industry_codes=leaf_industry_codes or None,
+            )
+            alerts = build_holdings_alerts(
+                holdings, states, universe=universe, supply=supply, position=position,
+            )
+
+            board_states: dict[str, BoardCapitalState] = {}
+            for code in sorted(states):
+                row = states[code] or {}
+                card = _sanitize_card(row.get("semantic_card")) or _sanitize_card(
+                    build_semantic_card(row)
+                )
+                board_states[code] = BoardCapitalState(
+                    board_code=str(row.get("board_code") or code),
+                    board_name=str(
+                        row.get("board_name")
+                        or (universe.get(code) or {}).get("name")
+                        or ""
+                    ),
+                    capital_phase=str(row.get("capital_phase") or "silent"),
+                    layer1_flow=row.get("layer1_flow") or {},
+                    layer2_game=row.get("layer2_game") or {},
+                    layer3_netflow=row.get("layer3_netflow") or {},
+                    semantic_card=card,
+                )
+
+            result.board_capital_state = board_states
+            result.migration_summary = migration if isinstance(migration, dict) else None
+            result.holdings_capital_alerts = [
+                dict(row) for row in (alerts or []) if isinstance(row, dict)
+            ]
+
+            # 持仓旁路：把告警挂进现有 holdings_flow_index（无持仓索引则按需新建）
+            if result.holdings_capital_alerts or result.evidence.holdings_flow_index is not None:
+                index = dict(result.evidence.holdings_flow_index or {})
+                index["alerts"] = result.holdings_capital_alerts
+                result.evidence.holdings_flow_index = index
+
+            universe_size = len(universe)
+            # Layer 1 “可用”只认供数证据（成交份额或成分股成员）；仅 Node 2 今日涨跌幅
+            # 不构成资金迁徙读数，无供数快照时不得虚报覆盖。
+            layer1_hit = sum(
+                1
+                for row in layer1.values()
+                if row.get("data_available")
+                and (
+                    row.get("amt_share") is not None
+                    or (row.get("member_count") or 0) > 0
+                )
+            )
+            layer2_hit = sum(1 for row in layer2.values() if row.get("data_available"))
+            # “mapped” 口径：净额已映射到 board_code 即可（flow_ratio 依赖供数成交额，
+            # 无供数时不该把已映射的净流读成缺失）
+            layer3_hit = sum(
+                1 for row in layer3.values() if not row.get("capital_flow_missing")
+            )
+            layer1_available = layer1_hit > 0
+            layer2_available = layer2_hit > 0
+            layer3_available = layer3_hit > 0
+
+            # 三层读数齐备前的态度契约：层 1/2 有、层 3 无 → 显式降级（非 failed）
+            if (layer1_available or layer2_available) and not layer3_available:
+                result.status = "degraded_no_netflow"
+                result.institutional_score = 0.0
+                result.institutional_attitude = "neutral"
+            elif (
+                not layer1_available
+                and not layer2_available
+                and layer3_available
+                and result.status == "normal"
+            ):
+                # 无新鲜供数快照：Layer 1/2 诚实为空，仅 Layer 3 单层读数不足以报 normal
+                result.status = "degraded"
+            result.single_dimension = (
+                int(layer1_available) + int(layer2_available) + int(layer3_available)
+                <= 1
+            )
+
+            metrics.update({
+                "status": result.status,
+                "layer1_coverage": (
+                    round(layer1_hit / universe_size, 4) if universe_size else 0.0
+                ),
+                "layer2_coverage": (
+                    round(layer2_hit / universe_size, 4) if universe_size else 0.0
+                ),
+                "layer3_mapped_count": int(layer3_hit),
+                "game_engine": "on",
+                "universe_size": int(universe_size),
+            })
+            result.data_quality_metrics = metrics
+            return result
+        except Exception as exc:  # noqa: BLE001 — v2 失败不得击穿旧链路
+            logger.warning("[Node 3 v2] 资金状态机装配失败，回退旧口径: %s", exc)
+            metrics["game_engine"] = "fallback_legacy"
+            metrics["status"] = result.status
+            result.data_quality_metrics = metrics
+            return result
 
     # =================================================================
     # 单维度评分函数
@@ -449,6 +746,9 @@ class CapitalAnalysisNode:
 
         concept_df = data.get("concept")
         industry_df = data.get("industry")
+        gates = data.get("gates") or {}
+        # 同花顺分页残缺日禁止写 zscore 基准（P0 止损）
+        zscore_blocked = bool(gates.get("zscore_blocked"))
 
         # 数据新鲜度验证（防反爬缓存返回旧数据）
         from datetime import date as _date_cls
@@ -509,7 +809,11 @@ class CapitalAnalysisNode:
                 legacy_sector_series = {}
             try:
                 from src.got.persistence import load_capital_flow_series
-                archive_sector_series, _ = load_capital_flow_series(days=21)
+                # 21 日只服务 zscore 历史基准：残缺日（THS 降级/截断）必须剔除，
+                # 防止静默残缺污染基准序列（P0 止损）。
+                archive_sector_series, _ = load_capital_flow_series(
+                    days=21, require_clean=True,
+                )
             except Exception as e:
                 logger.warning(f"[Node 3] 归档 21 日回读失败，水位字段降级: {e}")
                 archive_sector_series = {}
@@ -598,7 +902,11 @@ class CapitalAnalysisNode:
             metrics["zscore_20d_n"] = len(observations)
             metrics["streak_days"] = streak_days
             metrics["flow_history_days"] = len(history)
-            if zscore_20d is not None:
+            if zscore_blocked:
+                # 残缺日：显式清空 zscore，不给下游一个基于截断样本的水位读数
+                metrics["zscore_20d"] = None
+                metrics["zscore_blocked"] = True
+            if metrics["zscore_20d"] is not None:
                 zscore_ready += 1
 
         flow_metrics_meta = {
@@ -609,6 +917,9 @@ class CapitalAnalysisNode:
             "zscore_ready": zscore_ready,
             "source": "capital_flow_series",
         }
+        if zscore_blocked:
+            flow_metrics_meta["zscore_blocked"] = True
+            flow_metrics_meta["zscore_ready"] = 0
 
         # === 主线板块加分：强度×持续性（上限 0.15）===
         mainline_bonus = 0.0
@@ -654,45 +965,12 @@ class CapitalAnalysisNode:
             "acceleration": acceleration,
             "mainline_bonus": mainline_bonus > 0,
             "timestamp": data.get("timestamp"),
-        }
-
-    @staticmethod
-    def _score_northbound_realtime(
-        df: Optional[pd.DataFrame],
-    ) -> Optional[tuple[float, dict]]:
-        """北向资金分钟级实时评分（备用，通常降级）。"""
-        if df is None or df.empty:
-            return None
-
-        last_col = df.columns[-1]
-        valid = df[last_col].dropna()
-        valid = valid[valid != 0]
-
-        if valid.empty:
-            return None
-
-        # 累计净流入（万元）
-        cumulative = float(valid.sum())
-        # 最后 30 分钟趋势
-        recent_30m = valid.tail(30)
-        recent_trend = float(recent_30m.sum()) if len(recent_30m) > 0 else 0
-
-        # 归一化：50 亿（500000 万元）→ score 1.0
-        nb_score = clip(cumulative / 500000, -1.0, 1.0)
-        trend_bonus = clip(recent_trend / 100000, -0.2, 0.2)
-        final_score = clip(nb_score + trend_bonus, -1.0, 1.0)
-
-        return final_score, {
-            "score": round(final_score, 4),
-            "cumulative_inflow": round(cumulative / 10000, 2),  # 万元 → 亿元
-            "recent_30m_trend": "流入" if recent_trend > 0 else "流出",
+            "gates": gates,
         }
 
     # =================================================================
     # 规则 Reasoning（零 LLM）
     # =================================================================
-
-    
 
     @staticmethod
     def _fallback_reasoning(ctx: CapitalContext) -> str:
@@ -791,9 +1069,47 @@ class CapitalAnalysisNode:
                 f"机构/游资/大宗为 {flow_layer}（滞后 {flow_lag} 个交易日），"
                 f"与板块净额({board_iso})不同日，不可同日对读。"
             )
-        if ctx.evidence.northbound_realtime:
-            nb = ctx.evidence.northbound_realtime
-            parts.append(f"北向资金累计 {nb['cumulative_inflow']}亿。")
+        # ── v2.0 观测引擎读数（只增不改：旧行逐字节保留）──
+        migration = ctx.migration_summary or {}
+        if migration:
+            inflows = _row_names(
+                migration.get("top_inflow_industries")
+                or migration.get("inflow_industries")
+                or migration.get("top_inflow")
+            )[:5]
+            outflows = _row_names(
+                migration.get("top_outflow_industries")
+                or migration.get("outflow_industries")
+                or migration.get("top_outflow")
+            )[:5]
+            if inflows:
+                parts.append("资金迁徙蓄水行业: " + "、".join(inflows) + "。")
+            if outflows:
+                parts.append("资金迁徙失血行业: " + "、".join(outflows) + "。")
+        if ctx.board_capital_state:
+            phase_counts: dict[str, int] = {}
+            for state in ctx.board_capital_state.values():
+                phase = getattr(state, "capital_phase", None) or "silent"
+                phase_counts[phase] = phase_counts.get(phase, 0) + 1
+            order = (
+                ("confirming", "确认"),
+                ("probing", "试探"),
+                ("climax", "高潮"),
+                ("fading", "退潮"),
+                ("silent", "静默"),
+            )
+            segments = [
+                f"{label} {phase_counts[key]}"
+                for key, label in order
+                if phase_counts.get(key)
+            ]
+            if segments:
+                parts.append(
+                    "板块资金阶段: " + " / ".join(segments)
+                    + f"（共 {len(ctx.board_capital_state)} 板）。"
+                )
+        if ctx.holdings_capital_alerts:
+            parts.append(f"持仓资金告警 {len(ctx.holdings_capital_alerts)} 条。")
 
         if ctx.missing_dimensions:
             parts.append(f"缺失维度: {'、'.join(ctx.missing_dimensions)}。")
@@ -807,7 +1123,7 @@ class CapitalAnalysisNode:
     def _mock_output(self) -> CapitalContext:
         """Mock 输出"""
         return CapitalContext(
-            status="normal",  # 北向豁免后，仅 sector_flow 单维即为正常
+            status="normal",  # 北向死链摘除后，仅 sector_flow 单维即为正常
             institutional_attitude="neutral",
             institutional_score=0.05,
             single_dimension=True,  # 缺陷③A：仅剩 sector_flow 单维口径
@@ -820,12 +1136,10 @@ class CapitalAnalysisNode:
                     "timestamp": "mock",
                 },
             ),
-            missing_dimensions=["北向资金(实时)"],
+            missing_dimensions=[],
             reasoning="[Mock] 板块资金小幅流入（单维口径）。整体中性。",
             data_quality=DataQuality(
                 available_fields=["sector_flow"],
-                missing_fields=["northbound_realtime"],
-                fetch_failed_fields=["northbound_realtime"],
             ),
         )
 
@@ -833,6 +1147,43 @@ class CapitalAnalysisNode:
 # =============================================================================
 # 工具函数
 # =============================================================================
+
+def _sanitize_card(text: Any) -> str:
+    """semantic_card 兜底清洗：去 None/nan 文本，压空白，≤80 字。"""
+    if text is None:
+        return ""
+    card = str(text).strip()
+    if not card:
+        return ""
+    for bad in ("NoneType", "None", "NaN", "nan"):
+        card = card.replace(bad, "")
+    return " ".join(card.split())[:80].strip()
+
+
+def _row_names(rows: Any) -> list[str]:
+    """迁徙摘要行 → 名称列表（兼容 str / dict / (name, value) 三种形态）。"""
+    if isinstance(rows, dict):
+        rows = [rows]
+    names: list[str] = []
+    for row in rows or []:
+        if isinstance(row, str):
+            name = row.strip()
+        elif isinstance(row, dict):
+            name = str(
+                row.get("name")
+                or row.get("board_name")
+                or row.get("industry")
+                or row.get("code")
+                or ""
+            ).strip()
+        elif isinstance(row, (list, tuple)) and row:
+            name = str(row[0]).strip()
+        else:
+            name = ""
+        if name:
+            names.append(name)
+    return names
+
 
 def _resolve_sector_flow_key(name: str, flow_map: dict[str, float]) -> Optional[str]:
     """板块名 → sector_flow_all 真实键：精确 → 别名变体 → 归一化（与 screener 同口径）。

@@ -7,6 +7,7 @@ Phase 1 单元测试：Node 3 资金面多窗口 + 吸筹闸门三档 + Schema �
 2. _score_sector_flow 多窗口扩展字段
 3. _check_accumulation_gate 四档判定
 4. AmbushCandidate accum_strength 向后兼容
+5. load_capital_flow_series(require_clean=True) 剔除 THS 残缺日（2026-12-08 P0）
 
 （缺陷③A：原 _score_dde 测试类已随 DDE 维度摘除删除）
 """
@@ -388,6 +389,75 @@ class TestSectorFlowMetricsArchiveRoundtrip(unittest.TestCase):
         self.assertIn("market_flow", dumped)
         self.assertIn("channels_excluded", dumped)
         self.assertEqual(dumped["sector_flow_metrics"]["AI视频"]["zscore_20d"], 1.25)
+
+
+class TestLoadCapitalFlowSeriesRequireClean(unittest.TestCase):
+    """2026-12-08 P0：残缺日（THS 降级/分页截断）不得进入 zscore 基准序列。"""
+
+    # 倒序（persistence 以 reverse=True 取最近归档）
+    DIRS = ["20261204", "20261203", "20261202", "20261201", "20261130"]
+    PAYLOADS = {
+        "20261204": {
+            "status": "degraded_concept_only",
+            "data_quality_metrics": {},
+            "evidence": {"sector_flow": {"sector_flow_all": {"AI视频": 9.0}}},
+        },
+        "20261203": {
+            "status": "degraded_industry_only",
+            "data_quality_metrics": {"ths_concept_rows": 120},
+            "evidence": {"sector_flow": {"sector_flow_all": {"AI视频": 5.0}}},
+        },
+        "20261202": {
+            "status": "normal",
+            "data_quality_metrics": {"zscore_blocked": True},
+            "evidence": {"sector_flow": {"sector_flow_all": {"AI视频": 6.0}}},
+        },
+        "20261201": {
+            "status": "normal",
+            "data_quality_metrics": {"zscore_blocked": False},
+            "evidence": {"sector_flow": {"sector_flow_all": {"AI视频": 7.0}}},
+        },
+        "20261130": {
+            "status": "normal",
+            "evidence": {"sector_flow": {"sector_flow_all": {"AI视频": 8.0}}},
+        },
+    }
+
+    def _run(self, require_clean: bool):
+        from types import SimpleNamespace
+
+        from src.got import persistence
+
+        dirs = [SimpleNamespace(name=name) for name in self.DIRS]
+        with patch.object(
+            persistence, "_list_archive_dirs", return_value=dirs,
+        ), patch.object(
+            persistence, "_load_capital_json",
+            side_effect=lambda path: self.PAYLOADS.get(path.name),
+        ):
+            return persistence.load_capital_flow_series(
+                days=5, require_clean=require_clean,
+            )
+
+    def test_require_clean_skips_degraded_and_blocked_days(self):
+        sector_series, _ = self._run(require_clean=True)
+        self.assertEqual(
+            sector_series["AI视频"],
+            [("20261130", 8.0), ("20261201", 7.0)],
+        )
+
+    def test_default_keeps_all_days(self):
+        sector_series, _ = self._run(require_clean=False)
+        self.assertEqual(
+            sector_series["AI视频"],
+            [
+                ("20261130", 8.0),
+                ("20261201", 7.0),
+                ("20261202", 6.0),
+                ("20261203", 5.0),
+                ("20261204", 9.0),
+            ],
+        )
 
 
 if __name__ == "__main__":

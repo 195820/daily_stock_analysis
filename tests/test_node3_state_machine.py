@@ -1,0 +1,472 @@
+# -*- coding: utf-8 -*-
+"""Node 3 v2.0 状态机 / 语义卡 / 持仓告警单测（零网络）。"""
+
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
+from src.got.node3.state_machine import (  # noqa: E402
+    build_board_states,
+    build_holdings_alerts,
+    build_semantic_card,
+)
+
+STATE_KEYS = {
+    "board_code",
+    "board_name",
+    "capital_phase",
+    "layer1_flow",
+    "layer2_game",
+    "layer3_netflow",
+    "semantic_card",
+}
+
+ALERT_KEYS = {
+    "symbol",
+    "name",
+    "board_code",
+    "board_name",
+    "trigger",
+    "severity",
+    "detail",
+}
+
+
+def _universe(count=314):
+    return {
+        f"88{i:04d}": {"code": f"88{i:04d}", "name": f"板块{i}", "type": "concept"}
+        for i in range(count)
+    }
+
+
+def _state(phase="silent", name="板块0", divergence=None):
+    return {
+        "board_code": "88" + "0" * 4,
+        "board_name": name,
+        "capital_phase": phase,
+        "layer1_flow": {},
+        "layer2_game": {},
+        "layer3_netflow": {"divergence_tag": divergence} if divergence else {},
+        "semantic_card": "",
+    }
+
+
+class TestBuildBoardStates(unittest.TestCase):
+    def test_emits_every_universe_code(self):
+        universe = _universe(314)
+        states = build_board_states(universe, {}, {}, {})
+        self.assertEqual(len(states), 314)
+        self.assertEqual(set(states), set(universe))
+        for code, state in states.items():
+            self.assertEqual(set(state), STATE_KEYS)
+            self.assertEqual(state["board_code"], code)
+            self.assertEqual(state["board_name"], universe[code]["name"])
+            self.assertEqual(state["capital_phase"], "silent")
+            self.assertEqual(state["layer1_flow"], {})
+            self.assertEqual(state["layer2_game"], {})
+            self.assertEqual(state["layer3_netflow"], {})
+            self.assertIsInstance(state["semantic_card"], str)
+            self.assertTrue(state["semantic_card"])
+
+    def test_embeds_supplied_layer_dicts(self):
+        universe = {"880001": {"code": "880001", "name": "半导体", "type": "concept"}}
+        l1 = {"880001": {"amt_share_delta_3d": 0.01, "amt_share_pct_60d": 0.5}}
+        l2 = {"880001": {"position_game_tag": "inst_led"}}
+        l3 = {"880001": {"zscore_20d": 1.2}}
+        state = build_board_states(universe, l1, l2, l3)["880001"]
+        self.assertEqual(state["layer1_flow"], l1["880001"])
+        self.assertEqual(state["layer2_game"], l2["880001"])
+        self.assertEqual(state["layer3_netflow"], l3["880001"])
+
+    def test_climax_beats_all(self):
+        universe = {"880001": {"code": "880001", "name": "半导体"}}
+        l1 = {
+            "880001": {
+                "amt_share_pct_60d": 0.95,
+                "amt_ratio_20d": 1.5,
+                "amt_share_delta_3d": -0.02,
+                "up_breadth": 0.3,
+                "leader_continuity_3d": False,
+            }
+        }
+        l2 = {"880001": {"position_game_tag": "margin_chasing_risk"}}
+        l3 = {"880001": {"divergence_tag": "distributing"}}
+        state = build_board_states(universe, l1, l2, l3)["880001"]
+        self.assertEqual(state["capital_phase"], "climax")
+
+    def test_climax_via_margin_chasing_tag(self):
+        universe = {"880001": {"code": "880001", "name": "半导体"}}
+        l1 = {"880001": {"amt_share_pct_60d": 0.91, "amt_ratio_20d": 1.0}}
+        l2 = {"880001": {"position_game_tag": "margin_chasing_risk"}}
+        state = build_board_states(universe, l1, l2, {})["880001"]
+        self.assertEqual(state["capital_phase"], "climax")
+
+    def test_fading_leader_break(self):
+        universe = {"880001": {"code": "880001", "name": "半导体"}}
+        l1 = {
+            "880001": {
+                "leader_continuity_3d": False,
+                "amt_share_delta_3d": -0.01,
+                "up_breadth": 0.6,
+                "amt_share_pct_60d": 0.5,
+            }
+        }
+        state = build_board_states(universe, l1, {}, {})["880001"]
+        self.assertEqual(state["capital_phase"], "fading")
+
+    def test_fading_distributing_divergence_only(self):
+        universe = {"880001": {"code": "880001", "name": "半导体"}}
+        l3 = {"880001": {"divergence_tag": "distributing", "zscore_20d": -1.2}}
+        state = build_board_states(universe, {}, {}, l3)["880001"]
+        self.assertEqual(state["capital_phase"], "fading")
+
+    def test_fading_outflow_with_weak_breadth(self):
+        universe = {"880001": {"code": "880001", "name": "半导体"}}
+        l1 = {"880001": {"amt_share_delta_3d": -0.005, "up_breadth": 0.44}}
+        state = build_board_states(universe, l1, {}, {})["880001"]
+        self.assertEqual(state["capital_phase"], "fading")
+
+    def test_fading_beats_confirming_when_diverging(self):
+        universe = {"880001": {"code": "880001", "name": "半导体"}}
+        l1 = {
+            "880001": {
+                "amt_share_delta_3d": 0.02,
+                "pv_confirm_score": 0.4,
+                "up_breadth": 0.7,
+                "ex_top2_median_ret": 0.02,
+                "leader_continuity_3d": True,
+                "amt_share_pct_60d": 0.6,
+            }
+        }
+        l3 = {"880001": {"divergence_tag": "distributing"}}
+        state = build_board_states(universe, l1, {}, l3)["880001"]
+        self.assertEqual(state["capital_phase"], "fading")
+
+    def test_confirming(self):
+        universe = {"880001": {"code": "880001", "name": "半导体"}}
+        l1 = {
+            "880001": {
+                "amt_share_delta_3d": 0.01,
+                "pv_confirm_score": 0.3,
+                "up_breadth": 0.68,
+                "ex_top2_median_ret": 0.018,
+                "leader_continuity_3d": True,
+                "amt_share_pct_60d": 0.72,
+            }
+        }
+        l2 = {"880001": {"position_game_tag": "inst_led"}}
+        state = build_board_states(universe, l1, l2, {})["880001"]
+        self.assertEqual(state["capital_phase"], "confirming")
+
+    def test_confirming_allows_unknown_leader(self):
+        universe = {"880001": {"code": "880001", "name": "半导体"}}
+        l1 = {
+            "880001": {
+                "amt_share_delta_3d": 0.01,
+                "pv_confirm_score": 0.2,
+                "up_breadth": 0.56,
+                "ex_top2_median_ret": 0.001,
+                "amt_share_pct_60d": 0.5,
+            }
+        }
+        state = build_board_states(universe, l1, {}, {})["880001"]
+        self.assertEqual(state["capital_phase"], "confirming")
+
+    def test_confirming_requires_non_negative_ex_top2(self):
+        universe = {"880001": {"code": "880001", "name": "半导体"}}
+        l1 = {
+            "880001": {
+                "amt_share_delta_3d": 0.01,
+                "pv_confirm_score": 0.3,
+                "up_breadth": 0.6,
+                "ex_top2_median_ret": -0.001,
+                "leader_continuity_3d": True,
+                "amt_share_pct_60d": 0.5,
+            }
+        }
+        state = build_board_states(universe, l1, {}, {})["880001"]
+        self.assertNotEqual(state["capital_phase"], "confirming")
+
+    def test_confirming_beats_probing(self):
+        universe = {"880001": {"code": "880001", "name": "半导体"}}
+        l1 = {
+            "880001": {
+                "amt_share_delta_3d": 0.01,
+                "pv_confirm_score": 0.3,
+                "up_breadth": 0.6,
+                "ex_top2_median_ret": 0.01,
+                "amt_share_pct_60d": 0.6,
+            }
+        }
+        state = build_board_states(universe, l1, {}, {})["880001"]
+        self.assertEqual(state["capital_phase"], "confirming")
+
+    def test_probing(self):
+        universe = {"880001": {"code": "880001", "name": "半导体"}}
+        l1 = {
+            "880001": {
+                "amt_share_delta_3d": 0.01,
+                "pv_confirm_score": 0.0,
+                "up_breadth": 0.4,
+                "amt_share_pct_60d": 0.5,
+            }
+        }
+        state = build_board_states(universe, l1, {}, {})["880001"]
+        self.assertEqual(state["capital_phase"], "probing")
+
+    def test_silent_when_no_signal(self):
+        universe = {"880001": {"code": "880001", "name": "半导体"}}
+        state = build_board_states(universe, {}, {}, {})["880001"]
+        self.assertEqual(state["capital_phase"], "silent")
+
+    def test_silent_on_nan_and_none(self):
+        universe = {"880001": {"code": "880001", "name": "半导体"}}
+        l1 = {
+            "880001": {
+                "amt_share_pct_60d": float("nan"),
+                "amt_share_delta_3d": None,
+                "up_breadth": float("inf"),
+                "leader_continuity_3d": None,
+            }
+        }
+        state = build_board_states(universe, l1, {}, {})["880001"]
+        self.assertEqual(state["capital_phase"], "silent")
+        self.assertIsNone(state["layer1_flow"]["amt_share_pct_60d"])
+        self.assertIsNone(state["layer1_flow"]["up_breadth"])
+
+
+class TestSemanticCard(unittest.TestCase):
+    def test_card_bounded_and_clean(self):
+        state = {
+            "capital_phase": "confirming",
+            "layer1_flow": {
+                "amt_share": 0.0482,
+                "amt_share_delta_3d": 0.0065,
+                "amt_share_pct_60d": 0.72,
+                "up_breadth": 0.68,
+                "ex_top2_median_ret": 0.018,
+                "leader_continuity_3d": True,
+            },
+            "layer2_game": {
+                "position_game_tag": "inst_led",
+                "inst_net_buy_count": 4,
+                "margin_growth_3d": 0.014,
+            },
+            "layer3_netflow": {
+                "capital_flow_missing": False,
+                "flow_ratio": 0.031,
+                "zscore_20d": 1.85,
+                "streak_days": 3,
+                "divergence_tag": "aligned",
+            },
+        }
+        card = build_semantic_card(state)
+        self.assertLessEqual(len(card), 80)
+        self.assertIn("阶段:确认", card)
+        self.assertIn("流动:3日蓄水(占比P72)", card)
+        for token in ("None", "none", "NaN", "nan", "inf"):
+            self.assertNotIn(token, card)
+        self.assertFalse(card.endswith("|"))
+        self.assertFalse(card.endswith(" "))
+
+    def test_card_omits_unavailable_segments(self):
+        card = build_semantic_card({"capital_phase": "silent"})
+        self.assertEqual(card, "阶段:静默")
+
+    def test_card_percentages_are_ints_and_z_signed(self):
+        state = {
+            "capital_phase": "probing",
+            "layer1_flow": {
+                "amt_share_delta_3d": 0.01,
+                "amt_share_pct_60d": 0.68,
+                "up_breadth": 0.678,
+                "ex_top2_median_ret": 0.0184,
+            },
+            "layer2_game": {},
+            "layer3_netflow": {"streak_days": 3, "zscore_20d": 1.85},
+        }
+        card = build_semantic_card(state)
+        self.assertIn("占比P68", card)
+        self.assertIn("68%上涨", card)
+        self.assertIn("去头+1.8%", card)
+        self.assertIn("净流:3日连入(Z=+1.85)", card)
+        self.assertLessEqual(len(card), 80)
+
+    def test_card_never_leaks_nan(self):
+        state = {
+            "capital_phase": "climax",
+            "layer1_flow": {
+                "amt_share_delta_3d": float("nan"),
+                "amt_share_pct_60d": float("inf"),
+                "up_breadth": float("nan"),
+                "ex_top2_median_ret": float("nan"),
+            },
+            "layer2_game": {"margin_growth_1d": float("nan")},
+            "layer3_netflow": {"zscore_20d": float("nan"), "streak_days": None},
+        }
+        card = build_semantic_card(state)
+        self.assertEqual(card, "阶段:高潮")
+        self.assertLessEqual(len(card), 80)
+
+    def test_card_distributing_and_margin_labels(self):
+        state = {
+            "capital_phase": "fading",
+            "layer1_flow": {"amt_share_delta_3d": -0.01, "amt_share_pct_60d": 0.92},
+            "layer2_game": {
+                "position_game_tag": "margin_chasing_risk",
+                "margin_growth_1d": 0.04,
+                "block_trade_discount_alert": True,
+            },
+            "layer3_netflow": {
+                "divergence_tag": "distributing",
+                "zscore_20d": -1.4,
+            },
+        }
+        card = build_semantic_card(state)
+        self.assertIn("阶段:退潮", card)
+        self.assertIn("流动:3日失血(占比P92)", card)
+        self.assertIn("融资接盘", card)
+        self.assertIn("派发背离", card)
+        self.assertLessEqual(len(card), 80)
+
+
+class TestHoldingsAlerts(unittest.TestCase):
+    def test_empty_holdings(self):
+        self.assertEqual(build_holdings_alerts({"positions": []}, {}), [])
+        self.assertEqual(build_holdings_alerts(None, {}), [])
+
+    def test_fading_board_alert_from_supply(self):
+        holdings = {"positions": [{"symbol": "000001", "name": "平安银行"}]}
+        states = {"880001": _state(phase="fading", name="银行")}
+        supply = {"stocks": {"000001": {"board_codes": ["880001"]}}}
+        alerts = build_holdings_alerts(holdings, states, supply=supply)
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(set(alerts[0]), ALERT_KEYS)
+        self.assertEqual(alerts[0]["symbol"], "000001")
+        self.assertEqual(alerts[0]["board_code"], "880001")
+        self.assertEqual(alerts[0]["board_name"], "银行")
+        self.assertEqual(alerts[0]["trigger"], "board_fading")
+
+    def test_distributing_divergence_alert(self):
+        holdings = {"positions": [{"symbol": "000001"}]}
+        states = {"880001": _state(name="银行", divergence="distributing")}
+        supply = {"stocks": {"000001": {"board_codes": ["880001"]}}}
+        alerts = build_holdings_alerts(holdings, states, supply=supply)
+        triggers = {a["trigger"] for a in alerts}
+        self.assertIn("distributing_divergence", triggers)
+
+    def test_dedupe_symbol_trigger_across_boards(self):
+        holdings = {"positions": [{"symbol": "000001"}]}
+        states = {
+            "880001": _state(phase="fading", name="银行"),
+            "880002": _state(phase="fading", name="金融"),
+        }
+        supply = {"stocks": {"000001": {"board_codes": ["880002", "880001"]}}}
+        alerts = build_holdings_alerts(holdings, states, supply=supply)
+        fading = [a for a in alerts if a["trigger"] == "board_fading"]
+        self.assertEqual(len(fading), 1)
+        self.assertEqual(fading[0]["board_code"], "880001")  # 排序后首个
+
+    def test_sector_name_fallback_with_alias(self):
+        holdings = {
+            "positions": [{"symbol": "000001", "sector_name": "半导体概念"}]
+        }
+        universe = {"880001": {"code": "880001", "name": "半导体"}}
+        states = {"880001": _state(phase="fading", name="半导体")}
+        alerts = build_holdings_alerts(
+            holdings, states, universe=universe, supply={"stocks": {}}
+        )
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0]["trigger"], "board_fading")
+        self.assertEqual(alerts[0]["board_code"], "880001")
+
+    def test_block_trade_fraction_discount(self):
+        holdings = {"positions": [{"symbol": "000001"}]}
+        position = {
+            "stocks": {
+                "000001": {
+                    "block_trade": {"amount": 1.2, "discount": -0.052, "deals": 3}
+                }
+            }
+        }
+        alerts = build_holdings_alerts(holdings, {}, position=position)
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0]["trigger"], "block_trade_discount")
+
+    def test_block_trade_percent_discount(self):
+        holdings = {"positions": [{"symbol": "000001"}]}
+        position = {
+            "stocks": {"000001": {"block_trade": {"amount": 2.0, "discount": -5.2}}}
+        }
+        alerts = build_holdings_alerts(holdings, {}, position=position)
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0]["trigger"], "block_trade_discount")
+
+    def test_block_trade_shallow_or_zero_amount_skipped(self):
+        position = {
+            "stocks": {
+                "000001": {"block_trade": {"amount": 1.0, "discount": -3.0}},
+                "000002": {"block_trade": {"amount": 0.0, "discount": -9.0}},
+            }
+        }
+        holdings = {"positions": [{"symbol": "000001"}, {"symbol": "000002"}]}
+        alerts = build_holdings_alerts(holdings, {}, position=position)
+        self.assertEqual(alerts, [])
+
+    def test_institution_net_sell(self):
+        holdings = {"positions": [{"symbol": "000001"}]}
+        position = {
+            "stocks": {
+                "000001": {
+                    "institution": {
+                        "net": -0.6,
+                        "buy_seats": 2,
+                        "sell_seats": 3,
+                        "buy": 1.0,
+                        "sell": 1.6,
+                    }
+                }
+            }
+        }
+        alerts = build_holdings_alerts(holdings, {}, position=position)
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0]["trigger"], "inst_net_sell")
+
+    def test_institution_requires_seat_majority(self):
+        holdings = {"positions": [{"symbol": "000001"}]}
+        position = {
+            "stocks": {
+                "000001": {
+                    "institution": {"net": -0.8, "buy_seats": 4, "sell_seats": 2}
+                }
+            }
+        }
+        alerts = build_holdings_alerts(holdings, {}, position=position)
+        self.assertEqual(alerts, [])
+
+    def test_dedupe_same_symbol_duplicate_positions(self):
+        holdings = {
+            "positions": [
+                {"symbol": "000001"},
+                {"symbol": "000001", "name": "平安银行"},
+            ]
+        }
+        position = {
+            "stocks": {"000001": {"block_trade": {"amount": 1.5, "discount": -6.0}}}
+        }
+        alerts = build_holdings_alerts(holdings, {}, position=position)
+        self.assertEqual(len(alerts), 1)
+
+    def test_alert_keys_are_exact(self):
+        holdings = {"positions": [{"symbol": "000001"}]}
+        states = {"880001": _state(phase="fading")}
+        supply = {"stocks": {"000001": {"board_codes": ["880001"]}}}
+        alerts = build_holdings_alerts(holdings, states, supply=supply)
+        for alert in alerts:
+            self.assertEqual(set(alert), ALERT_KEYS)
+
+
+if __name__ == "__main__":
+    unittest.main()

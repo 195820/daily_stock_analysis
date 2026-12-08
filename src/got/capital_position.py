@@ -355,6 +355,8 @@ def build_position_block(
     as_of: dict[str, Optional[str]],
     flow_date: Optional[date] = None,
     board_map: Optional[dict] = None,
+    stock_boards: Optional[dict] = None,
+    sse_margin_missing: bool = False,
 ) -> Optional[dict]:
     """四类规范化记录 → evidence.position。
 
@@ -373,6 +375,9 @@ def build_position_block(
         flow_date: 板块流向（今日快照）的日期，用于算 lag 与写对齐契约
         board_map: `board_constituents.load_board_map()` 的产物；有则把个股读数
             聚合到板块（industry 可加总 / concept 标 overlapping），无则跳过
+        stock_boards: ``{stock_code: [board_code, ...]}``（Node 2 314 词表）；有则
+            在 **120 条截断之前** 用全量个股聚合 ``boards_by_code``
+        sse_margin_missing: 当日 SSE 两融缓存缺失标记（T-1 缓存未刷新）
     """
     stocks: dict[str, dict] = {}
 
@@ -515,6 +520,76 @@ def build_position_block(
     # ── 板块级方位：用截断前的全量个股聚合（成分表存在时） ──
     boards = rollup_positions(stocks, board_map) if board_map else None
 
+    # ── Node 2 314 词表口径：截断前全量聚合，避免 120 条上限吞掉小票所在板块 ──
+    boards_by_code: dict[str, dict] = {}
+    if stock_boards:
+        for code, slot in stocks.items():
+            for board_code in stock_boards.get(code) or ():
+                board_code = str(board_code or "").strip()
+                if not board_code:
+                    continue
+                row = boards_by_code.setdefault(board_code, {
+                    "stocks": 0,
+                    "leverage_net": 0.0,
+                    "leverage_balance": 0.0,
+                    "institution_net": 0.0,
+                    "institution_buy_count": 0,
+                    "institution_sell_count": 0,
+                    "institution_buy_amt": 0.0,
+                    "institution_sell_amt": 0.0,
+                    "hot_money_net": 0.0,
+                    "hot_money_count": 0,
+                    "block_trade_amount": 0.0,
+                    "block_trade_discount_amt": 0.0,
+                    "block_trade_count": 0,
+                })
+                row["stocks"] += 1
+
+                leverage = slot.get("leverage") or {}
+                if leverage.get("net") is not None:
+                    row["leverage_net"] += leverage["net"]
+                if leverage.get("balance") is not None:
+                    row["leverage_balance"] += leverage["balance"]
+
+                institution = slot.get("institution") or {}
+                inst_net = institution.get("net")
+                if inst_net is not None:
+                    row["institution_net"] += inst_net
+                    if inst_net > 0:
+                        row["institution_buy_count"] += 1
+                        row["institution_buy_amt"] += inst_net
+                    elif inst_net < 0:
+                        row["institution_sell_count"] += 1
+                        row["institution_sell_amt"] += abs(inst_net)
+
+                hot_money = slot.get("hot_money") or {}
+                if hot_money:
+                    row["hot_money_count"] += 1
+                    if hot_money.get("net") is not None:
+                        row["hot_money_net"] += hot_money["net"]
+
+                block_trade = slot.get("block_trade") or {}
+                if block_trade:
+                    amount = block_trade.get("amount") or 0.0
+                    row["block_trade_amount"] += amount
+                    discount = block_trade.get("discount")
+                    # 折溢率可能以百分比（-5.2）或小数（-0.052）出现 → 统一成百分比
+                    discount_pct = (
+                        discount * 100.0 if discount is not None and abs(discount) <= 1.0
+                        else discount
+                    )
+                    # 高折价大宗成交额合计：只计折价 ≥5% 的成交额，不乘折价率
+                    if discount_pct is not None and discount_pct <= -5.0:
+                        row["block_trade_discount_amt"] += amount
+                    row["block_trade_count"] += int(block_trade.get("deals") or 0)
+
+        for row in boards_by_code.values():
+            for key in ("leverage_net", "leverage_balance", "institution_net",
+                        "institution_buy_amt", "institution_sell_amt", "hot_money_net",
+                        "block_trade_amount", "block_trade_discount_amt"):
+                row[key] = round(row[key], 4)
+        boards_by_code = dict(sorted(boards_by_code.items()))
+
     # 稀缺类型优先保留：龙虎榜/机构/大宗个股数量有限（数十只），若按活跃度截断会被
     # 两融大票挤掉 → 先保这些票，剩余额度再按活跃度补两融-only 的票。
     def _has_rare_type(slot: dict) -> bool:
@@ -544,6 +619,8 @@ def build_position_block(
         "as_of": as_of,
         "alignment": alignment,
         "boards": boards,
+        "boards_by_code": boards_by_code,
+        "sse_margin_missing": bool(sse_margin_missing),
         "board_mapping": (
             f"files:{board_map['path']} ({board_map['meta']['stocks']} 股 / "
             f"{board_map['meta']['boards']} 板, skipped "
@@ -561,6 +638,13 @@ def build_position_block(
 # IO 编排
 # =============================================================================
 
+def _load_sse_margin_cached(day: date) -> Optional[dict]:
+    """默认 SSE 两融读取器：只读本地 T-1 缓存，不触网（延迟导入避免循环依赖）。"""
+    from src.got.node3.margin_cache import load_sse_margin
+
+    return load_sse_margin(day)
+
+
 def compute_position_block(
     as_of_day: Optional[date] = None,
     *,
@@ -570,11 +654,18 @@ def compute_position_block(
     fetch_block_trade: Optional[Any] = None,
     flow_date: Optional[date] = None,
     use_board_map: bool = True,
+    stock_boards: Optional[dict] = None,
+    sse_margin_loader: Optional[Any] = None,
+    fetch_sse_inline: bool = False,
 ) -> Optional[dict]:
     """拉取三类资金并组装修。任一源失败只降级该类型，全失败返回 None。
 
     ``flow_date`` 是板块流向（今日快照）的日期；缺省取 ``as_of_day``。
     两融固定落在上一交易日（T+1 披露），由 ``alignment`` 显式标注 lag。
+
+    SSE 两融**只读本地 T-1 缓存**（``sse_margin_loader``，缺省
+    ``margin_cache.load_sse_margin``），13:30 主链不调用 ``ak.stock_margin_detail_sse``；
+    仅 ``fetch_sse_inline=True`` 的手动刷新路径才触网。SZSE 两融仍走 inline 接口。
     """
     day = as_of_day or date.today()
     ymd = day.strftime("%Y%m%d")
@@ -593,26 +684,64 @@ def compute_position_block(
     margin_ymd = margin_day.strftime("%Y%m%d") if margin_day else None
     margin_prev_ymd = margin_prev_day.strftime("%Y%m%d") if margin_prev_day else None
 
-    margin_df_sse = margin_df_szse = prev_sse = prev_szse = None
-    if fetch_margin is not None and margin_ymd:
+    margin: dict[str, dict] = {}
+    margin_prev: dict[str, dict] = {}
+    sse_margin_missing = False
+    # 显式 loader / inline 刷新也可单独开启 SSE 缓存读取（不连带 SZSE 网络调用）
+    sse_enabled = bool(fetch_margin) or sse_margin_loader is not None or fetch_sse_inline
+    if sse_enabled and margin_ymd:
+        # ── SSE：T-1 本地缓存（主链零网络）；手动刷新路径才 inline 抓取 ──
+        if fetch_sse_inline:
+            from src.got.node3 import margin_cache
+            try:
+                margin = dict(margin_cache.refresh_sse_margin(margin_day) or {})
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[Node 3 位置] SSE 两融手动刷新失败（{margin_ymd}）: {e}")
+                margin = {}
+            if margin_prev_day:
+                try:
+                    margin_prev = dict(margin_cache.refresh_sse_margin(margin_prev_day) or {})
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(
+                        f"[Node 3 位置] SSE 两融前一日手动刷新失败（{margin_prev_ymd}）: {e}"
+                    )
+                    margin_prev = {}
+        else:
+            loader = sse_margin_loader or _load_sse_margin_cached
+            try:
+                margin = dict(loader(margin_day) or {})
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[Node 3 位置] SSE 两融缓存读取失败（{margin_ymd}）: {e}")
+                margin = {}
+            if margin_prev_day:
+                try:
+                    margin_prev = dict(loader(margin_prev_day) or {})
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(
+                        f"[Node 3 位置] SSE 两融前一日缓存读取失败（{margin_prev_ymd}）: {e}"
+                    )
+                    margin_prev = {}
+        sse_margin_missing = not margin
+
+    if fetch_margin and margin_ymd:
+        # ── SZSE：仍走 inline 接口（< 2s，稳定） ──
+        margin_df_szse = prev_szse = None
         try:
             import akshare as ak
-            margin_df_sse = ak.stock_margin_detail_sse(date=margin_ymd)
             margin_df_szse = ak.stock_margin_detail_szse(date=margin_ymd)
         except Exception as e:  # noqa: BLE001
-            logger.warning(f"[Node 3 位置] 两融明细获取失败（{margin_ymd}）: {e}")
-            margin_df_sse = margin_df_szse = None
-        if margin_prev_ymd and (margin_df_sse is not None or margin_df_szse is not None):
+            logger.warning(f"[Node 3 位置] SZSE 两融明细获取失败（{margin_ymd}）: {e}")
+            margin_df_szse = None
+        if margin_prev_ymd:
             try:
                 import akshare as ak
-                prev_sse = ak.stock_margin_detail_sse(date=margin_prev_ymd)
                 prev_szse = ak.stock_margin_detail_szse(date=margin_prev_ymd)
             except Exception as e:  # noqa: BLE001
-                logger.warning(f"[Node 3 位置] 两融前一日明细获取失败（{margin_prev_ymd}）: {e}")
-                prev_sse = prev_szse = None
+                logger.warning(f"[Node 3 位置] SZSE 两融前一日明细获取失败（{margin_prev_ymd}）: {e}")
+                prev_szse = None
 
-    margin = _merge_margin_frames([("sse", margin_df_sse), ("szse", margin_df_szse)])
-    margin_prev = _merge_margin_frames([("sse_prev", prev_sse), ("szse_prev", prev_szse)])
+        margin.update(_merge_margin_frames([("szse", margin_df_szse)]))
+        margin_prev.update(_merge_margin_frames([("szse_prev", prev_szse)]))
 
     billboard: dict[str, dict] = {}
     billboard_iso: Optional[str] = None
@@ -675,4 +804,6 @@ def compute_position_block(
         },
         flow_date=flow_date or day,
         board_map=board_map,
+        stock_boards=stock_boards,
+        sse_margin_missing=sse_margin_missing,
     )

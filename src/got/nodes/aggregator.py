@@ -421,7 +421,7 @@ class AggregatorNode:
         # 不参与 TOP-N 名额竞争、不进选股池、不改 position_limit/埋伏池。
         holdings_intel: list[SectorIntel] = []
         try:
-            holdings_intel = self._build_holdings_intel(sector, sector_intels, holdings)
+            holdings_intel = self._build_holdings_intel(sector, sector_intels, holdings, capital=capital)
         except Exception as exc:  # noqa: BLE001 — 供数旁挂，失败不阻断聚合
             logger.warning("[Node 6] holdings_intel 构建失败（已忽略）: %s", exc)
             holdings_intel = []
@@ -730,6 +730,8 @@ class AggregatorNode:
             conflict_summary_shadow=conflict_summary_shadow_dict,
             # Node 3 位置轴消费视图（2026-11-25）：纯供数，零评分改动
             capital_position=self._build_capital_position_context(capital),
+            # Node 3 v2.0 板级资金观察视图：纯供数，零评分改动
+            capital_game_view=self._build_capital_game_view(capital),
         )
 
         # P2-b：主题观察提醒（trace-only；GOT_THEME_LEDGER=off 缺省不产出、不改任何字段）
@@ -1560,6 +1562,7 @@ class AggregatorNode:
         sector: SectorContext,
         confirmed: list[SectorIntel],
         holdings,
+        capital: Optional[CapitalContext] = None,
     ) -> list[SectorIntel]:
         """持仓诉求板块 → 专属 SectorIntel（`sector_role="holding"`）。
 
@@ -1580,6 +1583,55 @@ class AggregatorNode:
             return []
 
         from src.got.board_aliases import normalize_sector_name
+
+        # Node 3 v2.0 板级资金状态（纯观测挂载，不进评分；capital=None 时全部保持 None）
+        cap_states = getattr(capital, "board_capital_state", None) or {}
+        state_by_code: dict[str, Any] = {}
+        state_by_name: dict[str, Any] = {}
+        for cap_code, cap_state in cap_states.items():
+            code_key = str(cap_code or "").strip()
+            if not code_key or cap_state is None:
+                continue
+            state_by_code[code_key] = cap_state
+            cap_name = str(getattr(cap_state, "board_name", "") or "").strip()
+            if cap_name:
+                state_by_name.setdefault(normalize_sector_name(cap_name), cap_state)
+        cap_alerts = [
+            a for a in (getattr(capital, "holdings_capital_alerts", None) or [])
+            if isinstance(a, dict)
+        ] if capital is not None else []
+        symbol_sector: dict[str, set[str]] = {}
+        for pos in (getattr(holdings, "positions", None) or []):
+            pos_symbol = str(getattr(pos, "symbol", "") or "").strip()
+            pos_sector = normalize_sector_name(str(getattr(pos, "sector_name", "") or ""))
+            if pos_symbol and pos_sector:
+                symbol_sector.setdefault(pos_symbol, set()).add(pos_sector)
+
+        def _capital_fields(board_code: str, board_name: str) -> tuple:
+            """返回 (capital_phase, capital_semantic_card, capital_alert)。"""
+            state = state_by_code.get(str(board_code or "").strip())
+            norm_name = normalize_sector_name(str(board_name or ""))
+            if state is None and norm_name:
+                state = state_by_name.get(norm_name)
+            phase = getattr(state, "capital_phase", None) if state is not None else None
+            card = (getattr(state, "semantic_card", None) or None) if state is not None else None
+            triggers: list[str] = []
+            for alert in cap_alerts:
+                a_code = str(alert.get("board_code") or "").strip()
+                a_name = normalize_sector_name(str(alert.get("board_name") or ""))
+                a_symbol = str(alert.get("symbol") or "").strip()
+                matched = bool(board_code and a_code and a_code == board_code)
+                if not matched and norm_name and a_name and a_name == norm_name:
+                    matched = True
+                if not matched and norm_name and a_symbol and norm_name in symbol_sector.get(a_symbol, set()):
+                    matched = True
+                if not matched:
+                    continue
+                trigger = str(alert.get("trigger") or "").strip()
+                if trigger:
+                    triggers.append(f"{a_symbol}:{trigger}" if a_symbol else trigger)
+            alert_text = "；".join(sorted(set(triggers))) or None
+            return phase, card, alert_text
 
         confirmed_names = {s.sector_name for s in (confirmed or []) if s.sector_name}
         confirmed_norm = {normalize_sector_name(n) for n in confirmed_names}
@@ -1610,6 +1662,7 @@ class AggregatorNode:
                 strength = strength_lookup.get(wish)
                 if strength is None:
                     continue
+                cap_phase, cap_card, cap_alert = _capital_fields("", wish)
                 results.append(SectorIntel(
                     sector_name=wish,
                     sector_type="concept",
@@ -1623,8 +1676,14 @@ class AggregatorNode:
                     reasoning=f"{wish}: 持仓补入（仅强度，无生命周期）",
                     selection_source="holdings",
                     policy_version=self._node6_policy_version,
+                    capital_phase=cap_phase,
+                    capital_semantic_card=cap_card,
+                    capital_alert=cap_alert,
                 ))
                 continue
+            cap_phase, cap_card, cap_alert = _capital_fields(
+                getattr(detail, "code", "") or "", detail.name,
+            )
             results.append(SectorIntel(
                 sector_name=detail.name,
                 sector_code=getattr(detail, "code", "") or "",
@@ -1653,6 +1712,9 @@ class AggregatorNode:
                 selection_source="holdings",
                 ma60_bias=self._ma60_bias_of(detail),
                 policy_version=self._node6_policy_version,
+                capital_phase=cap_phase,
+                capital_semantic_card=cap_card,
+                capital_alert=cap_alert,
             ))
         return results
 
@@ -5644,6 +5706,86 @@ class AggregatorNode:
     # =========================================================================
     # 辅助方法
     # =========================================================================
+
+    # ── Node 3 v2.0 板级资金状态 → Node 6 观测视图 ──
+    @staticmethod
+    def _build_capital_game_view(capital: Optional[CapitalContext]) -> Optional[dict]:
+        """Node 3 v2.0 板级资金状态 → Node 6 观测视图（零决策改动）。
+
+        `board_capital_state` 为空/缺失 → None（旧归档与 Node 3 降级路径不产生该键）。
+        排序确定性：top_confirming 按 pv_confirm_score/amt_share_delta_3d 降序，
+        top_fading 按 amt_share_delta_3d/flow_ratio 升序，同值回退 board_code。
+        """
+        states = getattr(capital, "board_capital_state", None) or {}
+        if not states:
+            return None
+
+        def _num(value) -> Optional[float]:
+            if value is None:
+                return None
+            try:
+                out = float(value)
+            except (TypeError, ValueError):
+                return None
+            return out if math.isfinite(out) else None
+
+        phase_counts: dict[str, int] = {}
+        rows: list[dict] = []
+        for board_code in sorted(str(code) for code in states):
+            state = states.get(board_code)
+            if state is None:
+                continue
+            layer1 = getattr(state, "layer1_flow", None) or {}
+            layer2 = getattr(state, "layer2_game", None) or {}
+            layer3 = getattr(state, "layer3_netflow", None) or {}
+            phase = getattr(state, "capital_phase", None) or "silent"
+            phase_counts[phase] = phase_counts.get(phase, 0) + 1
+            rows.append({
+                "board_code": board_code,
+                "board_name": getattr(state, "board_name", "") or "",
+                "capital_phase": phase,
+                "position_game_tag": layer2.get("position_game_tag"),
+                "amt_share_delta_3d": _num(layer1.get("amt_share_delta_3d")),
+                "pv_confirm_score": _num(layer1.get("pv_confirm_score")),
+                "flow_ratio": _num(layer3.get("flow_ratio")),
+                "divergence_tag": layer3.get("divergence_tag"),
+                "semantic_card": getattr(state, "semantic_card", "") or "",
+            })
+
+        def _confirm_key(row: dict) -> tuple:
+            return (
+                -(row["pv_confirm_score"] or 0.0),
+                -(row["amt_share_delta_3d"] or 0.0),
+                row["board_code"],
+            )
+
+        def _fade_key(row: dict) -> tuple:
+            return (
+                row["amt_share_delta_3d"] if row["amt_share_delta_3d"] is not None else 0.0,
+                row["flow_ratio"] if row["flow_ratio"] is not None else 0.0,
+                row["board_code"],
+            )
+
+        confirming = sorted(
+            (r for r in rows if r["capital_phase"] == "confirming"), key=_confirm_key,
+        )[:8]
+        fading = sorted(
+            (r for r in rows if r["capital_phase"] == "fading"), key=_fade_key,
+        )[:8]
+        alerts = [dict(a) for a in (getattr(capital, "holdings_capital_alerts", None) or []) if isinstance(a, dict)]
+        alerts.sort(key=lambda a: (
+            str(a.get("symbol") or ""),
+            str(a.get("trigger") or ""),
+            str(a.get("board_code") or ""),
+        ))
+        return {
+            "migration_summary": getattr(capital, "migration_summary", None),
+            "phase_counts": {k: phase_counts[k] for k in sorted(phase_counts)},
+            "top_confirming": confirming,
+            "top_fading": fading,
+            "holdings_alerts": alerts,
+            "data_quality_metrics": dict(getattr(capital, "data_quality_metrics", None) or {}),
+        }
 
     # ── Node 3 位置轴 → Node 6 消费视图（2026-11-25）──
     @staticmethod

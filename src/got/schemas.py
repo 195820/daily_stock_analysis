@@ -549,6 +549,26 @@ class SectorContext(BaseModel):
     )
 
 
+class BoardCapitalState(BaseModel):
+    """Node 3 v2 板块级资金状态（按 Node 2 board_code 索引，314 板块口径）。
+
+    layer1_flow=份额迁移/宽度/龙头延续（谁在买），layer2_game=多主体博弈
+    （杠杆/机构/游资/大宗），layer3_netflow=净流入与背离。仅观测供数，
+    不改 institutional_score。
+    """
+    board_code: str
+    board_name: str = ""
+    capital_phase: str = Field(
+        default="silent",
+        description="silent / probing / confirming / climax / fading（按 climax > fading > "
+                    "confirming > probing > silent 优先级唯一判定）",
+    )
+    layer1_flow: dict = Field(default_factory=dict, description="Layer 1：份额迁移/宽度/龙头延续读数")
+    layer2_game: dict = Field(default_factory=dict, description="Layer 2：多主体博弈读数（杠杆/机构/游资/大宗）")
+    layer3_netflow: dict = Field(default_factory=dict, description="Layer 3：净流入/广度/背离读数")
+    semantic_card: str = Field(default="", description="≤80 中文字符的单行语义卡（禁止 None/nan 文本）")
+
+
 class CapitalEvidence(BaseModel):
     """资金面证据（实时 T+0 维度）"""
     sector_flow: Optional[dict] = None        # 概念/行业板块资金流
@@ -578,7 +598,11 @@ class CapitalEvidence(BaseModel):
 
 class CapitalContext(BaseModel):
     """Node 3 输出：资金面分析上下文"""
-    status: str = Field(..., description="normal / degraded / failed")
+    status: str = Field(
+        ...,
+        description="normal / degraded / degraded_industry_only / degraded_concept_only / "
+                    "degraded_no_netflow / failed",
+    )
     institutional_attitude: str = Field(..., description="bullish / bearish / neutral")
     institutional_score: float = Field(..., ge=-1.0, le=1.0)
     # 2026-10-14 裁决（backlog §1.J 二）删除 `confidence_multiplier`：DDE 摘除 + 北向永久豁免后
@@ -593,6 +617,26 @@ class CapitalContext(BaseModel):
     missing_dimensions: list[str] = Field(default_factory=list)
     reasoning: Optional[str] = None
     data_quality: DataQuality = Field(default_factory=DataQuality)
+    # ── Node 3 v2 板块级资金状态机（2026-12-08，零 LLM）──
+    board_capital_state: dict[str, BoardCapitalState] = Field(
+        default_factory=dict,
+        description="板块级资金状态，key=Node 2 board_code（314 口径）；只作观测供数，"
+                    "不改 institutional_score/institutional_attitude 旧链路。",
+    )
+    migration_summary: Optional[dict] = Field(
+        default=None,
+        description="份额迁移汇总（industry→concept 迁移/叶行业读数）: "
+                    "{industry_share, concept_share, delta, winner_groups, note}；缺失=None。",
+    )
+    holdings_capital_alerts: list[dict] = Field(
+        default_factory=list,
+        description="持仓板块资金告警行: {symbol, name, board_code, board_name, trigger, "
+                    "severity, detail}；无持仓/无触发=空列表。",
+    )
+    data_quality_metrics: dict = Field(
+        default_factory=dict,
+        description="v2 数据质量指标（各层覆盖率/回退次数/历史缺失/降级原因），供归档回溯。",
+    )
 
 
 # =============================================================================
@@ -1017,6 +1061,20 @@ class SectorIntel(BaseModel):
         default=None,
         description="闸门失败原因（accumulation/crowded/runup/negative_catalyst/no_catalyst）",
     )
+    # ── Node 3 v2 资金状态透传（2026-12-08，观测字段，零决策改动）──
+    capital_phase: Optional[str] = Field(
+        default=None,
+        description="Node 3 v2 资金相位（silent/probing/confirming/climax/fading）；无对应 "
+                    "board_code 状态=None",
+    )
+    capital_semantic_card: Optional[str] = Field(
+        default=None,
+        description="Node 3 v2 单行语义卡（≤80 中文字符）；无状态=None",
+    )
+    capital_alert: Optional[str] = Field(
+        default=None,
+        description="Node 3 v2 板块级资金告警摘要（如摩擦/背离/衰竭）；无告警=None",
+    )
 
 
 class AmbushCandidate(BaseModel):
@@ -1223,6 +1281,12 @@ class UnifiedContext(BaseModel):
                     "{alignment, summary, boards{exclusive,overlapping}, stocks, coverage, note}。"
                     "用途：让 Node 6 / Phase 2 直接读「哪类钱在哪个板块盘踞多少」，"
                     "无需回拆 capital.evidence.position；**不改任何 Node 6 评分**。",
+    )
+    capital_game_view: Optional[dict] = Field(
+        default=None,
+        description="Node 3 v2 多主体博弈视图（2026-12-08，纯供数）："
+                    "{phases{board_code: phase}, migration_summary, alerts, "
+                    "data_quality_metrics}。**不改任何 Node 6 评分**；未启用 v2=None。",
     )
     reasoning: Optional[str] = None
     data_quality: DataQuality = Field(default_factory=DataQuality)

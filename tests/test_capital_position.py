@@ -7,6 +7,7 @@
 3. build_position_block：游资 = 龙虎榜净买 − 机构净买（仅同日）、summary 汇总、单位换算
 """
 
+import sys
 from datetime import date
 
 import pandas as pd
@@ -273,3 +274,165 @@ def test_compute_position_block_degrades_per_source(monkeypatch):
     assert block is not None
     assert block["stocks"]["000530"]["institution"]["net"] == pytest.approx(1.75)
     assert block["as_of"]["lhb"] is None and block["as_of"]["leverage"] is None
+
+
+# ─────────────────────────── Node 3 v2.0：314 板块聚合 / SSE 缓存 ───────────────────────────
+
+def test_boards_by_code_rolls_up_before_truncation():
+    """boards_by_code 用截断前全量个股聚合：只出现在被截断小票上的板块不得丢失。"""
+    codes = [f"{i:06d}" for i in range(cp.MAX_STOCKS + 10)]
+    margin = {code: {"name": f"股{code}", "balance": 1e8, "buy": None, "repay": None}
+              for code in codes}
+    margin_prev = {code: {"balance": 0.0} for code in codes}
+    stock_boards = {code: ["880001"] for code in codes[:cp.MAX_STOCKS]}
+    stock_boards.update({code: ["880999"] for code in codes[cp.MAX_STOCKS:]})
+
+    block = cp.build_position_block(
+        margin=margin, margin_prev=margin_prev, billboard={}, institution={},
+        block_trade={}, as_of=_as_of(), stock_boards=stock_boards,
+    )
+
+    assert len(block["stocks"]) == cp.MAX_STOCKS
+    assert not (set(codes[cp.MAX_STOCKS:]) & set(block["stocks"]))
+    assert block["boards_by_code"]["880999"]["stocks"] == 10
+    assert block["boards_by_code"]["880999"]["leverage_net"] == pytest.approx(10.0)
+    assert block["boards_by_code"]["880001"]["stocks"] == cp.MAX_STOCKS
+
+
+def test_boards_by_code_aggregates_four_actor_fields():
+    stock_boards = {"000001": ["880001"], "000002": ["880001"]}
+    block = _build(stock_boards=stock_boards)
+    row = block["boards_by_code"]["880001"]
+    assert row["stocks"] == 2
+    assert row["leverage_net"] == pytest.approx(1.6)
+    assert row["leverage_balance"] == pytest.approx(15.0)
+    assert row["institution_net"] == pytest.approx(3.0)
+    assert row["institution_buy_count"] == 1
+    assert row["institution_sell_count"] == 0
+    assert row["institution_buy_amt"] == pytest.approx(3.0)
+    assert row["institution_sell_amt"] == pytest.approx(0.0)
+    assert row["hot_money_net"] == pytest.approx(1.0)
+    assert row["hot_money_count"] == 1
+    assert row["block_trade_amount"] == pytest.approx(1.0)
+    # -7% 高折价成交 1.0 亿 → 折价成交额合计记 1.0（不乘折价率）
+    assert row["block_trade_discount_amt"] == pytest.approx(1.0)
+    assert row["block_trade_count"] == 3
+
+
+def test_boards_by_code_high_discount_threshold():
+    """折价 ≥5% 才计入 block_trade_discount_amt；-3% 不计，-5.2% 与 -0.052 等价计入。"""
+    stock_boards = {"000001": ["880001"], "000002": ["880001"], "000003": ["880001"]}
+    block = cp.build_position_block(
+        margin={}, margin_prev={}, billboard={}, institution={},
+        block_trade={
+            "000001": {"name": "甲", "amount": 20000.0, "discount": -5.2, "deals": 1},
+            "000002": {"name": "乙", "amount": 30000.0, "discount": -0.052, "deals": 2},
+            "000003": {"name": "丙", "amount": 10000.0, "discount": -3.0, "deals": 1},
+        },
+        as_of=_as_of(), stock_boards=stock_boards,
+    )
+    row = block["boards_by_code"]["880001"]
+    # 2.0 亿 + 3.0 亿 计入；-3% 的 1.0 亿不计
+    assert row["block_trade_discount_amt"] == pytest.approx(5.0)
+    assert row["block_trade_amount"] == pytest.approx(6.0)
+    assert row["block_trade_count"] == 4
+
+
+def test_boards_by_code_absent_without_stock_boards():
+    block = _build()
+    assert block["boards_by_code"] == {}
+    assert block["sse_margin_missing"] is False
+
+
+def _prev_day_fixture(day):
+    return {date(2026, 11, 24): date(2026, 11, 21),
+            date(2026, 11, 21): date(2026, 11, 20)}.get(day)
+
+
+def _install_fake_akshare(monkeypatch, sse_calls):
+    """akshare 替身：SSE 调用即失败（断言主链不触网），SZSE 返回空表。"""
+    class _FakeAk:
+        @staticmethod
+        def stock_margin_detail_sse(date):
+            sse_calls.append(date)
+            raise AssertionError("主链不得调用 ak.stock_margin_detail_sse")
+
+        @staticmethod
+        def stock_margin_detail_szse(date):
+            return pd.DataFrame()
+
+    monkeypatch.setitem(sys.modules, "akshare", _FakeAk)
+
+
+def test_compute_reads_sse_from_cache_loader_without_sse_api(monkeypatch):
+    monkeypatch.setattr(cp, "prev_trading_day", _prev_day_fixture)
+    sse_calls = []
+    _install_fake_akshare(monkeypatch, sse_calls)
+    loader_calls = []
+
+    def _loader(day):
+        loader_calls.append(day)
+        balance = 1e9 if day == date(2026, 11, 21) else 9e8
+        return {"000001": {"name": "平安银行", "balance": balance,
+                           "buy": 2e8, "repay": 1e8}}
+
+    block = cp.compute_position_block(
+        date(2026, 11, 24),
+        fetch_margin=True,
+        sse_margin_loader=_loader,
+        stock_boards={"000001": ["880001"]},
+    )
+
+    assert sse_calls == []
+    assert loader_calls == [date(2026, 11, 21), date(2026, 11, 20)]
+    assert block["as_of"]["leverage"] == "2026-11-21"
+    assert block["sse_margin_missing"] is False
+    assert block["stocks"]["000001"]["leverage"]["net"] == pytest.approx(1.0)
+    assert block["boards_by_code"]["880001"]["leverage_net"] == pytest.approx(1.0)
+
+
+def test_compute_flags_missing_sse_cache_without_sse_api(monkeypatch):
+    monkeypatch.setattr(cp, "prev_trading_day", _prev_day_fixture)
+    sse_calls = []
+    _install_fake_akshare(monkeypatch, sse_calls)
+
+    block = cp.compute_position_block(
+        date(2026, 11, 24),
+        fetch_margin=True,
+        sse_margin_loader=lambda day: None,
+        fetch_institution=lambda ymd: pd.DataFrame({
+            "代码": ["000530"], "名称": ["冰山冷热"],
+            "机构买入净额": [1e8], "机构买入总额": [2e8], "机构卖出总额": [1e8],
+            "买方机构数": [1], "卖方机构数": [0],
+        }),
+        fetch_block_trade=lambda ymd: pd.DataFrame(),
+    )
+
+    assert sse_calls == []
+    assert block["sse_margin_missing"] is True
+    assert block["as_of"]["leverage"] is None
+    assert block["stocks"]["000530"]["institution"]["net"] == pytest.approx(1.0)
+
+
+def test_compute_fetch_sse_inline_uses_refresh(monkeypatch):
+    from src.got.node3 import margin_cache
+
+    monkeypatch.setattr(cp, "prev_trading_day", _prev_day_fixture)
+    sse_calls = []
+    _install_fake_akshare(monkeypatch, sse_calls)
+    refreshed = []
+
+    def _fake_refresh(day, **_kwargs):
+        refreshed.append(day)
+        return {"000001": {"name": "平安银行", "balance": 1e9, "buy": None, "repay": None}}
+
+    monkeypatch.setattr(margin_cache, "refresh_sse_margin", _fake_refresh)
+
+    block = cp.compute_position_block(
+        date(2026, 11, 24), fetch_margin=True, fetch_sse_inline=True,
+    )
+
+    assert sse_calls == []
+    assert refreshed == [date(2026, 11, 21), date(2026, 11, 20)]
+    assert block["sse_margin_missing"] is False
+    assert block["stocks"]["000001"]["leverage"]["balance"] == pytest.approx(10.0)
