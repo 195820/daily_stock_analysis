@@ -15,6 +15,7 @@
 | [`verification.md`](verification.md) | **待验证 / 影子期**清单：判据、实测值与出处，不落达标判定（达标与否归项目负责人）；**含 MEG/FTS/FXG 三道买入侧新闸门判据（顶部 2026-10-10 补登节；其「读数起算」已按实测更正为 MEG 1 天 / FTS 0 / FXG 0）** | 验证通过后条目移入 [`archive/verified_completion_log.md`](archive/verified_completion_log.md) |
 | [`architecture.md`](architecture.md) | 架构现状权威描述 | ⚠️ 正文基线为 0831 快照；**文首时效注记已于 2026-10-10 刷新**（除 A6 转正/规则退役外另补入场分道 A/B/C、MEG/FTS/FXG、个股级事件退日历、WI-P1-11、M3 结案等五档，并列出四个已知脱节区） |
 | [`RESEARCH_REDLINES_AND_ASSETS.md`](RESEARCH_REDLINES_AND_ASSETS.md) | **研究红线与可复用资产总纲（2026-12-06）**：六条已证伪禁区 + 方法论红线 + 四类可复用资产；下一阶段研究计划的唯一前置约束 | 新研究计划/预注册开工前先对照 §2、§3 自检 |
+| [`LOCAL_GOT_STRUCTURAL_STATE_20261208.md`](LOCAL_GOT_STRUCTURAL_STATE_20261208.md) | **本地 GOT 结构状态交接（2026-12-08）**：模块地图、Node2 Ind-1+Con-A2 定稿、Node6 现状、数据/归档、开关、测试、远端边界与待分析问题；供外部 LLM 接手分析 | 代码/运行时状态发生变化时重新生成或补注 |
 | [`flowchart.md`](flowchart.md) / [`flowchart.html`](flowchart.html) | **全链路流程图（代码实证版）**：主流程 + 选股漏斗 + 每节点数据结构 + 门阈 + 落盘/开关 + 与 `architecture.md` 偏差清单；冲突处以本文为准。`flowchart.html` 为内联 SVG 的浏览器直看版（双击可看，无需联网） | 代码行为变更时同步更新；不替代 `backlog.md` / `verification.md` |
 
 > ❗ **新增影子线必须过四问并登记**：先过 [`docs/AGENTS.md`](../AGENTS.md)「影子模式治理」四问，并在 `src/got/shadow_registry.py` 登记（缺省值/artifact/metric/样本门槛/expiry 全在表内）；[`verification.md`](verification.md) 只记人工判读与跨日结论，不重复逐键字段。能回测/可回放的 gate 不得新开 shadow，`trace`/`frozen`/`dead` 不计转正天数。只写 CHANGELOG 等于无人验收（MEG/FTS/FXG 就是例）。
