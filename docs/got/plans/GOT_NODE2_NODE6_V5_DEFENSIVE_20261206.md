@@ -2,6 +2,8 @@
 
 > **文档状态**：Draft Plan (`v5-defensive`)；2026-12-07 代码落地（Stage 0–2），**Stage 2 的 10 归档日验收仍待补证**，Stage 3 fresh 前瞻未启动（BLOCKED）；新增 13:30 快照 + PIT 成分归档两条采集管道。
 >
+> **2026-12-08 裁决**：Node2 本地定稿 `Ind-1+Con-A2`（`src/got/node2/sector_tiers.py` + `SectorAnalysisNode` 接线），服务器端暂不动；Node6 仍待按新分级重接/重设计。11-09 读数 203（59+144），超 120–200 门禁 3 个，登记放行。
+>
 > **实施状态（2026-12-06）**：`src/got/node2/defensive_supply.py`、`src/got/node6/v5_defensive.py`、`scripts/{census_node2_sector_tiers,build_defensive_supply}.py` 已落；`GOT_NODE6_CORE=v5_defensive` + `GOT_NODE6_SHADOW=1`（缺省）只写 `shadow_node6_v5_defensive.json`，默认 v2 零侵入；`GOT_NODE6_SHADOW=0` 才生效。Stage 0 零标签普查结果见脚本输出 `data/_replay/node2_sector_tier_census_120d.json`（data 产物，不入库；120 日含 2026 Locked OOS，仅工程容量计数，不作收益验证/调参）；Stage 3 需 fresh ≥15–20 个真实交易日，不在 2026 OOS 上调参；当前缺口：`data/_replay/v7_panel.parquet` 与 `data/_intraday_30m/` 仍截止 **2026-11-09**；13:30 快照与每日 PIT 成分归档脚本已于 2026-12-07 落地，但首日 13:30 快照尚未写入，因此不能把 stale 面板当前瞻样本。
 
 > **Stage 2/3 证据分层（2026-12-07）**：

@@ -365,6 +365,11 @@ class SectorDetail(BaseModel):
                     "落盘供状态机决策离线复现（P2-5，2026-09-02 审核新增）",
     )
     launch_signal: Optional[LaunchSignal] = Field(default=None, description="启动信号（仅特征/诊断）")
+    supply_tier: Optional[str] = Field(
+        default=None,
+        description="Node 2 定稿分级 Ind-1+Con-A2：active_core / dormant / veto_shell / unclassified；"
+                    "dormant/veto 不进入新买候选。",
+    )
 
 
 class Node2Diagnostics(BaseModel):
@@ -444,6 +449,19 @@ class SectorContext(BaseModel):
         default_factory=list,
         description="高召回候选板块 code 列表（>=20 根有效 K 线 + lifecycle.data_status=ok；"
                     "**不施加** strength/lane/accumulation 阈值），按 code 升序",
+    )
+    sector_tiers: dict[str, str] = Field(
+        default_factory=dict,
+        description="Node 2 定稿分级 Ind-1+Con-A2：板块 code→active_core/dormant/veto_shell；"
+                    "覆盖叶级行业 108 + 概念 206。",
+    )
+    sector_tier_counts: dict[str, int] = Field(
+        default_factory=dict,
+        description="Node 2 定稿分级计数：active_core/dormant/veto_shell，以及 industry/concept 子计数。",
+    )
+    supply_tier_scheme: Optional[str] = Field(
+        default=None,
+        description="本次生效的 Node 2 定稿分级方案；None=未加载供数，沿用旧 v2。",
     )
     diagnostics: Node2Diagnostics = Field(default_factory=Node2Diagnostics)
     phase_lookup: dict[str, dict] = Field(

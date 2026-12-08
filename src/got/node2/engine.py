@@ -42,6 +42,15 @@ from src.got.node2.industry import IndustryMixin
 from src.got.node2.persistence import PersistenceMixin
 from src.got.node2.output import OutputMixin
 from src.got.node2.diagnostics import DiagnosticsMixin
+from src.got.node2.sector_tiers import (
+    DEFAULT_BOARD_MEMBERS,
+    DEFAULT_TDXHY,
+    SCHEME_IND1_CONA2,
+    SUPPORTED_SCHEMES,
+    build_sector_tier_report,
+    load_board_members_raw,
+    load_leaf_industry_codes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -228,6 +237,59 @@ class SectorAnalysisNode(Node2Constants, DataMixin, FeaturesMixin, LifecycleMixi
                 market_direction=self._classify_market_direction(analyzed),
             )
 
+            # Step 3.0: v5-defensive 供数 + Node 2 定稿 Ind-1+Con-A2 分级
+            # 供数快照是纯只读输入；缺失时 no-op，保持旧 v2 行为。
+            # 分级只改 `supply_tier` 与 `candidate_universe`，不改评分/生命周期。
+            _supply = None
+            _tier_report = None
+            try:
+                from src.got.node2.defensive_supply import load_supply_snapshot
+
+                _supply_date = (
+                    os.getenv("GOT_DEFENSIVE_SUPPLY_DATE")
+                    or os.getenv("GOT_NODE2_TIER_DATE")
+                    or date.today()
+                )
+                _supply = load_supply_snapshot(_supply_date)
+                if _supply is not None:
+                    result.defensive_supply = _supply.to_dict()
+                    _meta = getattr(_supply, "meta", {}) or {}
+                    _n_stocks = _meta.get("n_stocks", _meta.get("stocks", 0))
+                    _n_sectors = _meta.get("n_sectors", _meta.get("sectors", 0))
+                    result.notes.append(
+                        "ℹ️ [v5-defensive] 供数快照已挂载: "
+                        f"stocks={_n_stocks} sectors={_n_sectors} "
+                        f"as_of={getattr(_supply, 'as_of', '')}"
+                    )
+                    logger.info(
+                        "[Node 2] v5-defensive 供数快照已挂载: stocks=%s sectors=%s",
+                        _n_stocks,
+                        _n_sectors,
+                    )
+                    _tier_report = self._apply_sector_tier_scheme(analyzed, _supply)
+                    if _tier_report is not None:
+                        result.sector_tiers = dict(_tier_report.tiers)
+                        result.sector_tier_counts = {
+                            **_tier_report.counts,
+                            "industry_active_core": _tier_report.industry_counts["active_core"],
+                            "industry_dormant": _tier_report.industry_counts["dormant"],
+                            "industry_veto_shell": _tier_report.industry_counts["veto_shell"],
+                            "concept_active_core": _tier_report.concept_counts["active_core"],
+                            "concept_dormant": _tier_report.concept_counts["dormant"],
+                            "concept_veto_shell": _tier_report.concept_counts["veto_shell"],
+                        }
+                        result.supply_tier_scheme = _tier_report.scheme
+                        result.notes.append(
+                            "ℹ️ [Node 2 定稿] Ind-1+Con-A2: "
+                            f"active={_tier_report.counts['active_core']} "
+                            f"(行业 {_tier_report.industry_counts['active_core']} + "
+                            f"概念 {_tier_report.concept_counts['active_core']}) "
+                            f"dormant={_tier_report.counts['dormant']} "
+                            f"veto={_tier_report.counts['veto_shell']}"
+                        )
+            except Exception as _supply_exc:  # noqa: BLE001 — 供数旁路失败不得击穿 Node 2
+                logger.warning("[Node 2] v5-defensive 供数/分级失败（已忽略）: %s", _supply_exc)
+
             # Step 3.4: 主线家族聚合（数据驱动相关性聚类，替代硬编码关键词）
             result.theme_families = self._build_theme_families(analyzed, sectors_raw)
 
@@ -278,6 +340,24 @@ class SectorAnalysisNode(Node2Constants, DataMixin, FeaturesMixin, LifecycleMixi
                 if s.name and s.lifecycle is not None
             }
             result.candidate_universe = self._build_candidate_universe(analyzed, bars_by_code)
+            if _tier_report is not None:
+                _allowed = _tier_report.active_codes
+                _before = list(result.candidate_universe)
+                _filtered = [code for code in _before if code in _allowed]
+                if _before and not _filtered:
+                    # 供数日期/代码口径不一致时不得把候选池清空；保留旧 v2 并留痕。
+                    result.notes.append(
+                        "⚠️ [Node 2 定稿] active_core 与当日候选零交集，"
+                        "保留旧 v2 候选池并跳过本次分级过滤"
+                    )
+                else:
+                    result.candidate_universe = _filtered
+                    _dropped = len(_before) - len(_filtered)
+                    if _dropped:
+                        result.notes.append(
+                            f"ℹ️ [Node 2 定稿] 候选宇宙按 active_core 过滤: "
+                            f"{len(_before)} → {len(_filtered)}（剔除 {_dropped}）"
+                        )
 
             # Step 3.4b: 行业板块双视角（Node 2 v2，与概念板块独立评分）
             result.industry_top = await self._fetch_and_score_industry_boards(quality)
@@ -330,14 +410,19 @@ class SectorAnalysisNode(Node2Constants, DataMixin, FeaturesMixin, LifecycleMixi
 
             # Step 3.5c: 诊断块（观察清单 + 通道质量 + 降级留痕；只观察）
             universe_set = set(result.candidate_universe)
-            universe_notes = [
-                f"候选宇宙剔除: {d.code}({d.name}) — "
-                + ("K线不足 %d 根" % NODE2_UNIVERSE_MIN_BARS
-                   if bars_by_code.get(d.code, 0) < NODE2_UNIVERSE_MIN_BARS
-                   else "生命周期数据状态非 ok")
-                for d in analyzed
-                if d.code not in universe_set
-            ]
+            universe_notes = []
+            for d in analyzed:
+                if d.code in universe_set:
+                    continue
+                if d.supply_tier in ("dormant", "veto_shell"):
+                    reason = f"Ind-1+Con-A2={d.supply_tier}"
+                elif d.supply_tier == "unclassified":
+                    reason = "Ind-1+Con-A2=unclassified"
+                elif bars_by_code.get(d.code, 0) < NODE2_UNIVERSE_MIN_BARS:
+                    reason = "K线不足 %d 根" % NODE2_UNIVERSE_MIN_BARS
+                else:
+                    reason = "生命周期数据状态非 ok"
+                universe_notes.append(f"候选宇宙剔除: {d.code}({d.name}) — {reason}")
             result.diagnostics = self._build_diagnostics(
                 analyzed, self._phase_data_quality, quality, extra_notes=universe_notes,
             )
@@ -350,31 +435,6 @@ class SectorAnalysisNode(Node2Constants, DataMixin, FeaturesMixin, LifecycleMixi
 
             # Step 4: LLM 生成 reasoning
             result.reasoning = self._fallback_reasoning(result)
-
-            # Step 4.5: v5-defensive 供数快照挂载（2026-12-06，影子旁路）
-            # 只读 data/defensive_supply/YYYY-MM-DD.json；缺失/异常一律 no-op，
-            # 不参与 Node 2 任何评分与候选资格，v2 生产零侵入。
-            try:
-                from src.got.node2.defensive_supply import load_supply_snapshot
-
-                _supply_date = os.getenv("GOT_DEFENSIVE_SUPPLY_DATE") or date.today()
-                _supply = load_supply_snapshot(_supply_date)
-                if _supply is not None:
-                    result.defensive_supply = _supply.to_dict()
-                    _meta = getattr(_supply, "meta", {}) or {}
-                    _n_stocks = _meta.get("n_stocks", _meta.get("stocks", 0))
-                    _n_sectors = _meta.get("n_sectors", _meta.get("sectors", 0))
-                    result.notes.append(
-                        "ℹ️ [v5-defensive] 供数快照已挂载: "
-                        f"stocks={_n_stocks} sectors={_n_sectors} "
-                        f"as_of={getattr(_supply, 'as_of', '')}"
-                    )
-                    logger.info(
-                        "[Node 2] v5-defensive 供数快照已挂载: stocks=%s sectors=%s",
-                        _n_stocks, _n_sectors,
-                    )
-            except Exception as _supply_exc:  # noqa: BLE001 — 供数旁路失败不得击穿 Node 2
-                logger.warning("[Node 2] v5-defensive 供数快照挂载失败（已忽略）: %s", _supply_exc)
 
             lane_counts: dict[str, int] = {}
             for detail in result.features:
@@ -390,6 +450,46 @@ class SectorAnalysisNode(Node2Constants, DataMixin, FeaturesMixin, LifecycleMixi
         except Exception as e:
             logger.error(f"[Node 2] 板块分析失败: {e}", exc_info=True)
             raise
+
+    def _apply_sector_tier_scheme(self, analyzed, supply):
+        """把 Ind-1+Con-A2 分级写到特征行；返回报告或 None（回退旧 v2）。"""
+        raw_scheme = os.getenv("GOT_NODE2_TIER_SCHEME", SCHEME_IND1_CONA2)
+        scheme = (raw_scheme or "").strip().lower() or SCHEME_IND1_CONA2
+        if scheme in {"v2", "off", "0", "false", "no"}:
+            return None
+        if scheme not in SUPPORTED_SCHEMES:
+            logger.warning("[Node 2] 未知 tier scheme=%s，回退旧 v2", scheme)
+            return None
+        members_path = (
+            os.getenv("GOT_NODE2_BOARD_MEMBERS") or str(DEFAULT_BOARD_MEMBERS)
+        )
+        tdxhy_path = os.getenv("GOT_NODE2_TDXHY") or str(DEFAULT_TDXHY)
+        members = load_board_members_raw(members_path)
+        leaf_codes = load_leaf_industry_codes(tdxhy_path)
+        if not members or not leaf_codes:
+            logger.warning(
+                "[Node 2] tier 元数据缺失（members=%s leaf=%s），回退旧 v2",
+                bool(members),
+                bool(leaf_codes),
+            )
+            return None
+        report = build_sector_tier_report(
+            supply.sectors,
+            supply.stocks,
+            members,
+            leaf_codes,
+            scheme=scheme,
+        )
+        for detail in analyzed:
+            detail.supply_tier = report.tiers.get(detail.code, "unclassified")
+        logger.info(
+            "[Node 2] tier scheme=%s active=%s dormant=%s veto=%s",
+            report.scheme,
+            report.counts["active_core"],
+            report.counts["dormant"],
+            report.counts["veto_shell"],
+        )
+        return report
 
     def _analyze_single_sector(
         self,

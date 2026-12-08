@@ -9,6 +9,8 @@
 > **红线依据**：`docs/got/RESEARCH_REDLINES_AND_ASSETS.md`（§3.1 2026 OOS 禁调参、§3.2 禁读静态概念表做历史回测）
 >
 > **范围约束**：**纯只读、零收益标签诊断**。本轮不修改 `src/got/node2/defensive_supply.py` 与 `src/got/node6/v5_defensive.py` 生产/影子逻辑，仅扩展 `scripts/census_node2_sector_tiers.py` 的 `--debias-audit` 模式并补齐单测。
+>
+> **2026-12-08 负责人裁决（覆盖本文“禁止直接合入生产”条款）**：Node2 本地定稿采用 `Ind-1+Con-A2`，已落 `src/got/node2/sector_tiers.py` 并接 `SectorAnalysisNode`；服务器端暂不动。11-09 读数 `203 = 59 行业 + 144 概念`，超 120–200 门禁 3 个，按裁决登记放行。Node6 仍待按新分级重接/重设计。
 
 ---
 
