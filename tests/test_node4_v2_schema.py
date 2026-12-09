@@ -132,6 +132,7 @@ class TestDataQualityV2Defaults(unittest.TestCase):
             "negative_alerts_by_scope",
             "ledger_total_items_30d",
             "feed_status",
+            "hk_routine_filtered",
         ):
             self.assertIsNone(getattr(dq, name), name)
 
@@ -144,8 +145,10 @@ class TestDataQualityV2Defaults(unittest.TestCase):
             negative_alerts_by_scope={"holding": 1},
             ledger_total_items_30d=42,
             feed_status="ok",
+            hk_routine_filtered=3,
         )
         self.assertEqual(dq.bucket_counts["supply_shock"], 2)
+        self.assertEqual(dq.hk_routine_filtered, 3)
         self.assertEqual(dq.ledger_total_items_30d, 42)
         self.assertEqual(dq.feed_status, "ok")
 
