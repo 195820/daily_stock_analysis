@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,6 +25,7 @@ from scripts.run_local_daily_got import (
     _build_summary_payload,
     _parse_date,
     _select_supply_constituents,
+    _validate_supply_snapshot,
 )
 
 AS_OF = "2026-12-09"
@@ -97,6 +99,35 @@ def test_supply_constituents_falls_back_to_replay(tmp_path: Path):
     commands = _build_commands(AS_OF, repo_root=tmp_path, skip_pit=True, skip_margin=True)
     supply_cmd = commands[0]
     assert Path(supply_cmd[supply_cmd.index("--constituents") + 1]) == replay
+
+
+def test_validate_supply_snapshot_rejects_degenerate(tmp_path: Path):
+    supply_dir = tmp_path / "data" / "defensive_supply"
+    path = supply_dir / f"{AS_OF}.json"
+
+    ok, detail = _validate_supply_snapshot(tmp_path, AS_OF)
+    assert not ok and "不存在" in detail
+
+    _touch(path, json.dumps({
+        "meta": {"n_stocks": 0, "tier_counts": {"veto_shell": 339}},
+    }))
+    ok, detail = _validate_supply_snapshot(tmp_path, AS_OF)
+    assert not ok and "stocks=0" in detail
+
+    _touch(path, json.dumps({
+        "meta": {"n_stocks": 5216, "tier_counts": {"veto_shell": 339}},
+    }))
+    ok, detail = _validate_supply_snapshot(tmp_path, AS_OF)
+    assert not ok and "active+dormant=0" in detail
+
+    _touch(path, json.dumps({
+        "meta": {
+            "n_stocks": 5216,
+            "tier_counts": {"active_core": 221, "dormant": 95, "veto_shell": 23},
+        },
+    }))
+    ok, detail = _validate_supply_snapshot(tmp_path, AS_OF)
+    assert ok and "active+dormant=316" in detail
 
 
 def test_reset_context_archives_without_deleting(tmp_path: Path):

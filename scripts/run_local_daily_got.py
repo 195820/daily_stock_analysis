@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import json
 import os
 import shutil
 import subprocess
@@ -108,6 +109,28 @@ def _select_supply_constituents(repo_root: Path, as_of: str) -> tuple[Path, str]
     if pit_path.is_file():
         return pit_path, "pit"
     return repo_root / REPLAY_CONSTITUENTS, "replay"
+
+
+def _validate_supply_snapshot(repo_root: Path, as_of: str) -> tuple[bool, str]:
+    """检查供数快照是否为可用当日样本（stocks>0 且存在 active/dormant）。"""
+    path = repo_root / "data" / "defensive_supply" / f"{as_of}.json"
+    if not path.is_file():
+        return False, f"供数快照不存在: {path}"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return False, f"供数快照读取失败: {exc}"
+    meta = payload.get("meta") if isinstance(payload, dict) else None
+    if not isinstance(meta, Mapping):
+        return False, f"供数快照缺 meta: {path}"
+    n_stocks = int(meta.get("n_stocks") or 0)
+    tiers = meta.get("tier_counts") if isinstance(meta.get("tier_counts"), Mapping) else {}
+    usable = int(tiers.get("active_core") or 0) + int(tiers.get("dormant") or 0)
+    if n_stocks <= 0:
+        return False, f"供数快照 stocks=0（{path}）：当日 13:30 面板未生成或日期不匹配"
+    if usable <= 0:
+        return False, f"供数快照无非空壳板块（active+dormant=0）：{tiers}"
+    return True, f"stocks={n_stocks}, active+dormant={usable}"
 
 
 def _archive_contexts(
@@ -381,6 +404,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             skip_margin=True,
         )
         _run_step("3/4 防御供数", supply_cmd, repo_root=repo_root, fatal=True)
+
+    ok, detail = _validate_supply_snapshot(repo_root, as_of)
+    if not ok:
+        print(f"✗ 供数快照不可用：{detail}", file=sys.stderr)
+        return 2
+    print(f"✓ 供数快照可用：{detail}")
 
     if args.reset_context:
         archived = _archive_contexts(repo_root)

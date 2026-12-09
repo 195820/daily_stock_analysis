@@ -1670,6 +1670,7 @@ def _apply_verify(
 
     applied: dict[str, str] = {}
     summary: Optional[dict] = None
+    applier_error = ""
     applier = getattr(module, "apply_verify_labels", None)
     if callable(applier):
         try:
@@ -1679,10 +1680,12 @@ def _apply_verify(
         except TypeError:
             try:
                 applied, summary = applier(allowed_codes, verdicts)
-            except Exception:  # noqa: BLE001 — 严格映射仍由本地执行
+            except Exception as exc:  # noqa: BLE001 — 严格映射仍由本地执行
                 applied, summary = {}, None
-        except Exception:  # noqa: BLE001 — 兼容旧版模块
+                applier_error = f"{type(exc).__name__}: {exc}"
+        except Exception as exc:  # noqa: BLE001 — 兼容旧版模块
             applied, summary = {}, None
+            applier_error = f"{type(exc).__name__}: {exc}"
 
     demoted: list[dict] = []
     for intel in actionable:
@@ -1707,6 +1710,7 @@ def _apply_verify(
     verify_meta: dict[str, Any] = {
         "status": "ok",
         "llm_status": "ok",
+        "mapping_source": "module" if summary is not None else "local_strict",
         "labels": label_by_code,
         "demoted": demoted,
         "actionable": sum(
@@ -1714,6 +1718,8 @@ def _apply_verify(
         ),
         "allowed_evidence_ids": allowed_evidence_ids,
     }
+    if applier_error:
+        verify_meta["applier_error"] = applier_error
     if counters:
         verify_meta["counters"] = counters
     if summary is not None:

@@ -23,7 +23,7 @@ Node 2 挂载的是当日供数快照而不是今天。
 - Windows 下使用项目 conda 环境（`.env` 的 key 只在应用运行时读取，脚本本身不读 `.env`）；
 - 仓库根目录可写：`data/pit/tdx/`、`data/defensive_supply/`、`data/got_daily/`、`data/aggregator_contexts/`；
 - `--refresh` 需要 TDX 源可达；离线环境请显式传 `--reuse-local-pit`；
-- `data/_replay/v7_panel.parquet` 是供数构建的本地面板输入（脚本不会自行下载）。
+- `data/_replay/v7_panel.parquet` 是供数构建的本地面板输入（脚本不会自行下载）；`--date` 必须在该 parquet 中存在当日行，否则供数构建会 fail-fast，runner 在 Phase 1 前拒绝执行（不会用旧面板冒充当日）。
 
 ## 3. 用法
 
@@ -31,7 +31,7 @@ Node 2 挂载的是当日供数快照而不是今天。
 # 默认今天，联网刷新 PIT
 python scripts/run_local_daily_got.py
 
-# 指定日期；复用本地 PIT 缓存（不 refresh）
+# 指定日期；复用本地 PIT 缓存（--allow-stale：仍从本地 TDX parts 重建成分表，不是通用离线模式）
 python scripts/run_local_daily_got.py --date 2026-12-09 --reuse-local-pit
 
 # 只跑 GOT（前置数据已就绪）

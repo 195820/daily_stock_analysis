@@ -100,6 +100,13 @@ def build_snapshot(
     if not members:
         raise SystemExit(f"成分表为空: {constituents_path}")
     panel = _load_panel(panel_path, as_of, history_days)
+    trade_dates = set(panel["trade_date"].astype(str).str.slice(0, 10))
+    if as_of not in trade_dates:
+        latest = max(trade_dates) if trade_dates else "无"
+        raise SystemExit(
+            f"panel 无 {as_of} 当日 13:30 行（最新 {latest}）："
+            "请等当日 13:30 面板生成后重跑，禁止用旧面板冒充当日供数"
+        )
     flow_metrics = _load_flow_metrics(archives_path, as_of)
     supply = build_supply_for_date(
         panel,
@@ -108,6 +115,10 @@ def build_snapshot(
         history_days=history_days,
         flow_metrics=flow_metrics,
     )
+    if not supply.stocks:
+        raise SystemExit(
+            f"{as_of} 供数 stocks=0：panel 行存在但卫生快照为空，拒绝写盘"
+        )
     supply.meta["input_panel"] = str(panel_path)
     supply.meta["input_constituents"] = str(constituents_path)
     supply.meta["flow_metrics_source"] = (
