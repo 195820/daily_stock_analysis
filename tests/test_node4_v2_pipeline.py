@@ -157,12 +157,20 @@ def _run(
     )
     monkeypatch.setattr(pipeline, "load_board_metrics", lambda as_of, v: {})
     monkeypatch.setattr(
+        pipeline, "load_stock_identity", lambda as_of, supply_dir=None: ({}, {})
+    )
+    monkeypatch.setattr(
         pipeline, "_load_watchlist", lambda: list(watchlist or [])
     )
     node._captured_watchlist = None
+    node._captured_negative = None
 
-    def _classify(events, ctx, v, metrics, *, as_of, watchlist=None):
+    def _classify(
+        events, ctx, v, metrics, *, as_of, watchlist=None,
+        stock_name_index=None, stock_boards=None,
+    ):
         node._captured_watchlist = list(watchlist or [])
+        node._captured_negative = list(events or [])
         return (
             list(alerts or []),
             list(suppressed or []),
@@ -249,6 +257,7 @@ def test_v2_branch_uses_fact_sources_and_returns_v2_fields(monkeypatch, tmp_path
         lambda results: ({"880001": [event]}, [], [event]),
     )
     monkeypatch.setattr(pipeline, "load_board_metrics", lambda *a, **k: {})
+    monkeypatch.setattr(pipeline, "load_stock_identity", lambda *a, **k: ({}, {}))
     monkeypatch.setattr(pipeline, "_load_watchlist", lambda: [])
     monkeypatch.setattr(
         pipeline,
@@ -352,6 +361,8 @@ def test_board_news_evidence_projects_v2_events_and_alerts(monkeypatch, tmp_path
         "board_name": "半导体",
         "stock_code": "002371",
         "stock_name": "北方华创",
+        "alert_scope": "sector_wide",
+        "impact_scope": "company",
         "event_type": "investigation",
         "confidence": 0.9,
         "spillover_reason": "cluster_3plus",
@@ -389,6 +400,8 @@ def test_board_news_evidence_projects_v2_events_and_alerts(monkeypatch, tmp_path
     assert negative_row["impact"] == 3
     assert negative_row["confidence"] == pytest.approx(0.9)
     assert negative_row["alert_id"] == "neg:20261208:abc"
+    assert negative_row["alert_scope"] == "sector_wide"
+    assert negative_row["impact_scope"] == "company"
     assert negative_row["event_type"] == "investigation"
     assert negative_row["relevance_source"] == "node4_v2_negative"
     assert negative_row["match_method"] == "node4_v2"
@@ -404,6 +417,44 @@ def test_board_news_evidence_projects_v2_events_and_alerts(monkeypatch, tmp_path
     )
     assert trace["counts"]["board_news_evidence_boards"] == 2
     assert trace["counts"]["board_news_evidence_rows"] == 2
+
+
+def test_hk_routine_disclosures_filtered_before_negative_gate(monkeypatch, tmp_path):
+    node = _fake_node([{"title": "raw"}], [{"title": "raw"}])
+    hk_url = (
+        "https://finance.sina.com.cn/stock/hkstock/ggscyd/"
+        "2026-12-09/doc-x.shtml"
+    )
+    hk_payloads = [
+        ("中原证券遭易方达基金减持72.9万股 每股作价1.33港元", "880472"),
+        ("哔哩哔哩遭Norges Bank减持46.22万股 每股作价约91.14港元", "880472"),
+        ("冠君产业信托遭郑维志三日减持78万股 耗资约166.51万港元", "880472"),
+    ]
+    negatives = [
+        _event(title, direction="negative", confidence=0.72, board=code, url=hk_url)
+        for title, code in hk_payloads
+    ]
+    policy = _event(
+        "证券行业监管收紧",
+        direction="negative",
+        confidence=0.8,
+        board="880001",
+        impact_scope="sector",
+    )
+
+    result, _ = _run(
+        monkeypatch,
+        tmp_path,
+        node,
+        merged=({}, [], negatives + [policy]),
+        counts={"sector_wide": 1},
+    )
+
+    assert result.node4_v2_meta["hk_routine_filtered"] == 3
+    assert result.data_quality.hk_routine_filtered == 3
+    assert [
+        event["title"] for event in node._captured_negative
+    ] == ["证券行业监管收紧"]
 
 
 def test_negative_alert_becomes_news_event(monkeypatch, tmp_path):

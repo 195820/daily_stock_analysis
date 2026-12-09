@@ -92,6 +92,10 @@ class DataQuality(BaseModel):
         default=None,
         description="公告/商品异步信息源状态（ok / disabled / degraded:原因，或按源拆分的 dict）",
     )
+    hk_routine_filtered: Optional[int] = Field(
+        default=None, ge=0,
+        description="被过滤的港股例行权益披露条数（减持数量/每股作价，只落台账不进负面告警）",
+    )
 
 
 class Signal(BaseModel):

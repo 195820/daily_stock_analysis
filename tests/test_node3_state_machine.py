@@ -17,6 +17,7 @@ STATE_KEYS = {
     "board_code",
     "board_name",
     "capital_phase",
+    "phase_note",
     "layer1_flow",
     "layer2_game",
     "layer3_netflow",
@@ -88,6 +89,7 @@ class TestBuildBoardStates(unittest.TestCase):
                 "amt_ratio_20d": 1.5,
                 "amt_share_delta_3d": -0.02,
                 "up_breadth": 0.3,
+                "board_ret": 0.01,
                 "leader_continuity_3d": False,
             }
         }
@@ -95,13 +97,36 @@ class TestBuildBoardStates(unittest.TestCase):
         l3 = {"880001": {"divergence_tag": "distributing"}}
         state = build_board_states(universe, l1, l2, l3)["880001"]
         self.assertEqual(state["capital_phase"], "climax")
+        self.assertIsNone(state["phase_note"])
 
     def test_climax_via_margin_chasing_tag(self):
         universe = {"880001": {"code": "880001", "name": "半导体"}}
-        l1 = {"880001": {"amt_share_pct_60d": 0.91, "amt_ratio_20d": 1.0}}
+        l1 = {
+            "880001": {
+                "amt_share_pct_60d": 0.91,
+                "amt_ratio_20d": 1.0,
+                "board_ret": 0.01,
+            }
+        }
         l2 = {"880001": {"position_game_tag": "margin_chasing_risk"}}
         state = build_board_states(universe, l1, l2, {})["880001"]
         self.assertEqual(state["capital_phase"], "climax")
+
+    def test_climax_direction_failure_returns_fading(self):
+        universe = {"880001": {"code": "880001", "name": "半导体"}}
+        l1 = {
+            "880001": {
+                "amt_share_pct_60d": 0.95,
+                "amt_ratio_20d": 1.5,
+                "up_breadth": 0.3,
+                "board_ret": -0.02,
+            }
+        }
+        l2 = {"880001": {"position_game_tag": "margin_chasing_risk"}}
+        state = build_board_states(universe, l1, l2, {})["880001"]
+        self.assertEqual(state["capital_phase"], "fading")
+        self.assertEqual(state["phase_note"], "distribution_climax")
+        self.assertIn("派发", state["semantic_card"])
 
     def test_fading_leader_break(self):
         universe = {"880001": {"code": "880001", "name": "半导体"}}
@@ -150,6 +175,7 @@ class TestBuildBoardStates(unittest.TestCase):
             "880001": {
                 "amt_share_delta_3d": 0.01,
                 "pv_confirm_score": 0.3,
+                "board_ret": 0.01,
                 "up_breadth": 0.68,
                 "ex_top2_median_ret": 0.018,
                 "leader_continuity_3d": True,
@@ -166,6 +192,7 @@ class TestBuildBoardStates(unittest.TestCase):
             "880001": {
                 "amt_share_delta_3d": 0.01,
                 "pv_confirm_score": 0.2,
+                "board_ret": 0.01,
                 "up_breadth": 0.56,
                 "ex_top2_median_ret": 0.001,
                 "amt_share_pct_60d": 0.5,
@@ -174,12 +201,29 @@ class TestBuildBoardStates(unittest.TestCase):
         state = build_board_states(universe, l1, {}, {})["880001"]
         self.assertEqual(state["capital_phase"], "confirming")
 
+    def test_confirming_requires_price(self):
+        universe = {"880001": {"code": "880001", "name": "半导体"}}
+        l1 = {
+            "880001": {
+                "amt_share_delta_3d": 0.01,
+                "pv_confirm_score": 0.3,
+                "pv_confirm_tag": "missing_price",
+                "up_breadth": 0.68,
+                "ex_top2_median_ret": 0.018,
+                "leader_continuity_3d": True,
+                "amt_share_pct_60d": 0.5,
+            }
+        }
+        state = build_board_states(universe, l1, {}, {})["880001"]
+        self.assertNotEqual(state["capital_phase"], "confirming")
+
     def test_confirming_requires_non_negative_ex_top2(self):
         universe = {"880001": {"code": "880001", "name": "半导体"}}
         l1 = {
             "880001": {
                 "amt_share_delta_3d": 0.01,
                 "pv_confirm_score": 0.3,
+                "board_ret": 0.01,
                 "up_breadth": 0.6,
                 "ex_top2_median_ret": -0.001,
                 "leader_continuity_3d": True,
@@ -195,6 +239,7 @@ class TestBuildBoardStates(unittest.TestCase):
             "880001": {
                 "amt_share_delta_3d": 0.01,
                 "pv_confirm_score": 0.3,
+                "board_ret": 0.01,
                 "up_breadth": 0.6,
                 "ex_top2_median_ret": 0.01,
                 "amt_share_pct_60d": 0.6,
@@ -215,6 +260,32 @@ class TestBuildBoardStates(unittest.TestCase):
         }
         state = build_board_states(universe, l1, {}, {})["880001"]
         self.assertEqual(state["capital_phase"], "probing")
+
+    def test_zero_breadth_without_price_is_not_probing(self):
+        universe = {"880001": {"code": "880001", "name": "半导体"}}
+        l1 = {
+            "880001": {
+                "amt_share_delta_3d": 0.01,
+                "up_breadth": 0.0,
+                "amt_share_pct_60d": 0.5,
+            }
+        }
+        state = build_board_states(universe, l1, {}, {})["880001"]
+        self.assertEqual(state["capital_phase"], "silent")
+
+    def test_probing_uses_market_relative_floor(self):
+        universe = {"880001": {"code": "880001", "name": "半导体"}}
+        l1 = {
+            "880001": {
+                "amt_share_delta_3d": 0.01,
+                "board_ret": -0.005,
+                "amt_share_pct_60d": 0.5,
+            }
+        }
+        state = build_board_states(universe, l1, {}, {}, market_ret=-0.01)["880001"]
+        self.assertEqual(state["capital_phase"], "probing")
+        state = build_board_states(universe, l1, {}, {}, market_ret=0.0)["880001"]
+        self.assertEqual(state["capital_phase"], "silent")
 
     def test_silent_when_no_signal(self):
         universe = {"880001": {"code": "880001", "name": "半导体"}}
@@ -274,6 +345,21 @@ class TestSemanticCard(unittest.TestCase):
     def test_card_omits_unavailable_segments(self):
         card = build_semantic_card({"capital_phase": "silent"})
         self.assertEqual(card, "阶段:静默")
+
+    def test_card_uses_real_history_basis_date(self):
+        state = {
+            "capital_phase": "probing",
+            "layer1_flow": {
+                "amt_share_delta_3d": 0.01,
+                "amt_share_pct_60d": 0.68,
+                "history_rows": 1,
+                "history_latest_date": "2026-11-09",
+                "history_basis": "single_point",
+            },
+        }
+        card = build_semantic_card(state)
+        self.assertIn("较 2026-11-09", card)
+        self.assertNotIn("3日蓄水", card)
 
     def test_card_percentages_are_ints_and_z_signed(self):
         state = {

@@ -111,6 +111,7 @@ BOOTSTRAP_COLUMNS = [
     "morning_amount",
     "turnover_1330",
     "turnover_full",
+    "vol_surge_ret_15d",
     "float_shares",
     "eligible",
     "is_suspended",

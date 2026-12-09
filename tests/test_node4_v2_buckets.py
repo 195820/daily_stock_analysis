@@ -191,6 +191,50 @@ class RouteAndExtractTest(unittest.TestCase):
         self.assertEqual(meta["earnings_breakthrough"]["output_items"], 1)
         self.assertFalse(meta["earnings_breakthrough"]["truncated"])
 
+    def test_negative_bucket_normalizes_impact_scope(self) -> None:
+        prompts: list[str] = []
+
+        def llm(prompt: str, task_id: str, max_tokens: int) -> str:
+            if task_id.endswith("negative_risk"):
+                prompts.append(prompt)
+                return json.dumps({
+                    "events": [
+                        {
+                            "title": "行业政策收紧",
+                            "board_code": self.board_a.code,
+                            "direction": "negative",
+                            "confidence": 0.8,
+                            "impact_scope": "sector",
+                            "evidence_ids": ["news:4"],
+                        },
+                        {
+                            "title": "个股减持",
+                            "board_code": self.board_a.code,
+                            "direction": "negative",
+                            "confidence": 0.8,
+                            "impact_scope": "industry",
+                            "evidence_ids": ["news:4"],
+                        },
+                        {
+                            "title": "缺省范围",
+                            "board_code": self.board_a.code,
+                            "direction": "negative",
+                            "confidence": 0.8,
+                            "evidence_ids": ["news:4"],
+                        },
+                    ]
+                })
+            return json.dumps({"events": []})
+
+        results = extract_buckets(self._items(), self.vocab, llm, as_of=AS_OF)
+        negative = next(r for r in results if r.bucket == "negative_risk")
+        scopes = {event["title"]: event["impact_scope"] for event in negative.events}
+        self.assertEqual(scopes["行业政策收紧"], "sector")
+        self.assertEqual(scopes["个股减持"], "company")
+        self.assertEqual(scopes["缺省范围"], "company")
+        self.assertTrue(prompts)
+        self.assertIn("impact_scope", prompts[0])
+
     def test_multi_board_event_expands_per_board(self) -> None:
         def llm(prompt: str, task_id: str, max_tokens: int) -> str:
             if task_id.endswith("earnings_breakthrough"):

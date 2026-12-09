@@ -20,7 +20,9 @@ import pytest
 from src.got.node4.negative import (
     SCOPE_KEYS,
     classify_negative_alerts,
+    is_hk_routine_disclosure,
     load_board_metrics,
+    load_stock_identity,
 )
 
 
@@ -134,9 +136,16 @@ def test_watchlist_counts_as_holding(vocab, holdings):
     assert alerts[0]["alert_scope"] == "holding_direct"
 
 
-def test_sector_wide_policy_without_stock(vocab):
+def test_sector_wide_explicit_scope_passes(vocab):
     alerts, _, counts = classify_negative_alerts(
-        [_event(event_type="tariff", stock_code="", confidence=0.8)],
+        [
+            _event(
+                event_type="tariff",
+                stock_code="",
+                confidence=0.8,
+                impact_scope="sector",
+            )
+        ],
         None,
         vocab,
         {},
@@ -150,7 +159,14 @@ def test_sector_wide_policy_without_stock(vocab):
 
 def test_sector_wide_requires_confidence(vocab):
     _, suppressed, counts = classify_negative_alerts(
-        [_event(event_type="tariff", stock_code="", confidence=0.5)],
+        [
+            _event(
+                event_type="tariff",
+                stock_code="",
+                confidence=0.5,
+                impact_scope="sector",
+            )
+        ],
         None,
         vocab,
         {},
@@ -164,7 +180,14 @@ def test_sector_wide_requires_confidence(vocab):
 def test_sector_wide_confidence_gate_env_override(vocab, monkeypatch):
     monkeypatch.setenv("GOT_NODE4_NEGATIVE_MIN_CONFIDENCE", "0.95")
     _, _, counts = classify_negative_alerts(
-        [_event(event_type="tariff", stock_code="", confidence=0.8)],
+        [
+            _event(
+                event_type="tariff",
+                stock_code="",
+                confidence=0.8,
+                impact_scope="sector",
+            )
+        ],
         None,
         vocab,
         {},
@@ -328,7 +351,13 @@ def test_unknown_board_is_dropped(vocab):
 
 def test_board_codes_all_resolved(vocab):
     alerts, _, _ = classify_negative_alerts(
-        [_event(board_code="880002", board_codes=["880002", "880003"])],
+        [
+            _event(
+                board_code="880002",
+                board_codes=["880002", "880003"],
+                impact_scope="sector",
+            )
+        ],
         None,
         vocab,
         {},
@@ -342,7 +371,13 @@ def test_board_codes_all_resolved(vocab):
 def test_counts_cover_all_four_scopes(vocab, holdings):
     events = [
         _event(title="持仓股负面", stock_code="600519"),
-        _event(title="板块关税", event_type="tariff", stock_code="", board_code="880002"),
+        _event(
+            title="板块关税",
+            event_type="tariff",
+            stock_code="",
+            board_code="880002",
+            impact_scope="sector",
+        ),
         _event(title="板块龙头负面", stock_code="600001"),
         _event(title="边缘个股负面", stock_code="600002", board_code="880003"),
     ]
@@ -364,6 +399,160 @@ def test_counts_cover_all_four_scopes(vocab, holdings):
         "leader_spillover": 1,
         "suppressed_to_ledger": 1,
     }
+
+
+# --------------------------------------------------------------------------- #
+# D1：impact_scope 闸门 / 个股身份兜底 / 港股例行披露
+# --------------------------------------------------------------------------- #
+def test_missing_impact_scope_defaults_company(vocab):
+    """缺 impact_scope 的板块级 event_type 不得单独升格 sector_wide。"""
+    alerts, suppressed, counts = classify_negative_alerts(
+        [_event(event_type="tariff", stock_code="", confidence=0.9)],
+        None,
+        vocab,
+        {},
+        as_of="2026-12-08",
+    )
+    assert alerts == []
+    assert counts["sector_wide"] == 0
+    assert counts["suppressed_to_ledger"] == 1
+    assert suppressed[0]["impact_scope"] == "company"
+    assert suppressed[0]["alert_scope"] == "suppressed_to_ledger"
+
+
+def test_invalid_impact_scope_falls_back_to_company(vocab):
+    _, suppressed, counts = classify_negative_alerts(
+        [_event(impact_scope="industry", stock_code="", confidence=0.9)],
+        None,
+        vocab,
+        {},
+        as_of="2026-12-08",
+    )
+    assert counts["sector_wide"] == 0
+    assert suppressed[0]["impact_scope"] == "company"
+
+
+def test_explicit_sector_alert_carries_impact_scope(vocab):
+    alerts, _, _ = classify_negative_alerts(
+        [_event(stock_code="", confidence=0.9, impact_scope="sector")],
+        None,
+        vocab,
+        {},
+        as_of="2026-12-08",
+    )
+    assert alerts[0]["alert_scope"] == "sector_wide"
+    assert alerts[0]["impact_scope"] == "sector"
+
+
+def test_zhongyuan_hk_event_resolves_to_company_not_sector_wide(vocab):
+    """12-09 中原证券：空 stock_code + 港股 URL 不得升格板块利空。"""
+    event = _event(
+        title="中原证券遭易方达基金减持72.9万股 每股作价1.33港元",
+        event_type="major_reduction",
+        stock_code="",
+        stock_name="中原证券",
+        board_code="880472",
+        confidence=0.72,
+    )
+    alerts, suppressed, counts = classify_negative_alerts(
+        [event],
+        None,
+        vocab,
+        {},
+        as_of="2026-12-09",
+        stock_name_index={"中原证券": "601375"},
+        stock_boards={"601375": ["880472"]},
+    )
+    assert counts == {
+        "holding_direct": 0,
+        "sector_wide": 0,
+        "leader_spillover": 0,
+        "suppressed_to_ledger": 1,
+    }
+    assert alerts == []
+    assert suppressed[0]["board_code"] == "880472"
+    assert suppressed[0]["stock_code"] == "601375"
+    assert suppressed[0]["impact_scope"] == "company"
+
+
+def test_name_resolution_reaches_holding_direct(vocab, holdings):
+    alerts, _, counts = classify_negative_alerts(
+        [_event(title="贵州茅台被立案调查", stock_code="", stock_name="贵州茅台")],
+        holdings,
+        vocab,
+        {},
+        as_of="2026-12-08",
+        stock_name_index={"贵州茅台": "600519"},
+    )
+    assert counts["holding_direct"] == 1
+    assert alerts[0]["stock_code"] == "600519"
+
+
+def test_missing_board_takes_first_board_from_identity(vocab):
+    alerts, _, _ = classify_negative_alerts(
+        [_event(stock_code="600519", board_code="")],
+        SimpleNamespace(symbols=["600519"]),
+        vocab,
+        {},
+        as_of="2026-12-08",
+        stock_boards={"600519": ["880001", "880002"]},
+    )
+    assert alerts[0]["board_code"] == "880001"
+    assert alerts[0]["board_name"] == "银行"
+
+
+_P_HK = "https://finance.sina.com.cn/stock/hkstock/ggscyd/2026-12-09/doc-x.shtml"
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "中原证券遭易方达基金减持72.9万股 每股作价1.33港元",
+        "哔哩哔哩遭Norges Bank减持46.22万股 每股作价约91.14港元",
+        "冠君产业信托遭郑维志三日减持78万股 耗资约166.51万港元",
+    ],
+)
+def test_hk_routine_disclosure_rejects_three_samples(title):
+    assert is_hk_routine_disclosure(title, _P_HK) is True
+
+
+def test_hk_filter_keeps_non_routine_and_non_hk():
+    non_routine = "花旗：上调康龙化成及药明生物目标价"
+    assert is_hk_routine_disclosure(non_routine, _P_HK) is False
+    routine_title = "中原证券遭易方达基金减持72.9万股 每股作价1.33港元"
+    assert is_hk_routine_disclosure(routine_title, "https://example.com/a.shtml") is False
+
+
+def test_load_stock_identity_from_snapshot(tmp_path):
+    _write_snapshot(
+        tmp_path / "2026-12-09.json",
+        "2026-12-09",
+        {
+            "601375": {
+                "code": "601375",
+                "name": "中原证券",
+                "board_codes": ["880472"],
+                "float_mv": 100.0,
+                "avg_amt_20d": 10.0,
+            },
+            "600519": {
+                "code": "600519",
+                "name": "贵州茅台",
+                "board_codes": ["880002", "880003"],
+                "float_mv": 900.0,
+                "avg_amt_20d": 50.0,
+            },
+        },
+    )
+    name_to_code, code_to_boards = load_stock_identity(
+        "2026-12-09", supply_dir=tmp_path
+    )
+    assert name_to_code == {"中原证券": "601375", "贵州茅台": "600519"}
+    assert code_to_boards["600519"] == ["880002", "880003"]
+
+
+def test_load_stock_identity_missing_is_empty(tmp_path):
+    assert load_stock_identity("2026-12-09", supply_dir=tmp_path) == ({}, {})
 
 
 # --------------------------------------------------------------------------- #

@@ -58,6 +58,11 @@ _HARD_MIN_AMOUNT = 1e8
 _MIN_LISTED_DAYS = 60
 _CHASING_RATIO = 0.70
 _MAX_HISTORY_DAYS = 10_000
+# 本地 TDX 除权除息缓存（PIT 流通股本兜底）；单位：panhouliutong 为万股。
+_DEFAULT_XDXR_PATH = (
+    Path(__file__).resolve().parents[3] / "data" / "_replay" / "v6_xdxr_events.json"
+)
+_XDXR_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 
 _STOCK_KEYS = (
     "code",
@@ -82,6 +87,7 @@ _STOCK_KEYS = (
     "hard_filter_reasons",
     "is_healthy_tradeable",
     "float_mv",
+    "float_shares_basis",
 )
 
 # 生产/测试共用的附加列：build_stock_hygiene 额外保留 amount / close，
@@ -240,6 +246,145 @@ def _slice_as_of(panel: pd.DataFrame, as_of: str) -> pd.DataFrame:
     return frame.loc[frame["trade_date"] <= as_of].reset_index(drop=True)
 
 
+def _load_xdxr_payload(path: Path) -> dict[str, Any]:
+    """读取 ``v6_xdxr_events.json`` 的 ``codes`` 段（按路径+mtime 缓存）。"""
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return {}
+    key = str(path.resolve())
+    cached = _XDXR_CACHE.get(key)
+    if cached is not None and cached[0] == mtime:
+        return cached[1]
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError, TypeError, UnicodeDecodeError):
+        return {}
+    codes = payload.get("codes") if isinstance(payload, Mapping) else None
+    events = dict(codes) if isinstance(codes, Mapping) else {}
+    _XDXR_CACHE[key] = (mtime, events)
+    return events
+
+
+def _xdxr_float_shares(
+    events: Mapping[str, Any], code: str, as_of: str
+) -> float | None:
+    """按 ``date <= as_of`` 的最新非空 ``panhouliutong`` 取 PIT 流通股本（股）。
+
+    单位由万股换算为股（×1e4）。category 15 为不可信哨兵行（如 000691
+    的 5.0），显式排除；其余携带非零 ``panhouliutong`` 的股本事件
+    （送配/增发/可转债上市等）均参与，避免只认 {2,3,5,9} 时漏掉更近的
+    增发上市导致股本倒退。
+    """
+    payload = events.get(code)
+    if not isinstance(payload, Mapping):
+        return None
+    rows = payload.get("xdxr")
+    if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
+        return None
+    best_date: str | None = None
+    best_shares: float | None = None
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        try:
+            category = int(float(row.get("category")))
+        except (TypeError, ValueError):
+            category = None
+        if category == 15:
+            continue
+        shares_wan = _finite_float(row.get("panhouliutong"))
+        if shares_wan is None or shares_wan <= 0.0:
+            continue
+        try:
+            iso = _date(
+                int(row.get("year")), int(row.get("month")), int(row.get("day"))
+            ).isoformat()
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if iso > as_of:
+            continue
+        if best_date is None or iso >= best_date:
+            best_date = iso
+            best_shares = shares_wan * 10_000.0
+    return best_shares
+
+
+def _fill_float_shares_from_xdxr(
+    frame: pd.DataFrame,
+    *,
+    as_of: str,
+    xdxr_path: str | Path | None = None,
+) -> tuple[pd.DataFrame, dict[str, str]]:
+    """为 ``as_of`` 当日缺 ``float_shares`` 的行补 PIT 流通股本。
+
+    只覆盖当日行（历史行保持原值，避免用当日 PIT 股本回填历史）；未覆盖
+    标的（如北交所 920）显式保持缺失。返回 ``(frame, code->basis)``，
+    ``basis`` ∈ ``{snapshot, xdxr, missing}``。当 ``turnover`` 缺失时用
+    ``morning_volume / float_shares`` 现算；不静默前向填充。
+    """
+    if (
+        frame is None
+        or frame.empty
+        or "code" not in frame.columns
+        or "trade_date" not in frame.columns
+    ):
+        return frame, {}
+    out = frame.copy()
+    if "float_shares" not in out.columns:
+        out["float_shares"] = np.nan
+    if "turnover" not in out.columns:
+        # 保留 prepare_panel 的列名回退语义：有 turnover_1330 时先沿用它。
+        if "turnover_1330" in out.columns:
+            out["turnover"] = out["turnover_1330"]
+        else:
+            out["turnover"] = np.nan
+    out["float_shares"] = pd.to_numeric(out["float_shares"], errors="coerce")
+    out["turnover"] = pd.to_numeric(out["turnover"], errors="coerce")
+    if "turnover_1330" in out.columns:
+        out["turnover"] = out["turnover"].where(
+            out["turnover"].notna(),
+            pd.to_numeric(out["turnover_1330"], errors="coerce"),
+        )
+    volume = (
+        pd.to_numeric(out["morning_volume"], errors="coerce")
+        if "morning_volume" in out.columns
+        else pd.Series(np.nan, index=out.index, dtype="float64")
+    )
+
+    codes = out["code"].map(_norm_code)
+    trade_dates = out["trade_date"].astype(str).str.slice(0, 10)
+    is_as_of = trade_dates == as_of
+    shares_ok = out["float_shares"].notna() & (out["float_shares"] > 0.0)
+    missing = is_as_of & ~shares_ok
+
+    basis: dict[str, str] = {}
+    for index in out.index[is_as_of.to_numpy(dtype=bool)]:
+        code = codes.loc[index]
+        basis[str(code)] = "snapshot" if bool(shares_ok.loc[index]) else "missing"
+
+    if bool(missing.any()):
+        path = Path(xdxr_path) if xdxr_path is not None else _DEFAULT_XDXR_PATH
+        events = _load_xdxr_payload(path)
+        for index in out.index[missing.to_numpy(dtype=bool)]:
+            code = str(codes.loc[index])
+            shares = _xdxr_float_shares(events, code, as_of)
+            if shares is None or not math.isfinite(shares) or shares <= 0.0:
+                continue
+            out.at[index, "float_shares"] = shares
+            basis[code] = "xdxr"
+
+    turnover_ok = out["turnover"].notna() & (out["turnover"] > 0.0)
+    shares_ok = out["float_shares"].notna() & (out["float_shares"] > 0.0)
+    derivable = (~turnover_ok) & shares_ok & volume.notna()
+    if bool(derivable.any()):
+        out.loc[derivable, "turnover"] = (
+            volume.loc[derivable] / out.loc[derivable, "float_shares"]
+        )
+    return out, basis
+
+
 def _trim_panel_lookback(panel: pd.DataFrame, history_days: int) -> pd.DataFrame:
     """按交易日截取最近 ``history_days`` 个自然交易日（不看未来）。"""
     if panel is None or panel.empty or history_days <= 0:
@@ -396,10 +541,17 @@ def _veto_score_frame(frame: pd.DataFrame) -> pd.Series:
     return score.where(available.sum(axis=1) >= _MIN_VETO_FEATURES)
 
 
-def build_stock_hygiene(panel: pd.DataFrame, *, as_of: str | _date) -> pd.DataFrame:
+def build_stock_hygiene(
+    panel: pd.DataFrame,
+    *,
+    as_of: str | _date,
+    xdxr_path: str | Path | None = None,
+) -> pd.DataFrame:
     """输出 ``as_of`` 当日每只个股的确定性卫生快照（一行一码）。
 
     只使用 ``trade_date <= as_of`` 的行；所有截面分位在当日截面内计算。
+    当日缺 ``float_shares`` 时按本地 XDXR 缓存（``v6_xdxr_events.json``）做
+    PIT 兜底，并输出 ``float_shares_basis`` ∈ ``{snapshot, xdxr, missing}``。
     额外保留 ``amount`` / ``close`` 两列供板块占比精确计算，最终
     :class:`DefensiveSupply` 会按契约裁剪。
     """
@@ -407,11 +559,15 @@ def build_stock_hygiene(panel: pd.DataFrame, *, as_of: str | _date) -> pd.DataFr
     sliced = _slice_as_of(panel, asof)
     if sliced.empty:
         return pd.DataFrame(columns=list(_STOCK_KEYS) + list(_HYGIENE_EXTRA_KEYS))
-    frame = prepare_panel(sliced)
+    filled, basis = _fill_float_shares_from_xdxr(sliced, as_of=asof, xdxr_path=xdxr_path)
+    frame = prepare_panel(filled)
     snapshot = frame.loc[frame["trade_date"] == asof].copy()
     if snapshot.empty:
         return pd.DataFrame(columns=list(_STOCK_KEYS) + list(_HYGIENE_EXTRA_KEYS))
     snapshot = snapshot.sort_values("code", kind="mergesort").reset_index(drop=True)
+    snapshot["float_shares_basis"] = [
+        basis.get(str(code), "missing") for code in snapshot["code"]
+    ]
 
     close = _numeric(snapshot, "close")
     eligible = (
@@ -523,6 +679,9 @@ def build_stock_hygiene(panel: pd.DataFrame, *, as_of: str | _date) -> pd.DataFr
             "hard_filter_reasons": reasons,
             "is_healthy_tradeable": bool(not reasons and not red),
             "float_mv": _clean_number(float_mv.iloc[index]),
+            "float_shares_basis": str(
+                snapshot["float_shares_basis"].iloc[index] or "missing"
+            ),
             # 供板块表精确计算占比；不进入最终 DefensiveSupply.stocks。
             "amount": _clean_number(_numeric(snapshot, "amount").iloc[index]),
             "close": _clean_number(close.iloc[index]),
@@ -786,6 +945,8 @@ def build_sector_supply_table(
         healthy_count = 0
         numerator_mv = 0.0
         denominator_mv = 0.0
+        denominator_count = 0
+        denominator_missing_pct = 0
         board_amount = 0.0
         for record in member_records:
             board_amount += _amount_of(record)
@@ -802,19 +963,29 @@ def build_sector_supply_table(
             if float_mv is None or float_mv <= 0.0:
                 continue
             denominator_mv += float_mv
+            denominator_count += 1
             pct_abn = _finite_float(record.get("pct_abn_turn"))
             pct_neg = _finite_float(record.get("pct_neg_surge"))
-            if (
-                pct_abn is not None
-                and pct_neg is not None
-                and pct_abn >= _DISTRIBUTION_PCT
-                and pct_neg >= _DISTRIBUTION_PCT
-            ):
+            if pct_abn is None or pct_neg is None:
+                denominator_missing_pct += 1
+                continue
+            if pct_abn >= _DISTRIBUTION_PCT and pct_neg >= _DISTRIBUTION_PCT:
                 numerator_mv += float_mv
 
-        distribution_risk = (
-            numerator_mv / denominator_mv if denominator_mv > 0.0 else 0.0
-        )
+        # 派发占比是「显式 NA」口径：分母缺失或分子关键输入缺失时返回 None，
+        # 严禁置 0.0 伪装成「0%(安全)」。
+        if denominator_mv <= 0.0 or denominator_count == 0:
+            distribution_risk = None
+            distribution_risk_basis = "missing"
+        elif denominator_missing_pct >= denominator_count:
+            distribution_risk = None
+            distribution_risk_basis = "missing"
+        elif denominator_missing_pct > 0:
+            distribution_risk = None
+            distribution_risk_basis = "partial"
+        else:
+            distribution_risk = numerator_mv / denominator_mv
+            distribution_risk_basis = "observed"
         invalid_data = bool(n_members == 0 or valid_close_count == 0)
         if invalid_data or healthy_count < _HEALTHY_MIN:
             tier = "veto_shell"
@@ -860,7 +1031,7 @@ def build_sector_supply_table(
         if healthy_count < _HEALTHY_MIN:
             hard_reasons.append("healthy_lt_3")
         semantic_reasons: list[str] = []
-        if distribution_risk >= _DISTRIBUTION_ALERT:
+        if distribution_risk is not None and distribution_risk >= _DISTRIBUTION_ALERT:
             semantic_reasons.append("distribution_risk")
         if crowded_divergence is True:
             semantic_reasons.append("crowded_divergence")
@@ -880,10 +1051,15 @@ def build_sector_supply_table(
             "turnover_share_pct60": (
                 None if share_pct60 is None else round(float(share_pct60), 4)
             ),
-            "distribution_risk": round(float(distribution_risk), 4),
-            "distribution_risk_weighted": round(float(distribution_risk), 4),
+            "distribution_risk": (
+                None if distribution_risk is None else round(float(distribution_risk), 4)
+            ),
+            "distribution_risk_weighted": (
+                None if distribution_risk is None else round(float(distribution_risk), 4)
+            ),
+            "distribution_risk_basis": distribution_risk_basis,
             "soft_downgrade": bool(
-                distribution_risk >= _DISTRIBUTION_ALERT
+                (distribution_risk is not None and distribution_risk >= _DISTRIBUTION_ALERT)
                 or crowded_divergence is True
             ),
             "crowded_divergence": crowded_divergence,
@@ -915,7 +1091,11 @@ def build_sector_supply_table(
         zscore = row["zscore_20d"]
         streak = row["streak_days"]
         risk = row["distribution_risk"]
-        risk_label = "警戒" if risk >= _DISTRIBUTION_ALERT else "安全"
+        if risk is None:
+            risk_text = "派发占比:NA(缺失)"
+        else:
+            risk_label = "警戒" if risk >= _DISTRIBUTION_ALERT else "安全"
+            risk_text = f"派发占比:{risk:.0%}({risk_label})"
         streak_text = "NA" if streak is None else str(int(streak))
         z_text = "NA" if zscore is None else f"{zscore:+.1f}"
         key = board_code if board_code in position_lookup else row["name"]
@@ -924,7 +1104,7 @@ def build_sector_supply_table(
         row["semantic_card"] = (
             f"状态:{row['tier']} | 位置:MA60{position_text} | "
             f"健康股:{row['healthy_tradeable_count']}/{row['n_members']} | "
-            f"派发占比:{risk:.0%}({risk_label}) | "
+            f"{risk_text} | "
             f"资金:{streak_text}日连流(Z={z_text})"
         )
     return table
@@ -1166,6 +1346,7 @@ def build_defensive_supply(
     flow_metrics: Any = None,
     board_flow_history: Any = None,
     board_position: Any = None,
+    xdxr_path: str | Path | None = None,
 ) -> DefensiveSupply:
     """总装四通道：个股卫生 + 板块三分类 + 只读宏观。"""
     asof = _as_of_str(as_of)
@@ -1182,7 +1363,7 @@ def build_defensive_supply(
         history_source = "caller"
     history = _trim_history(history, history_days, asof)
 
-    hygiene = build_stock_hygiene(sliced, as_of=asof)
+    hygiene = build_stock_hygiene(sliced, as_of=asof, xdxr_path=xdxr_path)
     sector_table = build_sector_supply_table(
         hygiene,
         members,
@@ -1239,6 +1420,7 @@ def build_supply_for_date(
     *,
     history_days: int = 120,
     flow_metrics: Any = None,
+    xdxr_path: str | Path | None = None,
 ) -> DefensiveSupply:
     """按指定日期切片回看并总装（防未来函数入口）。"""
     asof = _as_of_str(date)
@@ -1250,6 +1432,7 @@ def build_supply_for_date(
         as_of=asof,
         history_days=history_days,
         flow_metrics=flow_metrics,
+        xdxr_path=xdxr_path,
     )
 
 

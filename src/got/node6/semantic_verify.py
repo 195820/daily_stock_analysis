@@ -40,6 +40,9 @@ REASON_MAX_CHARS = 40
 #: 无合法证据时追加的 reason 前缀
 NO_EVIDENCE_PREFIX = "[no_valid_evidence] "
 
+#: 仅引用非 confirming 资金 ID 时追加的 reason 前缀
+CAPITAL_ONLY_PREFIX = "[capital_only] "
+
 _CLASS_ACTIONABLE = "actionable"
 _CLASS_CAUTION = "caution"
 _CLASS_WATCH = "watch"
@@ -52,6 +55,9 @@ _CARD_FIELDS: tuple[str, ...] = (
     "crowding",
     "semantic_card",
     "evidence_score",
+    "capital_phase",
+    "up_breadth",
+    "amt_share_delta_3d",
 )
 
 
@@ -79,20 +85,32 @@ def _normalize_evidence_ids(value: Any) -> list[str]:
     return normalized
 
 
+#: 富索引透传的元数据字段（title/source 之外）
+_INDEX_META_FIELDS: tuple[str, ...] = (
+    "board_code",
+    "kind",
+    "phase",
+    "status",
+    "date",
+    "summary",
+)
+
+
 def _normalize_evidence_index(value: Any) -> dict[str, dict[str, str]]:
-    """evidence 索引归一化：str / list / mapping → `{evidence_id: {title, source}}`。
+    """evidence 索引归一化：str / list / mapping → `{evidence_id: {rich meta}}`。
 
     兼容三种输入：
-    - `{"ledger:1": {"title": "...", "source": "pull"}}`；
+    - `{"ledger:1": {"board_code": "880491", "title": "...", "source": "pull"}}`；
     - `[{"evidence_id": "ledger:1", "title": "...", "source": "pull"}]`；
-    - `["ledger:1", "push:2"]`（无标题/来源）。
+    - `["ledger:1", "push:2"]`（无标题/来源，legacy 无归属）。
     """
     entries: dict[str, dict[str, str]] = {}
 
     def _add(identifier: Any, meta: Any = None) -> None:
         evidence_id = _as_code(identifier)
-        if not evidence_id:
+        if not evidence_id or evidence_id in entries:
             return
+        entry: dict[str, str] = {"title": "", "source": ""}
         if isinstance(meta, Mapping):
             title = str(
                 meta.get("title")
@@ -106,10 +124,19 @@ def _normalize_evidence_index(value: Any) -> dict[str, dict[str, str]]:
                 or meta.get("origin")
                 or ""
             ).strip()
+            for field in _INDEX_META_FIELDS:
+                raw = meta.get(field)
+                if raw is None:
+                    continue
+                text = str(raw).strip()
+                if text:
+                    entry[field] = text
         else:
             title = str(meta or "").strip()
             source = ""
-        entries.setdefault(evidence_id, {"title": title, "source": source})
+        entry["title"] = title
+        entry["source"] = source
+        entries[evidence_id] = entry
 
     if value is None:
         return entries
@@ -129,6 +156,91 @@ def _normalize_evidence_index(value: Any) -> dict[str, dict[str, str]]:
         return entries
     _add(value)
     return entries
+
+
+def _is_capital_evidence(evidence_id: str, meta: Mapping[str, Any]) -> bool:
+    return str(evidence_id or "").startswith("cap:") or str(
+        meta.get("kind") or ""
+    ).strip().lower() == "capital"
+
+
+def _capital_meta_for(
+    index: Mapping[str, Mapping[str, Any]], code: str
+) -> Optional[Mapping[str, Any]]:
+    meta = index.get(f"cap:{code}")
+    if meta is not None:
+        return meta
+    for evidence_id, candidate in index.items():
+        if _is_capital_evidence(evidence_id, candidate) and _as_code(
+            candidate.get("board_code")
+        ) == code:
+            return candidate
+    return None
+
+
+def _cap_only_allowed(index: Mapping[str, Mapping[str, Any]], code: str) -> bool:
+    """纯凭 `cap:{code}` 达成 resonance 的条件：confirming 且非 dormant(已唤醒)。"""
+    meta = _capital_meta_for(index, code)
+    if meta is None:
+        return False
+    phase = _as_code(meta.get("phase")).lower()
+    status = _as_code(meta.get("status")).lower()
+    return phase == "confirming" and status not in {"dormant", "dormant_woken"}
+
+
+def _filter_owned_evidence_ids(
+    value: Any,
+    index: Mapping[str, Mapping[str, Any]],
+    code: str,
+    *,
+    strict: bool,
+) -> tuple[list[str], int, int, list[dict[str, Any]]]:
+    """按板块归属过滤 evidence_ids。
+
+    - `strict=False`：调用方未提供闭包上下文，原样返回（legacy）；
+    - 索引条目没有 `board_code` 视为 legacy/unscoped，接受；
+    - 有 `board_code` 且不等于 verdict 板块 → 跨板块丢弃并计数。
+    """
+    normalized = _normalize_evidence_ids(value)
+    if not strict:
+        return normalized, 0, 0, []
+    valid: list[str] = []
+    owned: list[dict[str, Any]] = []
+    dropped = 0
+    cross_board = 0
+    for evidence_id in normalized:
+        meta = index.get(evidence_id)
+        if meta is None:
+            dropped += 1
+            continue
+        owner = _as_code(meta.get("board_code"))
+        if owner and owner != code:
+            cross_board += 1
+            continue
+        valid.append(evidence_id)
+        owned.append(dict(meta))
+    return valid, dropped, cross_board, owned
+
+
+def _only_non_confirming_capital(
+    evidence_ids: Iterable[str],
+    owned: Iterable[Mapping[str, Any]],
+    index: Mapping[str, Mapping[str, Any]],
+    code: str,
+) -> bool:
+    """是否「仅引用了非 confirming 的资金证据」（无任何新闻/账本/推送）。"""
+    ids = list(evidence_ids)
+    if not ids:
+        return False
+    metas = list(owned)
+    if not all(
+        _is_capital_evidence(evidence_id, meta)
+        for evidence_id, meta in zip(ids, metas)
+    ):
+        return False
+    if len(metas) < len(ids):
+        return False
+    return not _cap_only_allowed(index, code)
 
 
 def _filter_evidence_ids(
@@ -188,12 +300,25 @@ def _card_payload(card: Mapping[str, Any]) -> dict:
     return payload
 
 
-def _evidence_index_text(index: Mapping[str, Mapping[str, str]]) -> str:
+def _evidence_index_text(index: Mapping[str, Mapping[str, Any]]) -> str:
     lines: list[str] = []
     for evidence_id, meta in index.items():
         title = str(meta.get("title") or "（无标题）")
         source = str(meta.get("source") or "（未知来源）")
-        lines.append(f"- {evidence_id} | {title} | 来源: {source}")
+        parts = [f"- {evidence_id}", title, f"来源: {source}"]
+        board_code = str(meta.get("board_code") or "").strip()
+        kind = str(meta.get("kind") or "").strip()
+        phase = str(meta.get("phase") or "").strip()
+        date_text = str(meta.get("date") or "").strip()
+        if board_code:
+            parts.append(f"板块: {board_code}")
+        if kind:
+            parts.append(f"类型: {kind}")
+        if phase:
+            parts.append(f"相位: {phase}")
+        if date_text:
+            parts.append(f"日期: {date_text}")
+        lines.append(" | ".join(parts))
     return "\n".join(lines)
 
 
@@ -240,12 +365,23 @@ def build_verify_prompt(
     )
     allowed_text = "、".join(allowed_codes) if allowed_codes else "（无）"
     evidence_text = _evidence_index_text(evidence_index) or "（无）"
-    evidence_rule = (
-        "evidence_ids 只能从上方「证据索引」原样选取，禁止编造；"
-        "resonance_confirm 至少引用 1 个合法 ID，否则判定作废并降为 insufficient_evidence_watch"
-        if evidence_index
-        else "本期无证据索引，evidence_ids 输出空列表 []"
-    )
+    has_evidence_index = allowed_evidence_ids is not None
+    if not has_evidence_index:
+        evidence_rule = "evidence_ids 输出空列表 []（本期未提供证据闭包上下文）"
+    elif not evidence_index:
+        evidence_rule = (
+            "本期证据索引为空：每个 verdict 一律输出 insufficient_evidence_watch，"
+            "actionable 必须为空"
+        )
+    else:
+        evidence_rule = (
+            "evidence_ids 只能从上方「证据索引」原样选取，禁止编造，且必须全部属于该 "
+            "verdict 的 board_code（禁止跨板块引用）；cap: 资金证据仅允许 confirming "
+            "且非 dormant(已唤醒) 板块单独支撑 resonance_confirm；probing / "
+            "dormant(已唤醒) 板块必须至少引用 "
+            "1 条本板块的 news:/ledger:/push: 证据，仅引用 cap: 资金 ID 最多判 "
+            "insufficient_evidence_watch；无任何合法证据时判 insufficient_evidence_watch"
+        )
 
     return f"""你是一个 A 股小池语义核验引擎。只依据下方的「双卡盘面语义」
 （Node 2 技术供给卡 + Node 3 资金博弈卡）、事件时间线、拥挤度、全局行业迁移与资金事实，
@@ -299,15 +435,18 @@ def parse_verify_response(
     """解析核验响应。
 
     - 白名单板块、标签白名单、reason 截断 40 字符、按板块去重（首条）；
-    - `evidence_ids` 归一化并按白名单过滤，越界 ID 丢弃并计数；
-    - `resonance_confirm` 在存在证据索引却无合法 ID 时降为
-      `insufficient_evidence_watch`（reason 前缀 `[no_valid_evidence]`）。
+    - `evidence_ids` 归一化并按索引白名单 + 板块归属过滤，越界/跨板块丢弃并计数；
+    - `allowed_evidence_ids=None`：legacy 无闭包，保留 resonance；
+    - 显式空索引 `[]`：Fail-Closed，全部降 `insufficient_evidence_watch`；
+    - `resonance_confirm` 无本板块证据降 `insufficient_evidence_watch`；
+      仅引用非 confirming 的 `cap:` 资金证据同样降级。
 
     永不 raise；坏 JSON 返回 `([], counters + error)`。
     """
     allowed = {_as_code(code) for code in (allowed_codes or []) if _as_code(code)}
     has_evidence_index = allowed_evidence_ids is not None
-    allowed_evidence = set(_normalize_evidence_index(allowed_evidence_ids))
+    evidence_index = _normalize_evidence_index(allowed_evidence_ids)
+    empty_index = has_evidence_index and not evidence_index
     counters = {
         "total": 0,
         "kept": 0,
@@ -316,7 +455,10 @@ def parse_verify_response(
         "duplicate_dropped": 0,
         "reason_truncated": 0,
         "evidence_dropped": 0,
+        "cross_board_dropped": 0,
         "resonance_without_evidence": 0,
+        "capital_only_downgrade": 0,
+        "empty_index_downgrade": 0,
     }
     parsed, error = _loads_json(raw)
     if error:
@@ -345,24 +487,34 @@ def parse_verify_response(
         if label not in VERIFY_LABELS:
             counters["label_dropped"] += 1
             continue
-        evidence_ids, dropped = _filter_evidence_ids(
+        evidence_ids, dropped, cross_board, owned = _filter_owned_evidence_ids(
             item.get("evidence_ids"),
-            allowed_evidence,
+            evidence_index,
+            code,
             strict=has_evidence_index,
         )
         counters["evidence_dropped"] += dropped
+        counters["cross_board_dropped"] += cross_board
         reason = str(item.get("reason", "") or "").strip()
         if len(reason) > REASON_MAX_CHARS:
             counters["reason_truncated"] += 1
             reason = reason[:REASON_MAX_CHARS]
-        if (
-            label == "resonance_confirm"
-            and allowed_evidence
-            and not evidence_ids
-        ):
+        if empty_index:
             label = "insufficient_evidence_watch"
-            counters["resonance_without_evidence"] += 1
+            counters["empty_index_downgrade"] += 1
+            evidence_ids = []
             reason = (NO_EVIDENCE_PREFIX + reason)[:REASON_MAX_CHARS]
+        elif label == "resonance_confirm":
+            if not evidence_ids:
+                label = "insufficient_evidence_watch"
+                counters["resonance_without_evidence"] += 1
+                reason = (NO_EVIDENCE_PREFIX + reason)[:REASON_MAX_CHARS]
+            elif _only_non_confirming_capital(
+                evidence_ids, owned, evidence_index, code,
+            ):
+                label = "insufficient_evidence_watch"
+                counters["capital_only_downgrade"] += 1
+                reason = (CAPITAL_ONLY_PREFIX + reason)[:REASON_MAX_CHARS]
         seen_codes.add(code)
         verdicts.append(
             {
@@ -386,8 +538,11 @@ def apply_verify_labels(
 
     严格 Fail-Closed（口径冻结）：
     - 所有 code 默认 `caution`；
-    - 只有 `resonance_confirm` 进 `actionable`；存在证据索引时必须带合法
+    - 只有 `resonance_confirm` 进 `actionable`；存在证据索引时必须带本板块合法
       `evidence_ids`，否则降回 `caution` 并记 `evidence_closure_failures`；
+    - 仅引用非 confirming / dormant(已唤醒) 的 `cap:` 资金证据 → `watch`
+      （`capital_only_downgrade`）；
+    - 显式空索引 `[]` → 无一 actionable；
     - `insufficient_evidence_watch` 落 `watch`；
     - `logic_divergence_downgrade` / `mystic_reject` 落 `caution`；
     - 没有任何有效 verdict 的 code 落 `caution` 并记 `missing_verdict`。
@@ -398,7 +553,9 @@ def apply_verify_labels(
         if normalized and normalized not in mapping:
             mapping[normalized] = _CLASS_CAUTION
 
-    allowed_evidence = set(_normalize_evidence_index(allowed_evidence_ids))
+    has_evidence_index = allowed_evidence_ids is not None
+    evidence_index = _normalize_evidence_index(allowed_evidence_ids)
+    empty_index = has_evidence_index and not evidence_index
 
     label_by_code: dict[str, dict] = {}
     for verdict in verdicts or []:
@@ -420,6 +577,9 @@ def apply_verify_labels(
     watch_codes: list[str] = []
     missing_verdict = 0
     evidence_closure_failures = 0
+    cross_board_dropped = 0
+    capital_only_downgrade = 0
+    empty_index_downgrade = 0
     for code in mapping:
         record = label_by_code.get(code)
         if record is None:
@@ -427,16 +587,32 @@ def apply_verify_labels(
             continue
         label = record["label"]
         label_counts[label] += 1
+        if empty_index:
+            mapping[code] = _CLASS_WATCH
+            watch_codes.append(code)
+            empty_index_downgrade += 1
+            continue
         if label == "resonance_confirm":
-            if allowed_evidence:
-                valid_ids = [
-                    evidence_id
-                    for evidence_id in record["evidence_ids"]
-                    if evidence_id in allowed_evidence
-                ]
-                if not valid_ids:
-                    evidence_closure_failures += 1
-                    continue
+            if not has_evidence_index:
+                mapping[code] = _CLASS_ACTIONABLE
+                continue
+            valid_ids, _, cross, owned = _filter_owned_evidence_ids(
+                record["evidence_ids"],
+                evidence_index,
+                code,
+                strict=True,
+            )
+            cross_board_dropped += cross
+            if not valid_ids:
+                evidence_closure_failures += 1
+                continue
+            if _only_non_confirming_capital(
+                valid_ids, owned, evidence_index, code,
+            ):
+                capital_only_downgrade += 1
+                mapping[code] = _CLASS_WATCH
+                watch_codes.append(code)
+                continue
             mapping[code] = _CLASS_ACTIONABLE
         elif label == "insufficient_evidence_watch":
             mapping[code] = _CLASS_WATCH
@@ -455,5 +631,8 @@ def apply_verify_labels(
         "labels": label_counts,
         "missing_verdict": missing_verdict,
         "evidence_closure_failures": evidence_closure_failures,
+        "cross_board_dropped": cross_board_dropped,
+        "capital_only_downgrade": capital_only_downgrade,
+        "empty_index_downgrade": empty_index_downgrade,
     }
     return mapping, summary_counts

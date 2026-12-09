@@ -20,6 +20,7 @@ import pytest
 
 from src.got.node2.defensive_supply import (
     DefensiveSupply,
+    _fill_float_shares_from_xdxr,
     build_defensive_supply,
     build_macro_context_readonly,
     build_sector_supply_table,
@@ -267,6 +268,7 @@ def test_sector_tiers_and_distribution(supply) -> None:
     assert sectors["880002"]["distribution_risk_weighted"] == sectors["880002"][
         "distribution_risk"
     ]
+    assert sectors["880002"]["distribution_risk_basis"] == "observed"
     assert sectors["880002"]["soft_downgrade"] is True
     assert "distribution_risk" in sectors["880002"]["semantic_reasons"]
     assert sectors["880001"]["distribution_risk"] == pytest.approx(
@@ -466,3 +468,109 @@ def test_macro_on_empty_panel_is_safe() -> None:
     assert macro["readonly_context_only"] is True
     assert macro["ice_point"] is False
     assert "empty_panel" in macro["notes"]
+
+
+def _xdxr_panel() -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {
+                "trade_date": AS_OF,
+                "code": "000001",
+                "name": "股票一",
+                "close": 10.0,
+                "amount": 200_000_000.0,
+                "morning_volume": 50_000_000.0,
+            },
+            {
+                "trade_date": AS_OF,
+                "code": "920001",
+                "name": "北交所虚拟",
+                "close": 10.0,
+                "amount": 100_000_000.0,
+                "morning_volume": 10_000_000.0,
+            },
+        ]
+    )
+
+
+def _xdxr_payload() -> dict:
+    return {
+        "codes": {
+            "000001": {
+                "xdxr": [
+                    {
+                        "year": 2026,
+                        "month": 11,
+                        "day": 9,
+                        "category": 5,
+                        "panhouliutong": 100_000.0,  # 万股 -> 1e9 股
+                    },
+                    {
+                        "year": 2026,
+                        "month": 11,
+                        "day": 12,
+                        "category": 1,
+                        "panhouliutong": None,
+                    },
+                ]
+            }
+        }
+    }
+
+
+def test_xdxr_float_shares_fallback_and_turnover(tmp_path) -> None:
+    path = tmp_path / "xdxr.json"
+    path.write_text(json.dumps(_xdxr_payload()), encoding="utf-8")
+    panel = _xdxr_panel()
+    filled, basis = _fill_float_shares_from_xdxr(
+        panel, as_of=AS_OF, xdxr_path=path
+    )
+    row = filled.set_index("code").loc["000001"]
+    assert row["float_shares"] == pytest.approx(1.0e9)
+    assert row["turnover"] == pytest.approx(50_000_000.0 / 1.0e9)
+    assert basis == {"000001": "xdxr", "920001": "missing"}
+
+    hygiene = build_stock_hygiene(panel, as_of=AS_OF, xdxr_path=path).set_index("code")
+    assert hygiene.loc["000001", "float_mv"] == pytest.approx(1.0e10)
+    assert hygiene.loc["000001", "float_shares_basis"] == "xdxr"
+    # 未覆盖标的（北交所 920）显式保持 None，不得伪造流通市值。
+    assert pd.isna(hygiene.loc["920001", "float_mv"])
+    assert hygiene.loc["920001", "float_shares_basis"] == "missing"
+
+
+def test_snapshot_float_shares_basis() -> None:
+    hygiene = build_stock_hygiene(_make_panel(), as_of=AS_OF).set_index("code")
+    assert set(hygiene["float_shares_basis"]) == {"snapshot"}
+
+
+def test_missing_pct_inputs_render_explicit_na() -> None:
+    hygiene = build_stock_hygiene(_make_panel(), as_of=AS_OF)
+    partial = hygiene.copy()
+    partial.loc[partial["code"] == "000004", "pct_neg_surge"] = None
+    table = build_sector_supply_table(partial, BOARD_MEMBERS, as_of=AS_OF)
+    row = table["880002"]
+    assert row["distribution_risk"] is None
+    assert row["distribution_risk_weighted"] is None
+    assert row["distribution_risk_basis"] == "partial"
+    assert "distribution_risk" not in row["semantic_reasons"]
+    assert "派发占比:NA(缺失)" in row["semantic_card"]
+    assert "0%(" not in row["semantic_card"]
+
+    missing = hygiene.copy()
+    missing.loc[
+        missing["code"].isin(["000001", "000002", "000003"]), "pct_abn_turn"
+    ] = None
+    table = build_sector_supply_table(missing, BOARD_MEMBERS, as_of=AS_OF)
+    row = table["880001"]
+    assert row["distribution_risk"] is None
+    assert row["distribution_risk_basis"] == "missing"
+    assert row["soft_downgrade"] is False
+    assert "派发占比:NA(缺失)" in row["semantic_card"]
+
+    zero_denominator = hygiene.copy()
+    zero_denominator.loc[zero_denominator["code"] == "000006", "float_mv"] = None
+    table = build_sector_supply_table(zero_denominator, BOARD_MEMBERS, as_of=AS_OF)
+    row = table["880003"]
+    assert row["distribution_risk"] is None
+    assert row["distribution_risk_basis"] == "missing"
+    assert "派发占比:NA(缺失)" in row["semantic_card"]

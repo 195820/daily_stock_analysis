@@ -144,6 +144,14 @@ def _build_prompt(
     )
     board_lines = vocab.prompt_lines() if vocab is not None else []
     whitelist = "\n".join(board_lines) if board_lines else "（词表不可用：禁止输出 board_code）"
+    scope_instruction = ""
+    scope_schema = ""
+    if bucket == "negative_risk":
+        scope_instruction = (
+            "6. 每条事件必须显式输出 impact_scope：板块级政策/行业普跌/关停限产取 "
+            "sector；个股减持/立案/问询/业绩预亏取 company；不确定一律 company。\n"
+        )
+        scope_schema = ',"impact_scope":"company"'
     return (
         "你是 A 股消息面事实抽取员。只处理单一事件桶，输出高信噪比的实质催化。\n"
         f"当前桶：{meta['label']}（{bucket}）\n"
@@ -158,11 +166,12 @@ def _build_prompt(
         "3. evidence_ids 只能取自上方输入 ID，至少 1 个，不得越界或编造。\n"
         "4. propagation_path 不超过 30 字；禁止自由长文、禁止绝对数值打分。\n"
         "5. direction 只能是 positive / negative / neutral；novelty 用 first_seen / recurring。\n"
-        "6. 严格输出 JSON（不要 markdown 代码块）：\n"
+        f"{scope_instruction}"
+        f"{'7' if scope_instruction else '6'}. 严格输出 JSON（不要 markdown 代码块）：\n"
         '{"events":[{"title":"...","summary":"...","board_code":"880xxx",'
         '"direction":"positive","confidence":0.0,"novelty":"first_seen",'
         '"lifecycle_state":"emerging","ferment_days":0,"propagation_path":"...",'
-        '"evidence_ids":["..."],"stock_code":"","stock_name":""}]}\n'
+        f'"evidence_ids":["..."],"stock_code":"","stock_name":""{scope_schema}}}]}}\n'
         "无合格事件时输出 {\"events\":[]}。"
     )
 
@@ -353,6 +362,11 @@ def _normalize_event(
     alert_scope = str(raw.get("alert_scope") or "").strip()
     if alert_scope:
         event["alert_scope"] = alert_scope
+    impact_scope = str(raw.get("impact_scope") or "").strip().lower()
+    if impact_scope not in ("sector", "company"):
+        impact_scope = "company" if bucket == "negative_risk" else ""
+    if impact_scope:
+        event["impact_scope"] = impact_scope
     event.update(
         {
             "title": title,

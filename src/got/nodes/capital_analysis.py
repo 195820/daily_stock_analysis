@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import time
 from datetime import date, datetime
@@ -143,7 +144,9 @@ class CapitalAnalysisNode:
 
             # Step 2.7（v2.0 观测引擎）：314 board_code 资金状态机 + 迁徙摘要 + 持仓告警。
             # 默认开启（GOT_NODE3_GAME_ENGINE=1）；异常/关闭时旧链路逐字节保留。
-            result = self._apply_game_engine(result, sector_context, holdings)
+            result = self._apply_game_engine(
+                result, sector_context, holdings, market_context=market_context
+            )
 
             # Step 3: 判定失败
             if result.status == "failed":
@@ -474,11 +477,31 @@ class CapitalAnalysisNode:
             if str((row or {}).get("type") or "") == "industry_t"
         )
 
+    @staticmethod
+    def _market_ret(market_context: Optional[MarketContext]) -> Optional[float]:
+        """大盘当日收益率（小数）：``today_change`` 各指数均值 / 100。"""
+        changes = getattr(market_context, "today_change", None)
+        if not isinstance(changes, dict) or not changes:
+            return None
+        values: list[float] = []
+        for raw in changes.values():
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(value):
+                values.append(value)
+        if not values:
+            return None
+        return sum(values) / len(values) / 100.0
+
     def _apply_game_engine(
         self,
         result: CapitalContext,
         sector_context: Optional[SectorContext],
         holdings=None,
+        *,
+        market_context: Optional[MarketContext] = None,
     ) -> CapitalContext:
         """v2.0：按 314 board_code 装配资金状态机（默认开，异常/关闭回退旧口径）。
 
@@ -505,6 +528,10 @@ class CapitalAnalysisNode:
             ),
             "game_engine": "off",
             "universe_size": 0,
+            "history_rows_max": 0,
+            "history_latest_date": None,
+            "history_basis": "none",
+            "history_window_gap": None,
         }
 
         if os.getenv("GOT_NODE3_GAME_ENGINE", "1") == "0":
@@ -533,8 +560,12 @@ class CapitalAnalysisNode:
                 raise ValueError("板块 universe 为空（无 sector_tiers 且无 supply.sectors）")
 
             codes = sorted(universe)
+            as_of = (supply or {}).get("as_of")
+            market_ret = self._market_ret(market_context)
             history = load_board_state_history(codes)
-            layer1 = build_layer1_flow(universe, supply, history=history)
+            layer1 = build_layer1_flow(
+                universe, supply, history=history, as_of=as_of
+            )
             layer2 = build_layer2_game(universe, position, supply, history=history)
             macro = (supply or {}).get("macro") or {}
             layer3 = build_layer3_netflow(
@@ -546,7 +577,9 @@ class CapitalAnalysisNode:
                 history=history,
                 market_amount_total=macro.get("amount_total"),
             )
-            states = build_board_states(universe, layer1, layer2, layer3)
+            states = build_board_states(
+                universe, layer1, layer2, layer3, market_ret=market_ret
+            )
             leaf_industry_codes = self._resolve_leaf_industry_codes(
                 universe, as_of=(supply or {}).get("as_of")
             )
@@ -629,6 +662,33 @@ class CapitalAnalysisNode:
                 <= 1
             )
 
+            # 历史基座透明化（D7）：实际行数、最近基期与新鲜度缺口显式留痕。
+            history_rows_max = max(
+                (int(row.get("history_rows") or 0) for row in layer1.values()),
+                default=0,
+            )
+            latest_dates = sorted(
+                str(row.get("history_latest_date"))
+                for row in layer1.values()
+                if row.get("history_latest_date")
+            )
+            history_latest_date = latest_dates[-1] if latest_dates else None
+            if history_rows_max >= 2:
+                history_basis = "history"
+            elif history_rows_max == 1:
+                history_basis = "single_point"
+            else:
+                history_basis = "none"
+            history_window_gap: Optional[int] = None
+            if history_latest_date and as_of:
+                try:
+                    history_window_gap = (
+                        date.fromisoformat(str(as_of)[:10])
+                        - date.fromisoformat(history_latest_date[:10])
+                    ).days
+                except (TypeError, ValueError):
+                    history_window_gap = None
+
             metrics.update({
                 "status": result.status,
                 "layer1_coverage": (
@@ -640,6 +700,10 @@ class CapitalAnalysisNode:
                 "layer3_mapped_count": int(layer3_hit),
                 "game_engine": "on",
                 "universe_size": int(universe_size),
+                "history_rows_max": int(history_rows_max),
+                "history_latest_date": history_latest_date,
+                "history_basis": history_basis,
+                "history_window_gap": history_window_gap,
             })
             result.data_quality_metrics = metrics
             return result

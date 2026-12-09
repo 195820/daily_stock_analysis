@@ -150,6 +150,7 @@ class TestPullEvidence:
             "evidence_rows": 1,
             "status": "ok",
             "ledger_empty": False,
+            "deduped": 0,
         }
         pull.assert_called_once_with(
             ["881002"], D0, lookback_days=GOT_NODE4_PULL_LOOKBACK_DAYS,
@@ -185,6 +186,7 @@ class TestPullEvidence:
             "evidence_rows": 0,
             "status": "empty",
             "ledger_empty": False,
+            "deduped": 0,
         }
         assert news.board_ledger_evidence == {}
         assert news.node4_v2_meta["pull"]["status"] == "empty"
@@ -203,6 +205,7 @@ class TestPullEvidence:
             "evidence_rows": 0,
             "status": "empty",
             "ledger_empty": True,
+            "deduped": 0,
         }
         assert news.board_ledger_evidence == {}
 
@@ -240,6 +243,7 @@ class TestPullEvidence:
             "evidence_rows": 0,
             "status": "failed",
             "ledger_empty": False,
+            "deduped": 0,
         }
         assert news.node4_v2_meta["pull"]["status"] == "failed"
         assert news.board_news_evidence == {}
@@ -298,6 +302,7 @@ class TestPullForBoards:
             "evidence_rows": 2,
             "status": "ok",
             "ledger_empty": False,
+            "deduped": 0,
         }
         pull.assert_called_once_with(
             ["881001", "881002"], D0, lookback_days=GOT_NODE4_PULL_LOOKBACK_DAYS,
@@ -311,6 +316,35 @@ class TestPullForBoards:
         ] == ["ledger:b"]
         assert news.board_news_evidence == {"888888": [{"title": "新闻证据"}]}
         assert news.node4_v2_meta["pull_pool"] == summary
+
+    def test_dedupes_exact_duplicates_across_merge(self):
+        news = _news_ctx(
+            board_ledger_evidence={
+                "881001": [
+                    {"board_code": "881001", "cluster_id": "a", "title": "同一事件"},
+                ]
+            },
+        )
+        ledger_payload = {
+            "881001": {
+                "items": [
+                    {"item_id": "a", "title": "同一事件"},
+                    {"item_id": "a", "title": "同一事件"},
+                    {"item_id": "b", "title": "另一事件"},
+                ]
+            }
+        }
+        with patch(
+            "src.got.node4.ledger.pull_ledger_for_boards",
+            return_value=ledger_payload,
+        ):
+            summary = pull_for_boards(news, ["881001"], D0)
+
+        assert summary["evidence_rows"] == 1
+        assert summary["deduped"] == 2
+        assert [
+            row["cluster_id"] for row in news.board_ledger_evidence["881001"]
+        ] == ["a", "b"]
 
     def test_zero_rows_is_empty_and_preserves_other_boards(self):
         news = _news_ctx(
@@ -327,6 +361,7 @@ class TestPullForBoards:
             "evidence_rows": 0,
             "status": "empty",
             "ledger_empty": True,
+            "deduped": 0,
         }
         assert news.board_ledger_evidence == {"999999": [{"title": "旧证据"}]}
         assert news.node4_v2_meta["pull_pool"]["status"] == "empty"

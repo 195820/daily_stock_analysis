@@ -161,36 +161,67 @@ def _clean_board_codes(board_codes: Any, limit: int) -> list[str]:
     return boards[:limit]
 
 
+def _row_key(row: dict, board_code: str) -> tuple[str, str, str]:
+    """去重键：``(board_code, cluster_id, title)``。"""
+    return (
+        str(row.get("board_code") or board_code),
+        str(row.get("cluster_id") or ""),
+        str(row.get("title") or ""),
+    )
+
+
 def _merge_ledger_evidence(
     news_ctx: Any, ledger: dict[str, Any], boards: list[str],
-) -> int:
-    """把台账行转换为证据行并合并进 ``board_ledger_evidence``（不覆盖其他板块）。"""
+) -> tuple[int, int]:
+    """把台账行转换为证据行并合并进 ``board_ledger_evidence``（不覆盖其他板块）。
+
+    合并后按 ``(board_code, cluster_id, title)`` 去重（含已有行与本次拉取行），
+    避免重复回拉灌入重复簇。Returns ``(新增行数, 去重丢弃行数)``。
+    """
     existing = getattr(news_ctx, "board_ledger_evidence", None)
     merged: dict[str, list[dict]] = (
         {code: list(rows or []) for code, rows in existing.items()}
         if isinstance(existing, dict)
         else {}
     )
+    seen: dict[str, set[tuple[str, str, str]]] = {
+        code: {
+            _row_key(row, code)
+            for row in rows
+            if isinstance(row, dict)
+        }
+        for code, rows in merged.items()
+    }
     total = 0
+    deduped = 0
     for code in boards:
         bucket = ledger.get(code) or {}
         items = bucket.get("items") or []
-        rows = [_evidence_row(item) for item in items if isinstance(item, dict)]
-        if not rows:
-            continue
-        merged[code] = list(merged.get(code) or []) + rows
-        total += len(rows)
+        board_seen = seen.setdefault(code, set())
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            row = _evidence_row(item)
+            row["board_code"] = code
+            key = _row_key(row, code)
+            if key in board_seen:
+                deduped += 1
+                continue
+            board_seen.add(key)
+            merged.setdefault(code, []).append(row)
+            total += 1
     news_ctx.board_ledger_evidence = merged
-    return total
+    return total, deduped
 
 
-def _pull_summary(boards: int, evidence_rows: int) -> dict:
+def _pull_summary(boards: int, evidence_rows: int, deduped: int = 0) -> dict:
     ledger_empty = bool(boards) and evidence_rows == 0
     return {
         "boards": boards,
         "evidence_rows": evidence_rows,
         "status": "ok" if evidence_rows else "empty",
         "ledger_empty": ledger_empty,
+        "deduped": deduped,
     }
 
 
@@ -208,7 +239,8 @@ def pull_for_capital_anomalies(
 
     Returns:
         ``{"boards": int, "evidence_rows": int,
-        "status": "ok"|"empty"|"failed", "ledger_empty": bool}``
+        "status": "ok"|"empty"|"failed", "ledger_empty": bool,
+        "deduped": int}``
     """
     try:
         boards = detect_capital_anomaly_boards(
@@ -225,8 +257,8 @@ def pull_for_capital_anomalies(
             boards, as_of, lookback_days=GOT_NODE4_PULL_LOOKBACK_DAYS,
         ) or {}
 
-        total = _merge_ledger_evidence(news_ctx, ledger, boards)
-        summary = _pull_summary(len(boards), total)
+        total, deduped = _merge_ledger_evidence(news_ctx, ledger, boards)
+        summary = _pull_summary(len(boards), total, deduped)
         _set_meta(news_ctx, summary)
         return summary
     except Exception as exc:  # noqa: BLE001 — 旁路供数，绝不阻断 GOT
@@ -236,6 +268,7 @@ def pull_for_capital_anomalies(
             "evidence_rows": 0,
             "status": "failed",
             "ledger_empty": False,
+            "deduped": 0,
         }
         try:
             _set_meta(news_ctx, summary)
@@ -258,7 +291,8 @@ def pull_for_boards(
 
     Returns:
         ``{"boards": int, "evidence_rows": int,
-        "status": "ok"|"empty"|"failed", "ledger_empty": bool}``
+        "status": "ok"|"empty"|"failed", "ledger_empty": bool,
+        "deduped": int}``
     """
     try:
         limit = _resolve_max_boards(max_boards)
@@ -274,8 +308,8 @@ def pull_for_boards(
             boards, as_of, lookback_days=GOT_NODE4_PULL_LOOKBACK_DAYS,
         ) or {}
 
-        total = _merge_ledger_evidence(news_ctx, ledger, boards)
-        summary = _pull_summary(len(boards), total)
+        total, deduped = _merge_ledger_evidence(news_ctx, ledger, boards)
+        summary = _pull_summary(len(boards), total, deduped)
         _set_pull_pool_meta(news_ctx, summary)
         return summary
     except Exception as exc:  # noqa: BLE001 — 旁路供数，绝不阻断 GOT
@@ -285,6 +319,7 @@ def pull_for_boards(
             "evidence_rows": 0,
             "status": "failed",
             "ledger_empty": False,
+            "deduped": 0,
         }
         try:
             _set_pull_pool_meta(news_ctx, summary)

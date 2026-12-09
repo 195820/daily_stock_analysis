@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Sequence
@@ -29,8 +30,10 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "SCOPE_KEYS",
-    "load_board_metrics",
     "classify_negative_alerts",
+    "is_hk_routine_disclosure",
+    "load_board_metrics",
+    "load_stock_identity",
 ]
 
 #: 四类 alert_scope（顺序即判定优先级）。
@@ -41,18 +44,12 @@ SCOPE_KEYS = (
     "suppressed_to_ledger",
 )
 
-#: 板块级负面事件类型（政策/关税/出口管制/价格战/产能过剩/行业普跌）。
-_SECTOR_WIDE_EVENT_TYPES = frozenset({
-    "policy",
-    "industry",
-    "industry_policy",
-    "industry_wide",
-    "regulation",
-    "tariff",
-    "export_control",
-    "price_war",
-    "capacity_glut",
-})
+#: 影响范围合法值；缺失/非法一律按 ``company`` 轻路径处理。
+_IMPACT_SCOPES = ("sector", "company")
+
+#: 港股例行权益披露：URL 命中港股频道 + 标题命中减持数量/作价句式。
+_HK_STOCK_URL_MARKER = "/stock/hkstock/"
+_HK_ROUTINE_TITLE_RE = re.compile(r"减持.{0,20}(?:万股|亿股)|每股作价")
 
 #: 快照加载状态（仅内部观测，不进入返回值）。
 _LAST_METRICS_STATUS = "missing"
@@ -290,6 +287,61 @@ def load_board_metrics(
     return boards
 
 
+def load_stock_identity(
+    as_of: Any,
+    supply_dir: str | Path = "data/defensive_supply",
+) -> tuple[dict[str, str], dict[str, list[str]]]:
+    """防御供数快照 → ``(stock_name -> stock_code, stock_code -> board_codes)``。
+
+    只读本地快照，供负面闸门把「只有股票名称、没有股票代码」的个股事件落到
+    个股轻路径（而不是误升格板块利空）。快照缺失/解析失败 → 两张空表（fail-open）。
+    """
+    day = _as_date(as_of)
+    path = _snapshot_path(day, supply_dir)
+    if path is None:
+        return {}, {}
+    try:
+        from src.got.node2.defensive_supply import load_supply_snapshot
+
+        snapshot = load_supply_snapshot(path.stem[:10], base_dir=path.parent)
+    except Exception as exc:  # noqa: BLE001 — 供数失败不阻断 GOT
+        logger.warning("[Node4/negative] 个股身份快照读取失败 %s: %s", path, exc)
+        return {}, {}
+    if snapshot is None:
+        return {}, {}
+
+    name_to_code: dict[str, str] = {}
+    code_to_boards: dict[str, list[str]] = {}
+    for code, row in (getattr(snapshot, "stocks", {}) or {}).items():
+        if not isinstance(row, Mapping):
+            continue
+        stock_code = _norm_code(row.get("code") or code)
+        if not stock_code:
+            continue
+        stock_name = str(row.get("name") or "").strip()
+        if stock_name:
+            name_to_code.setdefault(stock_name, stock_code)
+        boards = [
+            board
+            for board in (_norm_code(raw_board) for raw_board in row.get("board_codes") or [])
+            if board
+        ]
+        if boards:
+            code_to_boards[stock_code] = boards
+    return name_to_code, code_to_boards
+
+
+def is_hk_routine_disclosure(title: Any, url: Any) -> bool:
+    """港股例行权益披露（减持数量/作价）：仅当 URL 属港股频道且标题命中句式。
+
+    保守判定：URL 不命中或标题不含减持数量/每股作价一律返回 ``False``，
+    避免误伤港股基本面新闻。
+    """
+    if _HK_STOCK_URL_MARKER not in str(url or ""):
+        return False
+    return bool(_HK_ROUTINE_TITLE_RE.search(str(title or "")))
+
+
 # --------------------------------------------------------------------------- #
 # 事件归一 / 分类
 # --------------------------------------------------------------------------- #
@@ -331,11 +383,18 @@ def _normalize_event(raw: Mapping, vocab: Any) -> Optional[dict]:
         or "news"
     ).strip()
 
+    impact_scope = str(
+        raw.get("impact_scope") or raw.get("event_scope") or raw.get("scope") or ""
+    ).strip().lower()
+    if impact_scope not in _IMPACT_SCOPES:
+        impact_scope = "company"
+
     return {
         "title": title,
         "summary": str(raw.get("summary") or raw.get("snippet") or title).strip(),
         "event_type": str(raw.get("event_type") or "").strip(),
         "event_scope": str(raw.get("event_scope") or raw.get("scope") or "").strip(),
+        "impact_scope": impact_scope,
         "board_code": board_code,
         "board_name": board_name,
         "board_codes": [code for code, _ in boards],
@@ -395,6 +454,7 @@ def _build_alert(day: date, event: dict, scope: str, reason: str) -> dict:
     return {
         "alert_id": _alert_id(day, event),
         "alert_scope": scope,
+        "impact_scope": event["impact_scope"],
         "board_code": event["board_code"],
         "board_codes": list(event["board_codes"]),
         "board_name": event["board_name"],
@@ -433,6 +493,7 @@ def _build_suppressed(day: date, event: dict) -> dict:
         "published_at": event["published_at"],
         "event_kind": "announcement" if channel == "structured_announcement" else "raw_news",
         "alert_scope": "suppressed_to_ledger",
+        "impact_scope": event["impact_scope"],
         "as_of": day.isoformat(),
     }
 
@@ -445,6 +506,8 @@ def classify_negative_alerts(
     *,
     as_of: Any,
     watchlist: Optional[Iterable[str]] = None,
+    stock_name_index: Optional[Mapping[str, str]] = None,
+    stock_boards: Optional[Mapping[str, Iterable[str]]] = None,
 ) -> tuple[list[dict], list[dict], dict]:
     """按四类 scope 分流负面事件。
 
@@ -455,6 +518,10 @@ def classify_negative_alerts(
         board_metrics: ``load_board_metrics`` 输出。
         as_of: 业务日。
         watchlist: 额外自选股代码（与持仓同等对待）。
+        stock_name_index: ``stock_name -> stock_code``（``load_stock_identity`` 左表）；
+            用于把缺代码的个股事件落个股轻路径。
+        stock_boards: ``stock_code -> board_codes``（``load_stock_identity`` 右表）；
+            用于给缺板块但已解析代码的事件补首个板块。
 
     Returns:
         ``(alerts, suppressed_rows, counts)``：
@@ -466,6 +533,8 @@ def classify_negative_alerts(
     if watchlist:
         held |= {_norm_code(item) for item in watchlist if _norm_code(item)}
     board_metrics = board_metrics or {}
+    name_index = stock_name_index or {}
+    code_boards = stock_boards or {}
 
     min_confidence = _env_float("GOT_NODE4_NEGATIVE_MIN_CONFIDENCE", _DEFAULT_MIN_CONFIDENCE)
     leader_weight = _env_float("GOT_NODE4_LEADER_WEIGHT_PCT", _DEFAULT_LEADER_WEIGHT)
@@ -476,6 +545,26 @@ def classify_negative_alerts(
         for item in (_normalize_event(raw, vocab) for raw in events or [])
         if item is not None
     ]
+
+    # 个股身份兜底：缺代码按名称反查，缺板块按代码首板补齐（先于持仓/外溢判定）。
+    for event in normalized:
+        if not event["stock_code"]:
+            stock_name = event["stock_name"]
+            resolved = name_index.get(stock_name) if stock_name else None
+            if resolved:
+                event["stock_code"] = _norm_code(resolved)
+        if not event["board_code"] and event["stock_code"]:
+            first_board = next(
+                (str(code) for code in code_boards.get(event["stock_code"]) or () if code),
+                "",
+            )
+            if first_board:
+                board_code = _norm_code(first_board) or first_board
+                entry = _resolve_board(vocab, board_code)
+                event["board_code"] = board_code
+                event["board_name"] = str(getattr(entry, "name", "") or "") if entry else ""
+                if board_code not in event["board_codes"]:
+                    event["board_codes"].insert(0, board_code)
 
     # 同板块今日出现负面事件的去重股票数（cluster 外溢判据）。
     board_stocks: dict[str, set[str]] = {}
@@ -491,13 +580,9 @@ def classify_negative_alerts(
         if event["stock_code"] and event["stock_code"] in held:
             scope = "holding_direct"
         elif (
-            event["board_code"]
+            event["impact_scope"] == "sector"
+            and event["board_code"]
             and event["confidence"] >= min_confidence
-            and (
-                event["event_scope"] == "sector"
-                or not event["stock_code"]
-                or event["event_type"] in _SECTOR_WIDE_EVENT_TYPES
-            )
         ):
             scope = "sector_wide"
         else:

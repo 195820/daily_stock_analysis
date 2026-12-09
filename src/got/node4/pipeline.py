@@ -50,7 +50,13 @@ from src.got.node4.ledger import (
     mount_events,
     mount_raw_news,
 )
-from src.got.node4.negative import SCOPE_KEYS, classify_negative_alerts, load_board_metrics
+from src.got.node4.negative import (
+    SCOPE_KEYS,
+    classify_negative_alerts,
+    is_hk_routine_disclosure,
+    load_board_metrics,
+    load_stock_identity,
+)
 from src.got.node4.vocabulary import load_board_vocabulary
 from src.got.schemas import DataQuality, NewsContext, NewsEvent
 
@@ -418,6 +424,8 @@ def _build_board_news_evidence(
                 "cluster_id": _evidence_cluster_id(title, board_code, alert_id),
                 "board_code": board_code,
                 "alert_id": alert_id,
+                "alert_scope": str(alert.get("alert_scope") or "").strip(),
+                "impact_scope": str(alert.get("impact_scope") or "company").strip(),
                 "event_type": event_type,
                 "title": title,
                 "direction": "negative",
@@ -586,11 +594,27 @@ async def run_v2(
     negative_candidates.extend(
         event for event in com_events if _direction(event) == "negative"
     )
+    # 港股例行权益披露（减持数量/每股作价）只落台账，不进板块级硬删候选。
+    kept_candidates: list[dict[str, Any]] = []
+    hk_routine_filtered = 0
+    for candidate in negative_candidates:
+        if isinstance(candidate, Mapping):
+            url = candidate.get("url") or candidate.get("source_url") or ""
+            if is_hk_routine_disclosure(candidate.get("title"), url):
+                hk_routine_filtered += 1
+                continue
+        kept_candidates.append(candidate)
+    negative_candidates = kept_candidates
     try:
         board_metrics = load_board_metrics(as_of, vocab)
     except Exception as exc:  # noqa: BLE001
         logger.warning("[Node 4 v2] 防御供数画像读取失败（降级空）: %s", exc)
         board_metrics = {}
+    try:
+        stock_name_index, stock_boards = load_stock_identity(as_of)
+    except Exception as exc:  # noqa: BLE001 — 个股身份兜底失败降级空
+        logger.warning("[Node 4 v2] 个股身份快照读取失败（降级空）: %s", exc)
+        stock_name_index, stock_boards = {}, {}
     watchlist = _load_watchlist()
     try:
         alerts, suppressed, counts = classify_negative_alerts(
@@ -600,6 +624,8 @@ async def run_v2(
             board_metrics,
             as_of=as_of,
             watchlist=watchlist,
+            stock_name_index=stock_name_index,
+            stock_boards=stock_boards,
         )
     except Exception as exc:  # noqa: BLE001 — 负面闸门失败不阻断
         logger.warning("[Node 4 v2] 负面告警分类失败（降级空）: %s", exc)
@@ -750,6 +776,7 @@ async def run_v2(
         data_quality.board_hallucination_rate = float(metrics["board_hallucination_rate"])
         data_quality.evidence_dropped = int(metrics["evidence_dropped"])
         data_quality.negative_alerts_by_scope = dict(counts)
+        data_quality.hk_routine_filtered = int(hk_routine_filtered)
         data_quality.ledger_total_items_30d = int(ledger_total)
         data_quality.feed_status = dict(feed_status)
 
@@ -787,6 +814,7 @@ async def run_v2(
         "bucket_counts": bucket_counts,
         "feed_status": feed_status,
         "alert_counts": dict(counts),
+        "hk_routine_filtered": int(hk_routine_filtered),
         "ledger": {"total_items": int(ledger_total), "clusters": len(clusters)},
         "metrics": dict(metrics),
         "vocab_status": getattr(vocab, "status", None),

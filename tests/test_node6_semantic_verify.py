@@ -161,7 +161,10 @@ def test_parse_verify_response_whitelist_truncate_dedupe_and_evidence():
         "duplicate_dropped": 2,
         "reason_truncated": 1,
         "evidence_dropped": 1,
+        "cross_board_dropped": 0,
         "resonance_without_evidence": 0,
+        "capital_only_downgrade": 0,
+        "empty_index_downgrade": 0,
     }
 
 
@@ -230,7 +233,10 @@ def test_parse_verify_response_malformed_is_safe():
         "duplicate_dropped",
         "reason_truncated",
         "evidence_dropped",
+        "cross_board_dropped",
         "resonance_without_evidence",
+        "capital_only_downgrade",
+        "empty_index_downgrade",
         "error",
     }
     for raw in ("not json", "", "{broken", json.dumps({"wrong": []})):
@@ -360,3 +366,234 @@ def test_apply_verify_labels_defaults_every_code_to_caution():
     assert summary["watch"] == 0
     assert summary["missing_verdict"] == 2
     assert summary["evidence_closure_failures"] == 0
+
+
+# ---------------------------------------------------------------------------
+# D6：资本 ID 护栏 / 板块归属闭包 / 空索引 Fail-Closed
+# ---------------------------------------------------------------------------
+
+
+def _rich_index() -> dict:
+    return {
+        "cap:880491": {
+            "board_code": "880491",
+            "kind": "capital",
+            "phase": "confirming",
+            "title": "资金:确认 | 宽度:55% | 3日份额:+1.20%",
+            "source": "capital",
+            "date": "2026-12-09",
+            "summary": "资金确认",
+        },
+        "cap:880552": {
+            "board_code": "880552",
+            "kind": "capital",
+            "phase": "probing",
+            "title": "资金:试探 | 宽度:30% | 3日份额:+0.20%",
+            "source": "capital",
+            "date": "2026-12-09",
+            "summary": "资金试探",
+        },
+        "news:semis": {
+            "board_code": "880491",
+            "kind": "news",
+            "title": "半导体招标落地",
+            "source": "中证报",
+            "date": "2026-12-09",
+            "summary": "国产替代招标落地",
+        },
+        "news:digital": {
+            "board_code": "880552",
+            "kind": "news",
+            "title": "数字概念降温",
+            "source": "财联社",
+            "date": "2026-12-09",
+            "summary": "题材降温",
+        },
+    }
+
+
+def test_parse_cap_only_confirming_resonance_is_actionable():
+    raw = _raw(
+        [
+            {
+                "board_code": "880491",
+                "label": "resonance_confirm",
+                "evidence_ids": ["cap:880491"],
+                "reason": "资金确认且宽度走强",
+            }
+        ]
+    )
+
+    verdicts, counters = parse_verify_response(raw, {"880491"}, _rich_index())
+
+    assert verdicts[0]["label"] == "resonance_confirm"
+    assert verdicts[0]["evidence_ids"] == ["cap:880491"]
+    assert counters["capital_only_downgrade"] == 0
+    assert counters["cross_board_dropped"] == 0
+
+    mapping, summary = apply_verify_labels(["880491"], verdicts, _rich_index())
+    assert mapping == {"880491": "actionable"}
+    assert summary["actionable"] == 1
+    assert summary["capital_only_downgrade"] == 0
+
+
+def test_parse_cap_only_probing_resonance_downgrades_to_watch():
+    raw = _raw(
+        [
+            {
+                "board_code": "880552",
+                "label": "resonance_confirm",
+                "evidence_ids": ["cap:880552"],
+                "reason": "仅资金相位试探",
+            }
+        ]
+    )
+
+    verdicts, counters = parse_verify_response(raw, {"880552"}, _rich_index())
+
+    assert verdicts[0]["label"] == "insufficient_evidence_watch"
+    assert verdicts[0]["evidence_ids"] == ["cap:880552"]
+    assert counters["capital_only_downgrade"] == 1
+
+    mapping, summary = apply_verify_labels(
+        ["880552"],
+        [{
+            "board_code": "880552",
+            "label": "resonance_confirm",
+            "evidence_ids": ["cap:880552"],
+        }],
+        _rich_index(),
+    )
+    assert mapping == {"880552": "watch"}
+    assert summary["capital_only_downgrade"] == 1
+
+
+def test_parse_cross_board_evidence_is_dropped_and_downgraded():
+    raw = _raw(
+        [
+            {
+                "board_code": "880491",
+                "label": "resonance_confirm",
+                "evidence_ids": ["news:digital"],
+                "reason": "引用他板证据",
+            }
+        ]
+    )
+
+    verdicts, counters = parse_verify_response(raw, {"880491"}, _rich_index())
+
+    assert verdicts[0]["label"] == "insufficient_evidence_watch"
+    assert verdicts[0]["evidence_ids"] == []
+    assert counters["cross_board_dropped"] == 1
+    assert counters["resonance_without_evidence"] == 1
+
+    mapping, summary = apply_verify_labels(
+        ["880491"],
+        [{
+            "board_code": "880491",
+            "label": "resonance_confirm",
+            "evidence_ids": ["news:digital"],
+        }],
+        _rich_index(),
+    )
+    assert mapping == {"880491": "caution"}
+    assert summary["cross_board_dropped"] == 1
+    assert summary["evidence_closure_failures"] == 1
+
+
+def test_empty_index_fails_closed_for_all_verdicts():
+    raw = _raw(
+        [
+            {
+                "board_code": "880491",
+                "label": "resonance_confirm",
+                "evidence_ids": ["cap:880491"],
+                "reason": "声量很大",
+            },
+            {
+                "board_code": "880552",
+                "label": "logic_divergence_downgrade",
+                "evidence_ids": [],
+                "reason": "高位背离",
+            },
+        ]
+    )
+
+    verdicts, counters = parse_verify_response(raw, {"880491", "880552"}, [])
+
+    assert [verdict["label"] for verdict in verdicts] == [
+        "insufficient_evidence_watch",
+        "insufficient_evidence_watch",
+    ]
+    assert [verdict["evidence_ids"] for verdict in verdicts] == [[], []]
+    assert counters["empty_index_downgrade"] == 2
+
+    mapping, summary = apply_verify_labels(
+        ["880491", "880552"], verdicts, []
+    )
+    assert mapping == {"880491": "watch", "880552": "watch"}
+    assert summary["actionable"] == 0
+    assert summary["empty_index_downgrade"] == 2
+
+
+def test_build_verify_prompt_rich_index_renders_ownership_and_capital_rules():
+    prompt = build_verify_prompt(CARDS, EVENTS, CAPITAL, MIGRATION, _rich_index())
+
+    assert "news:semis" in prompt
+    assert "半导体招标落地" in prompt
+    assert "来源: 中证报" in prompt
+    assert "板块: 880491" in prompt
+    assert "类型: capital" in prompt
+    assert "相位: confirming" in prompt
+    assert "资金:确认 | 宽度:55% | 3日份额:+1.20%" in prompt
+    # cap 护栏 + 板块归属规则进入 prompt
+    assert "禁止跨板块引用" in prompt
+    assert "仅引用 cap: 资金 ID 最多判" in prompt
+
+
+def test_build_verify_prompt_empty_index_requires_all_watch():
+    prompt = build_verify_prompt(CARDS, EVENTS, CAPITAL, MIGRATION, [])
+
+    assert "本期证据索引为空" in prompt
+    assert "一律输出 insufficient_evidence_watch" in prompt
+
+
+def test_cap_only_dormant_woken_confirming_still_downgrades():
+    index = _rich_index()
+    index["cap:880600"] = {
+        "board_code": "880600",
+        "kind": "capital",
+        "phase": "confirming",
+        "status": "dormant_woken",
+        "title": "资金:确认 | 宽度:52% | 3日份额:+0.90%",
+        "source": "capital",
+        "date": "2026-12-09",
+        "summary": "资金确认",
+    }
+    raw = _raw(
+        [
+            {
+                "board_code": "880600",
+                "label": "resonance_confirm",
+                "evidence_ids": ["cap:880600"],
+                "reason": "冷门板块仅资金确认",
+            }
+        ]
+    )
+
+    verdicts, counters = parse_verify_response(raw, {"880600"}, index)
+
+    assert verdicts[0]["label"] == "insufficient_evidence_watch"
+    assert counters["capital_only_downgrade"] == 1
+
+    mapping, summary = apply_verify_labels(
+        ["880600"],
+        [{
+            "board_code": "880600",
+            "label": "resonance_confirm",
+            "evidence_ids": ["cap:880600"],
+        }],
+        index,
+    )
+    assert mapping == {"880600": "watch"}
+    assert summary["capital_only_downgrade"] == 1

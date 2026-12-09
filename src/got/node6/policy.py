@@ -10,10 +10,13 @@ v2/v3 双轨已退役：`src/got/node6/v5_defensive.py` + `semantic_verify.py` +
 
 from __future__ import annotations
 
+import os
 from dataclasses import asdict, dataclass
 from typing import Mapping, Optional
 
 POLICY_VERSION_V5_DEFENSIVE = "v5_defensive"
+STEP5_CAP_ENV = "GOT_NODE6_V5_STEP5_CAP"
+DEFAULT_STEP5_PROBING_CAP = 12
 
 
 @dataclass(frozen=True)
@@ -31,14 +34,17 @@ class Node6V5Policy:
     distribution_risk_limit: float = 0.35
     crowded_turnover_pct: float = 0.90
 
-    # ── 证据门槛（去配额；冰点抬门槛，允许 0 actionable）──
+    # ── 证据门槛（v3 遗留：D4 起不再作为 Step 5 准入门槛，仅保留快照兼容）──
     actionable_evidence_floor: float = 0.55
     ice_point_evidence_floor: float = 0.70
     wake_min_confidence: float = 0.70
     wake_min_impact: int = 2
     negative_min_confidence: float = 0.70
 
-    # ── 证据包（复用 v3 原语）──
+    # ── Step 5 准入：第二梯队（active_core probing）确定性上限（D4）──
+    step5_probing_cap: int = DEFAULT_STEP5_PROBING_CAP
+
+    # ── 证据包原语参数（v3 遗留；v5 选择层不再调用 evidence package）──
     evidence_missing_value: float = 0.5
     evidence_min_match_confidence: float = 0.75
     evidence_coverage_floor: float = 0.0
@@ -54,20 +60,43 @@ class Node6V5Policy:
         return asdict(self)
 
 
+def _read_int(
+    env: Mapping[str, str],
+    key: str,
+    default: int,
+    *,
+    minimum: int = 0,
+) -> int:
+    raw = env.get(key)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, value)
+
+
 def load_node6_v5_policy(env: Optional[Mapping[str, str]] = None) -> Node6V5Policy:
     """构造 v5 policy；requested/effective 恒为 `v5_defensive`。
 
-    `env` 仅为兼容既有调用签名保留，不再参与任何降级判断。
+    `env` 缺省读 `os.environ`；目前只消费 `GOT_NODE6_V5_STEP5_CAP`
+    （int，clamp >= 0，非法值回落默认 12）。
     """
-    del env  # 单一核心，无环境降级分支
+    source: Mapping[str, str] = os.environ if env is None else env
     return Node6V5Policy(
         requested_core=POLICY_VERSION_V5_DEFENSIVE,
         effective_core=POLICY_VERSION_V5_DEFENSIVE,
+        step5_probing_cap=_read_int(
+            source, STEP5_CAP_ENV, DEFAULT_STEP5_PROBING_CAP,
+        ),
     )
 
 
 __all__ = [
+    "DEFAULT_STEP5_PROBING_CAP",
     "POLICY_VERSION_V5_DEFENSIVE",
+    "STEP5_CAP_ENV",
     "Node6V5Policy",
     "load_node6_v5_policy",
 ]

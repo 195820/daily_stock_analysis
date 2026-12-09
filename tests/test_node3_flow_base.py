@@ -32,6 +32,8 @@ LAYER1_KEYS = {
     "amt_share_pct_60d",
     "amt_ratio_20d",
     "board_ret",
+    "board_ret_basis",
+    "board_ret_member_count",
     "up_breadth",
     "ex_top2_median_ret",
     "leader_continuity_3d",
@@ -40,6 +42,10 @@ LAYER1_KEYS = {
     "leader_ret",
     "pv_confirm_score",
     "pv_confirm_tag",
+    "history_rows",
+    "history_latest_date",
+    "history_stale_days",
+    "history_basis",
     "member_count",
     "healthy_count",
     "data_available",
@@ -391,7 +397,56 @@ class TestLayer1Flow(unittest.TestCase):
         }
         layer1 = build_layer1_flow(self.universe, _supply(), history=history)
         self.assertAlmostEqual(layer1["880001"]["amt_share_delta_3d"], 0.02)
-        self.assertEqual(layer1["880001"]["amt_share_delta_3d_basis"], "history")
+        self.assertEqual(
+            layer1["880001"]["amt_share_delta_3d_basis"], "single_point"
+        )
+        self.assertEqual(layer1["880001"]["history_basis"], "single_point")
+        self.assertEqual(layer1["880001"]["history_rows"], 1)
+
+    def test_board_ret_members_median_fallback(self):
+        universe = resolve_board_universe(_context(features=[]), _supply())
+        layer1 = build_layer1_flow(universe, _supply(), history={})
+        self.assertIsNone(universe["880001"]["today_change"])
+        row = layer1["880001"]
+        self.assertAlmostEqual(row["board_ret"], 0.01)
+        self.assertEqual(row["board_ret_basis"], "members_median")
+        self.assertEqual(row["board_ret_member_count"], 5)
+
+    def test_missing_price_is_volume_only_tag(self):
+        universe = {
+            "889999": {
+                "code": "889999",
+                "name": "无价板块",
+                "type": "concept",
+                "supply": {
+                    "turnover_share": 0.5,
+                    "turnover_share_20d": 0.1,
+                    "turnover_share_pct60": 0.4,
+                },
+                "today_change": None,
+            }
+        }
+        supply = {"as_of": "2026-01-09", "sectors": {}, "stocks": {}}
+        row = build_layer1_flow(universe, supply, history={})["889999"]
+        self.assertIsNone(row["board_ret"])
+        self.assertEqual(row["board_ret_basis"], "missing")
+        self.assertEqual(row["pv_confirm_tag"], "missing_price")
+        self.assertGreater(row["pv_confirm_score"], 0.15)
+
+    def test_history_fields_single_point_and_stale_days(self):
+        universe = resolve_board_universe(_context(), _supply())
+        history = {
+            "880001": [{"date": "2026-01-05", "amt_share": 0.10, "clean": True}]
+        }
+        row = build_layer1_flow(universe, _supply(), history=history)["880001"]
+        self.assertEqual(row["history_rows"], 1)
+        self.assertEqual(row["history_latest_date"], "2026-01-05")
+        self.assertEqual(row["history_stale_days"], 4)
+        self.assertEqual(row["history_basis"], "single_point")
+        row = build_layer1_flow(
+            universe, _supply(), history=history, as_of="2026-01-12"
+        )["880001"]
+        self.assertEqual(row["history_stale_days"], 7)
 
     def test_breadth_ex_top2_leader(self):
         row = self.layer1["880001"]

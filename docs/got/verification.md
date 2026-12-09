@@ -3,6 +3,75 @@
 
 ---
 
+## 2026-12-09 Phase 1 smoke 修复：工程阈值与口径登记（待首个真实 13:30 快照复核）
+
+**性质**：工程预置登记，**不是回测结论、不是收益/胜率证据**。依据 2026-12-09 14:48 隔离
+smoke 缺陷分析 `docs/got/reviews/node6_v2_smoke_20261209.md`（本地证据，`.gitignore` 不入库）
+与修复计划 `got_phase_1_smoke_30.md`（仓库根，当前未跟踪）。smoke 基线为
+`data/_replay/smoke_local_20261209_1448/`（14:48 累计成交额、普跌熊市、无持仓），
+据此得出的 `climax/probing` 数量不能当作 13:30 的预期值。
+
+| 规则 | 阈值 / 口径 | 为何 | 复核动作 |
+|---|---|---|---|
+| D1 负面事件作用域 | LLM 负面桶显式输出 `impact_scope ∈ {sector, company}`；缺失/非法值默认 `company` | 缺个股码是数据缺失，不是板块级证据；硬删除不可逆，默认走轻路径 | 12-09 中原证券港股事件 → `suppressed_to_ledger`，880472 不再进 `excluded` |
+| D1 `sector_wide` 准入 | 仅 `impact_scope=sector` 且 `board_code` 非空且 `confidence >= 0.70`；个股事件只走 `holding_direct` / `leader_spillover`（Top3 或权重≥10% 或同板≥3只）/ 账本 | 删除 `not stock_code` 空码升格分支与泛化 `industry` 类型兜底，防止单票公告误杀整板 | 政策类（显式 sector、无个股）仍 `sector_wide`；601375 个股事件最高 `leader_spillover` |
+| D1 港股例行披露 | 候选入口过滤 URL 含 `/stock/hkstock/` 且标题命中“减持…万股 / 每股作价”等例行权益披露，直接落账本 | 港交所权益披露是单票例行公告，不构成 A 股板块利空 | 12-09 负面桶 3 条港股披露全部不进板块级告警 |
+| D2 派发风险 NA | 分母流通市值 ≤ 0 或分子关键输入（`pct_abn_turn` / `pct_neg_surge`）缺失时 `distribution_risk=None`（严禁置 `0.0`）；`distribution_risk_basis ∈ {observed, partial, missing}` | `0%(安全)` 会把“无数据”伪装成“无派发”，误导 Step 5 prompt 与持仓旁路 | Sina-only / 缺 `vol_surge_ret_15d` 输入重放：卡片为 `派发占比:NA(缺失)`，软规则按无信号处理 |
+| D2 股本与分子兜底 | `float_shares` 缺失时按当日 PIT 读 `data/_replay/v6_xdxr_events.json` 补流通股本，现算 `float_mv` / `turnover`；未覆盖标的（如北交所 920）显式保持 `None`；`vol_surge_ret_15d` 加入 `collect_intraday_1330_snapshot.py` 的 `BOOTSTRAP_COLUMNS` 并派生 `neg_vol_surge_ret_15d` | XDXR 覆盖 5222/5581（93.57%），与 v7 面板 `float_shares` 比值 5/50/95 分位均为 1.0；缺口在 13:30 采集路径而非算法 | XDXR 可覆盖个股 `float_mv`/`turnover` 与 v7 参考值容差内一致；北交所返回 `None`；当日缺失不得前向填充冒充 |
+| D3 `probing` 方向地板 | `amt_share_delta_3d > 0 and amt_share_pct_60d < 0.70` 之上增加 `up_breadth > 0.25` 或板块收益不弱于大盘（剔除 0% 上涨板块） | 原规则无价格/宽度地板，0% 上涨板块可获 LLM 评审资格并挤占候选位 | 12-09 重放：10 个 0% 宽度 `probing` 出池；宽度 0% + `delta3>0` 单测不得为 `probing` |
+| D3 `climax` 方向条件 | `board_ret > 0` 或 `up_breadth >= 0.50` 才判 `climax`；份额高企但价格/宽度走弱的放量杀跌板归 `fading` 并附派发语义 | 原规则只卡成交拥挤/放量，不区分放量上涨与放量派发 | 12-09 重放：16 个负收益 `climax` 改判；宽度 83% 的机床制造仍可 `climax` |
+| D3 价格缺失 | `board_ret` 缺失时 `pv_confirm_tag` 输出 `missing_price`，禁止纯量能成立 `confirming` | 原 `aligned` 45 个中 21 个无价格项，价格证据是“量能推出来的” | 无价格项不得 `confirming`；`board_ret` 覆盖 138/314 缺口须在真实快照上复算 |
+| D4 Step 5 准入 | 删除 `evidence_score >= 0.55` 门槛、缺失补 `0.5` 与资金名称匹配排序；改为确定性分层 `confirming > 唤醒/高置信正向 Push > 过 D3 地板的 probing`，`GOT_NODE6_V5_STEP5_CAP` 缺省 12；冰点日仅放行 `confirming` + 唤醒板块；`composite_score`/`confidence` 由规则填充 | v3 评分层使 27 板三项全缺失被钉在 `0.5000`、步长 1/66，保险/家居等 0% 宽度板凭名称匹配进 LLM | 12-09 重放：保险/家居不再进 Step 5；三项全缺失不得 actionable；检查 prompt 长度与 cap 生效 |
+| D5 卡片 tier | `_semantic_card` 用 314 定稿 tier 覆写首段 `状态:<tier>`；定稿 `dormant` 且被 Node 4 唤醒的写 `状态:dormant(已唤醒)` | 供数卡仍用 339 旧 Con-0 tier，14 张假 `dormant` 卡被 LLM 照抄，卡片与准入两套口径 | 12-09 重放：假 `dormant` 卡 14 张降为 1 张（种植业，带已唤醒）；准入结果不变 |
+| D6 证据闭包 | 为入池板块签发 `cap:{board_code}` 证据 ID（资金相位/宽度/份额摘要）；`confirming` 可纯凭本板 `cap:` 过审，`probing` 与已唤醒 `dormant` 必须另引本板合法新闻/账本 ID，否则落 `insufficient_evidence_watch`；证据索引改富对象（含 title/source）并按板块分组校验，跨板引用拒绝；`news:`/`push:`/`ledger:` 多前缀去重 | 原闭包只认新闻 ID，无新闻强势资金板永远拿不到 `resonance_confirm`；纯 ID 列表导致“（无标题）/（未知来源）”；账本行重复 | 无新闻 `confirming` 板引 `cap:` 可过审；`probing` 仅引 `cap:` 落观察；prompt 出现真实标题/来源；880387 重复行消失 |
+| D6 空索引 Fail-Closed | `allowed_evidence` 为空集且无合法 `confirming` 资金 ID 时，强制全部降级为 `insufficient_evidence_watch`，`actionable=[]` | 原逻辑仅在索引非空时校验，新闻源全挂时 LLM 的无 ID `resonance_confirm` 可直接进入 `actionable` | 空索引 + LLM 输出 resonance → 降级、`actionable=0`；查历史归档是否曾触发 |
+| D7 历史基座透明 | `load_board_state_history` 返回实际行数与最近基期；行数 <3 时语义卡写 `较 {date}`（不写“3 日”），单行历史标 `basis="single_point"`；跨月窗口空洞在归档 meta 打标 | 70 份归档仅 11-09 一份带 `board_capital_state`，“3 日蓄水/失血”实际是“当日 vs 11-09” | 单行历史卡片写 `较 2026-11-09`；≥3 行才允许“3 日”；空洞检测有归档标记 |
+
+**本次离线重放读数（2026-12-09，规则层，无 LLM）**：输入为归档
+`data/_replay/smoke_local_20261209_1448/got_daily_20261209/`，未调用 LLM、未写库；方法为
+`build_layer1_flow` / `build_board_states` + `build_v5_defensive(enforce_verify=False)`，
+资金相位按新 D3 判定回填，880472 的旧告警/证据按修复后 producer 形状替换。
+
+- **D3**：314 板；相对旧相位 `probing→silent 28`、`climax→fading 32`。保险 880473、家居
+  880399 由旧 `probing` 转 `silent`（0% 宽度、负收益）；余 21 个 `probing`，经 Node 6 cap
+  准入 12 个、家族裁剪 1 个 → `probing actionable 11`。计划早期 10/16 是下界，严格方向地板
+  实际剔除更多。
+- **D7**：314/314 卡均含 `较 2026-11-09`；`history_rows=1`、`history_basis=single_point`
+  （本地仅 11-09 一行历史）。
+- **D4**：pre-verify `actionable 18`（7 个唤醒/confirming @80 + 11 个 probing @70）、
+  `caution 7`、`excluded 325`；880473/880399 以 `capital_silent` 排除；880361 唤醒后
+  actionable；`step5_probing_trimmed=1`、`step5_rule=deterministic_v1`。
+- **D5**：假 `状态:dormant` 卡 0 张；所有 intel 显示 314 定稿 tier；880361 为
+  `dormant(已唤醒)`。
+- **D6**：富索引样本含真实标题/来源与 `cap:B1`；`history_basis=single_point` 下 cap 标题
+  为 `较 2026-11-09份额`（不再写 `3日份额`）。
+- **D1**：以修复后 producer 形状替换旧的 `sector_wide` 告警及由其派生的
+  `board_news_evidence` 行后，880472 不在 `excluded`；原始归档仍含旧告警，**未打补丁的
+  归档单独重放仍会排除 880472**，新 producer 由 Node 4 单测覆盖（不在本重放内）。
+- **边界**：本次无 LLM Step 5、无真实回填、无账本写入；读数仍属工程验证，不构成收益或
+  13:30 口径证据。
+
+**登记边界（必须遵守）**：
+
+- 上述阈值（`0.25` / `0.50` / `0.70` / `cap=12` 等）是工程预设，**不是回测结果**；本轮不据此
+  调整仓位、评分权重或生产决策通道。
+- **首个真实 13:30 快照必须复核**：`probing` / `climax` 数量与方向分布、D3 `missing_price`
+  覆盖、D4 候选分层与 cap 生效、D5 卡片 tier 一致性、D6 `cap:` ID 的 Step 5 行为与空索引
+  Fail-Closed。复核读数回填本节；未复核前不得把 12-09 smoke 读数当作 13:30 基线，
+  **也不得据此阈值调整仓位/资金分配**。
+- **ECS 只读暂存与回填 dry-run（2026-12-09，真实回填未运行）**：ECS `data/stock_analysis.db`
+  只读复制到 `data/_staging/ecs_stock_analysis.db`，原始新闻抽取为 `data/_staging/ecs_raw_news.db`
+  （均在 `data/_staging/`，不入库）。窗口 `2026-11-10..2026-12-09` 实测 20,034 条源记录、
+  12 个有数据的 `biz_date`（11-10..11-16、12-02 1 条、12-04 1 条、12-07、12-08、12-09），
+  11-17..12-01 无原始新闻。`scripts/backfill_node4_ledger.py --source-db
+  data/_staging/ecs_raw_news.db --days 30 --as-of 2026-12-09 --dry-run`：窗口内 17,874 行，
+  港股例行披露过滤 13 条（12-08 8 条、12-09 5 条），重复 0、LLM 调用 0、账本写入 0。
+  **真实 LLM 回填未运行**——工具除非 `--allow-llm` 或 `GOT_AUDIT_ALLOW_LLM=1` 否则拒绝
+  LLM 执行；回填只补历史潜伏记忆，`origin="ecs_raw_backfill"`，**不得用于无前视偏差的回测**。
+- **D7 基座未缓解**：ECS `got_daily/20261208/capital.json` 与 `20261209/capital.json` 的
+  `board_capital_state` 均为 0 项，ECS `data/intraday_1330/` 为空（无真实 13:30 快照）；
+  D7 历史行缺口与首个真实 13:30 复核仍待补。
+
 ## 2026-12-08 Node 4 v2.0 事实催化与潜伏事件供数引擎：代码落地，10 归档日 / 5 新鲜日验收待执行
 
 **性质**：本地代码落地 + 定向回归；**运行期验收尚未开始**（需真实 LLM 与新鲜交易日，本轮按

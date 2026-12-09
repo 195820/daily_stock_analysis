@@ -418,7 +418,11 @@ def _pv_score(
     amt_ratio: Optional[float],
     board_ret: Optional[float],
 ) -> tuple[Optional[float], Optional[str]]:
-    """价量确认分与标签（公式见 docs/got plan；缺失项按中性 0 处理）。"""
+    """价量确认分与标签（公式见 docs/got plan；缺失项按中性 0 处理）。
+
+    价格缺失时只允许成交量单边读数，标签固定 ``missing_price``：
+    无价格项不得成立 ``aligned``（更不得 downstream 成立 ``confirming``）。
+    """
     if amt_ratio is None and board_ret is None:
         return None, None
 
@@ -430,11 +434,13 @@ def _pv_score(
         price_term = 0.5 * _clip(board_ret / 0.03, -1.0, 1.0)
     score = _clip(volume_term + price_term, -1.0, 1.0)
 
+    if board_ret is None:
+        return _round(score), "missing_price"
     if score > 0.15:
         tag = "aligned"
-    elif amt_ratio is not None and amt_ratio >= 1.2 and board_ret is not None and board_ret < 0:
+    elif amt_ratio is not None and amt_ratio >= 1.2 and board_ret < 0:
         tag = "distribution"
-    elif amt_ratio is not None and amt_ratio < 0.8 and board_ret is not None and board_ret > 0:
+    elif amt_ratio is not None and amt_ratio < 0.8 and board_ret > 0:
         tag = "volume_lag"
     elif score < -0.15:
         tag = "weak"
@@ -443,23 +449,50 @@ def _pv_score(
     return _round(score), tag
 
 
+def _iso_text(value: Any) -> Optional[str]:
+    """任意日期文本（YYYYMMDD / ISO）-> ``YYYY-MM-DD``；无效返回 None。"""
+    digits = "".join(ch for ch in str(value or "") if ch.isdigit())
+    if len(digits) < 8:
+        return None
+    return f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}"
+
+
+def _stale_days(as_of: Any, date_text: Any) -> Optional[int]:
+    """``as_of - date`` 的自然日差；任一无效返回 None。"""
+    start = _iso_text(as_of)
+    end = _iso_text(date_text)
+    if start is None or end is None:
+        return None
+    try:
+        return (date.fromisoformat(start) - date.fromisoformat(end)).days
+    except ValueError:
+        return None
+
+
 def build_layer1_flow(
     universe: Mapping[str, Any],
     supply: Optional[Mapping[str, Any]],
     *,
     history: Optional[Mapping[str, Sequence[Mapping[str, Any]]]] = None,
+    as_of: Any = None,
 ) -> dict[str, dict]:
     """构建每个板块的 Layer 1 读数（成交份额、广度、龙头、价量确认）。
 
     历史 delta 优先：当前份额 − 最近 3/5 条历史均值；无历史时回退
     ``turnover_share − turnover_share_20d``（basis=``20d_baseline``）。所有
     code 均返回完整 key 集合。
+
+    板块当日涨跌幅缺失时，用健康成分股 ``ret_1330`` 中位数兜底
+    （``board_ret_basis=members_median``）；仍无则显式缺失。``as_of``
+    用于计算历史基座新鲜度（``history_stale_days``），缺省取供数
+    ``as_of``。
     """
     supply_map = _mapping(supply)
     sectors = _mapping(supply_map.get("sectors"))
     stocks = _mapping(supply_map.get("stocks"))
     history_map = history or {}
     members_index = _members_index(stocks)
+    target_as_of = _iso_text(as_of) or _iso_text(supply_map.get("as_of"))
 
     result: dict[str, dict] = {}
     for code in sorted(str(item) for item in (universe or {})):
@@ -483,20 +516,38 @@ def build_layer1_flow(
         today_change = _finite(universe_row.get("today_change"))
         if today_change is None:
             today_change = _finite(supply_row.get("today_change"))
-        board_ret = today_change / 100.0 if today_change is not None else None
+        if today_change is not None:
+            board_ret = today_change / 100.0
+            board_ret_basis = "supply"
+        else:
+            member_median = _median(healthy_rets)
+            if member_median is not None:
+                board_ret = member_median
+                board_ret_basis = "members_median"
+            else:
+                board_ret = None
+                board_ret_basis = "missing"
+        board_ret_member_count = len(healthy_rets)
 
         delta3 = _delta_from_history(amt_share, hist_rows, 3)
         delta5 = _delta_from_history(amt_share, hist_rows, 5)
+        single_point = len(hist_rows) == 1
         if delta3 is None and amt_share is not None and share_20d is not None:
             delta3 = amt_share - share_20d
             delta3_basis = "20d_baseline"
         else:
-            delta3_basis = "history" if delta3 is not None else "none"
+            if delta3 is None:
+                delta3_basis = "none"
+            else:
+                delta3_basis = "single_point" if single_point else "history"
         if delta5 is None and amt_share is not None and share_20d is not None:
             delta5 = amt_share - share_20d
             delta5_basis = "20d_baseline"
         else:
-            delta5_basis = "history" if delta5 is not None else "none"
+            if delta5 is None:
+                delta5_basis = "none"
+            else:
+                delta5_basis = "single_point" if single_point else "history"
 
         amt_ratio = (
             amt_share / share_20d
@@ -545,6 +596,16 @@ def build_layer1_flow(
         data_available = bool(
             supply_row or members or amt_share is not None or board_ret is not None
         )
+        history_rows = len(hist_rows)
+        history_latest_date = (
+            _iso_text(hist_rows[-1].get("date")) if history_rows else None
+        )
+        if history_rows >= 2:
+            history_basis = "history"
+        elif history_rows == 1:
+            history_basis = "single_point"
+        else:
+            history_basis = "none"
 
         result[code] = {
             "amt_share": _round(amt_share),
@@ -555,6 +616,8 @@ def build_layer1_flow(
             "amt_share_pct_60d": _round(pct60),
             "amt_ratio_20d": _round(amt_ratio),
             "board_ret": _round(board_ret),
+            "board_ret_basis": board_ret_basis,
+            "board_ret_member_count": int(board_ret_member_count),
             "up_breadth": _round(up_breadth),
             "ex_top2_median_ret": _round(ex_top2_median_ret),
             "leader_continuity_3d": leader_continuity,
@@ -563,6 +626,10 @@ def build_layer1_flow(
             "leader_ret": _round(leader_ret),
             "pv_confirm_score": pv_confirm_score,
             "pv_confirm_tag": pv_confirm_tag,
+            "history_rows": int(history_rows),
+            "history_latest_date": history_latest_date,
+            "history_stale_days": _stale_days(target_as_of, history_latest_date),
+            "history_basis": history_basis,
             "member_count": len(members),
             "healthy_count": len(healthy),
             "data_available": data_available,

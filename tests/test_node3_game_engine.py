@@ -407,6 +407,10 @@ class TestGameEngine(unittest.IsolatedAsyncioTestCase):
             "zscore_blocked",
             "game_engine",
             "universe_size",
+            "history_rows_max",
+            "history_latest_date",
+            "history_basis",
+            "history_window_gap",
         })
         self.assertEqual(metrics["game_engine"], "on")
         self.assertEqual(metrics["universe_size"], 314)

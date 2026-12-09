@@ -7,10 +7,12 @@
 2. **硬删除仅两类**：`tier == "veto_shell"` 与 Node 4 实质利空
    （`confidence >= policy.negative_min_confidence`，sector_wide / leader_spillover）。
    高位 / overheat / 拥挤只做软降级，禁止硬杀。
-3. **双轴小池**：`active_core` 由 Node 3 资金相位驱动（probing/confirming 入池，
-   climax 软降级，fading/silent 出池）；`dormant` 仅 `confirming` 或 Node 4 正向
-   催化 / 发酵簇解冻。Node 3 引擎关闭（空字典）与供数缺失（全量 silent）显式区分，
-   均降级为全量 `active_core` 入池，不塌池。
+3. **双轴小池（D4 确定性准入）**：不再使用 v3 `evidence_score` 门槛与缺失 0.5
+   填充。第一梯队 `confirming` ∪ 高置信正向 Push/发酵簇唤醒（任何 tier/相位）∪
+   持仓；第二梯队 `active_core` `probing` 按 `up_breadth`/`amt_share_delta_3d`
+   确定性截断（`step5_probing_cap`）后准入；`climax` 与软降级只降 caution，
+   `fading`/`silent`（未唤醒）与无唤醒 `dormant` 出池。Node 3 引擎关闭
+   （空字典）与供数缺失（全量 silent）显式区分，均降级为 caution 入池，不塌池。
 4. **持仓旁路**：`HoldingBrief.board_codes` 穿透 dormant / veto_shell 直连红灯，
    纯确定性执行，LLM 故障时照常产出 `watch_alerts`。
 5. **Fail-Closed**：只有 `resonance_confirm` 可进 `actionable`；LLM 缺失/异常/空
@@ -37,8 +39,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional
 
 from src.got.indicators import clip
-from src.got.node6.aperture import build_aperture
-from src.got.node6.evidence import BoardEvidence, build_evidence_package
+from src.got.node6.evidence import BoardEvidence
 from src.got.node6.identity import IdentityIndex
 from src.got.node6.output import role_for_lane
 from src.got.node6.policy import (
@@ -62,7 +63,6 @@ __all__ = [
 DEFENSIVE_ARTIFACT_NAME = "node6_v5_defensive.json"
 UNKNOWN_FAMILIES = frozenset({"", "其他", "无归属"})
 
-CAPITAL_ACTIVE_PHASES = frozenset({"probing", "confirming"})
 CAPITAL_OFF_PHASES = frozenset({"fading", "silent"})
 CAPITAL_PHASE_ZH = {
     "silent": "静默",
@@ -98,7 +98,7 @@ class _Holding:
 
 
 class _AttrView:
-    """dict / 对象统一属性视图（`build_evidence_package` 只读属性）。"""
+    """dict / 对象统一属性视图（选择层与卡片只读属性）。"""
 
     __slots__ = ("_raw",)
 
@@ -122,6 +122,57 @@ class _ApertureRow:
         """把 code/name 之外的特征读取代理给底层 detail。"""
         detail = object.__getattribute__(self, "detail")
         return getattr(detail, key, None)
+
+
+#: D4 确定性准入分组 → (composite_score, confidence)。无证据分、无缺失 0.5 填充。
+RULE_SCORES: dict[str, tuple[float, float]] = {
+    "confirming": (85.0, 0.90),
+    "wake": (80.0, 0.85),
+    "probing": (70.0, 0.80),
+    "watch": (60.0, 0.70),
+    "climax": (55.0, 0.60),
+    "soft": (55.0, 0.60),
+    "caution": (50.0, 0.50),
+}
+
+ACTIONABLE_ORDER = {"confirming": 0, "wake": 1, "probing": 2}
+
+
+@dataclass
+class _AdmissionRow:
+    """D4 选择层的一行：先定分类，再统一填确定性分数。"""
+
+    code: str
+    name: str
+    detail: Any
+    tier: str
+    source: str
+    family: str
+    phase: str = ""
+    group: str = "caution"
+    classification: str = "caution"
+    reasons: list[str] = field(default_factory=list)
+    selection_rank: Optional[int] = None
+    up_breadth: Optional[float] = None
+    delta3: Optional[float] = None
+    composite_score: float = 50.0
+    confidence: float = 0.50
+
+    @property
+    def evidence_score(self) -> float:
+        return round(self.composite_score / 100.0, 4)
+
+    def apply_scores(self) -> None:
+        score, confidence = RULE_SCORES.get(self.group, RULE_SCORES["caution"])
+        self.composite_score = score
+        self.confidence = confidence
+
+
+def _admission_sort_key(row: _AdmissionRow) -> tuple[float, float, str]:
+    """第二梯队排序键：up_breadth desc → amt_share_delta_3d desc → code。"""
+    up = row.up_breadth if row.up_breadth is not None else float("-inf")
+    delta = row.delta3 if row.delta3 is not None else float("-inf")
+    return (-up, -delta, row.code)
 
 
 def _get(obj: Any, key: str, default: Any = None) -> Any:
@@ -418,9 +469,20 @@ def _negative_reasons(
     for row in _ai_rows_for(news, sector_code, identity):
         direction = str(row.get("direction") or "").lower()
         confidence = _num(row.get("confidence")) or 0.0
-        if direction == "negative" and confidence >= threshold:
-            title = str(row.get("title") or row.get("summary") or "").strip()
-            reasons.append(f"negative_catalyst:{title or sector_code}")
+        if direction != "negative" or confidence < threshold:
+            continue
+        # v2.0 纵深防御：带作用域的 row 必须是板块级（sector_wide / leader_spillover
+        # 且 impact_scope=sector）；个股级作用域不进板块硬删理由；无作用域字段的
+        # legacy row 保留原行为。
+        alert_scope = str(row.get("alert_scope") or "").strip().lower()
+        impact_scope = str(row.get("impact_scope") or "").strip().lower()
+        if alert_scope or impact_scope:
+            if alert_scope not in {"sector_wide", "leader_spillover"}:
+                continue
+            if impact_scope and impact_scope != "sector":
+                continue
+        title = str(row.get("title") or row.get("summary") or "").strip()
+        reasons.append(f"negative_catalyst:{title or sector_code}")
     # v2.0 负面告警（仅 sector_wide / leader_spillover 跨板块生效；
     # holding_direct 只打个股、suppressed_to_ledger 已降级，均不进板块理由）
     for alert in _get(news, "negative_alerts") or []:
@@ -527,14 +589,24 @@ def _sector_risk(sector: Any) -> Optional[float]:
     return max(values) if values else None
 
 
+def _risk_basis(sector: Any) -> str:
+    return str(_get(sector, "distribution_risk_basis") or "").strip().lower()
+
+
 def _sector_soft(sector: Any, policy: Node6V5Policy) -> bool:
-    """软降权（caution，不硬删）：派发超线 / 拥挤背离 / 供数显式标。"""
+    """软降权（caution，不硬删）：派发超线 / 拥挤背离 / 供数显式标。
+
+    D2 显式 NA：`distribution_risk_basis` 为 partial/missing 或两个风险字段
+    都缺失时，派发占比不构成软降级信号（缺失不等于安全，也不等于超限）。
+    """
     if not sector:
         return False
     if bool(_get(sector, "soft_downgrade", False)):
         return True
     if bool(_get(sector, "crowded_divergence", False)):
         return True
+    if _risk_basis(sector) in {"partial", "missing"}:
+        return False
     risk = _sector_risk(sector)
     return risk is not None and risk >= float(policy.distribution_risk_limit)
 
@@ -561,29 +633,56 @@ def _semantic_card(
     name: str,
     tier: str,
     policy: Node6V5Policy,
+    woken: bool = False,
 ) -> str:
-    """Node 2 供给侧 1 行语义卡；供数已给则逐字透传，否则按契约字段重建。"""
-    if sector:
-        existing = _get(sector, "semantic_card")
-        if existing:
-            return str(existing)
+    """Node 2 供给侧 1 行语义卡。
+
+    D5 单一事实源：首段 `状态:` 强制用 314 定稿 tier 覆写（dormant 被唤醒标
+    `dormant(已唤醒)`），`派发占比:` 用当前 `distribution_risk`/basis 覆写
+    （缺失渲染 `NA(缺失)`）；其余供数段逐字保留。
+    """
+    existing = str(_get(sector, "semantic_card") or "") if sector else ""
+    if existing:
+        segments = [seg.strip() for seg in existing.split("|") if seg.strip()]
+    else:
+        position = _get(sector, "ma60_position") if sector else None
+        position_text = "NA" if position is None else str(position)
+        healthy = _get(sector, "healthy_tradeable_count") if sector else None
+        members = _get(sector, "n_members") if sector else None
+        streak = _get(sector, "streak_days") if sector else None
+        zscore = _num(_get(sector, "zscore_20d")) if sector else None
+        segments = [
+            f"位置:MA60{position_text}",
+            f"健康股:{'NA' if healthy is None else healthy}/"
+            f"{'NA' if members is None else members}",
+            f"资金:{'NA' if streak is None else streak}日连流"
+            f"(Z={'NA' if zscore is None else f'{zscore:+.1f}'})",
+        ]
+
     tier_text = tier or (str(_get(sector, "tier") or "") if sector else "") or "NA"
-    position = _get(sector, "ma60_position") if sector else None
-    position_text = "NA" if position is None else str(position)
-    healthy = _get(sector, "healthy_tradeable_count") if sector else None
-    members = _get(sector, "n_members") if sector else None
-    risk = _sector_risk(sector)
-    risk_text = f"{risk:.0%}" if risk is not None else "NA"
-    safety = "NA" if risk is None else ("警戒" if risk >= float(policy.distribution_risk_limit) else "安全")
-    streak = _get(sector, "streak_days") if sector else None
-    streak_text = "NA" if streak is None else str(streak)
-    zscore = _num(_get(sector, "zscore_20d")) if sector else None
-    z_text = f"{zscore:+.1f}" if zscore is not None else "NA"
-    return (
-        f"状态:{tier_text} | 位置:MA60{position_text} | "
-        f"健康股:{'NA' if healthy is None else healthy}/{'NA' if members is None else members} | "
-        f"派发占比:{risk_text}({safety}) | 资金:{streak_text}日连流(Z={z_text})"
-    )
+    status_text = f"{tier_text}(已唤醒)" if tier_text == "dormant" and woken else tier_text
+
+    risk = _num(_get(sector, "distribution_risk")) if sector else None
+    if risk is None or _risk_basis(sector) == "missing":
+        risk_segment = "派发占比:NA(缺失)"
+    else:
+        safety = "警戒" if risk >= float(policy.distribution_risk_limit) else "安全"
+        risk_segment = f"派发占比:{risk:.0%}({safety})"
+
+    out = [f"状态:{status_text}"]
+    risk_done = False
+    for segment in segments:
+        if segment.startswith("状态:"):
+            continue
+        if segment.startswith("派发占比:"):
+            if not risk_done:
+                out.append(risk_segment)
+                risk_done = True
+            continue
+        out.append(segment)
+    if not risk_done:
+        out.insert(1, risk_segment)
+    return " | ".join(out)
 
 
 def _capital_card(state: Any) -> str:
@@ -712,31 +811,169 @@ def _row_token(row: Mapping[str, Any]) -> str:
     return _title_token(row.get("title") or row.get("summary") or "")
 
 
-def _evidence_ids(
+_EVENT_TOKEN_PREFIXES: tuple[str, ...] = ("evt:ev:", "evt:", "ev:")
+_EVIDENCE_KIND_PRIORITY = {"news": 0, "ledger": 1, "push": 2}
+#: source/date 兜底优先级：ledger 的 `ledger_pull` 是占位符，不得覆盖真实来源
+_EVIDENCE_META_PRIORITY = {"news": 0, "push": 1, "ledger": 2}
+_EVIDENCE_DATE_KEYS: tuple[str, ...] = (
+    "published_at",
+    "pub_date",
+    "event_date",
+    "date",
+    "biz_date",
+    "trade_date",
+    "as_of",
+)
+_EVIDENCE_SOURCE_KEYS: tuple[str, ...] = (
+    "source",
+    "source_type",
+    "source_channel",
+    "origin",
+)
+
+
+def _canonical_event_token(row: Mapping[str, Any]) -> str:
+    """跨 `news:/push:/ledger:` 前缀归一化：剥掉 `evt:ev:` / `evt:` / `ev:`。"""
+    token = _row_token(row)
+    for prefix in _EVENT_TOKEN_PREFIXES:
+        if token.startswith(prefix):
+            return token[len(prefix):]
+    return token
+
+
+def _row_date_text(row: Mapping[str, Any]) -> str:
+    for key in _EVIDENCE_DATE_KEYS:
+        value = row.get(key)
+        if value is None or value == "":
+            continue
+        if isinstance(value, datetime):
+            return value.date().isoformat()
+        if isinstance(value, date):
+            return value.isoformat()
+        text = str(value).strip()
+        if text:
+            return text[:10]
+    return ""
+
+
+def _row_source_text(row: Mapping[str, Any], fallback: str) -> str:
+    for key in _EVIDENCE_SOURCE_KEYS:
+        value = str(row.get(key) or "").strip()
+        if value:
+            return value
+    return fallback
+
+
+def _board_evidence_index(
     news: Any,
     sector_code: str,
     identity: Optional[IdentityIndex],
-) -> list[str]:
-    """为板块收集合法证据闭包：ledger:{item_id} / news:{event_id|hash} / push:…。"""
-    ids: list[str] = []
+    state: Any = None,
+    as_of: Any = None,
+    *,
+    woken: bool = False,
+) -> dict[str, dict[str, str]]:
+    """单板块富证据索引：`{id: {board_code, kind, title, source, date, summary, phase?, status?}}`。
 
-    def _add(value: str) -> None:
-        if value and value not in ids:
-            ids.append(value)
+    ledger/news/push 同一事件按 `evt:`/`ev:` 归一化 token 去重，保留优先级
+    news > ledger > push，缺失标题/来源/日期由同事件低优先级行补齐；
+    每个板块固定签发 `cap:{board_code}` 资金证据（相位/宽度/3日份额），
+    `dormant(已唤醒)` 板块额外标 `status=dormant_woken`（禁止仅凭 cap 判 resonance）。
+    """
+    candidates: dict[str, list[tuple[int, str, dict[str, str]]]] = {}
 
-    for row in _rows_for_board(_get(news, "board_ledger_evidence") or {}, sector_code, identity):
-        item_id = str(row.get("item_id") or row.get("cluster_id") or "").strip()
-        if item_id:
-            _add(f"ledger:{item_id}")
-    for row in _ai_rows_for(news, sector_code, identity):
-        token = _row_token(row)
-        if token:
-            _add(f"news:{token}")
-    for row in _rows_for_board(_get(news, "board_events") or {}, sector_code, identity):
-        token = _row_token(row)
-        if token:
-            _add(f"push:{token}")
-    return ids
+    def _collect(kind: str, rows: Iterable[Any]) -> None:
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            token = _canonical_event_token(row)
+            if not token:
+                continue
+            title = str(row.get("title") or "").strip()
+            summary = str(row.get("summary") or row.get("description") or "").strip()
+            if not title:
+                title = _short(summary, 48)
+            if not summary:
+                summary = title
+            entry = {
+                "board_code": sector_code,
+                "kind": kind,
+                "title": title,
+                "source": _row_source_text(row, ""),
+                "date": _row_date_text(row),
+                "summary": summary,
+            }
+            candidates.setdefault(token, []).append(
+                (_EVIDENCE_KIND_PRIORITY[kind], f"{kind}:{token}", entry)
+            )
+
+    _collect("news", _ai_rows_for(news, sector_code, identity))
+    _collect(
+        "ledger",
+        _rows_for_board(_get(news, "board_ledger_evidence") or {}, sector_code, identity),
+    )
+    _collect(
+        "push",
+        _rows_for_board(_get(news, "board_events") or {}, sector_code, identity),
+    )
+
+    index: dict[str, dict[str, str]] = {}
+    for entries in candidates.values():
+        _, evidence_id, entry = min(entries, key=lambda item: item[0])
+        for field in ("title", "source", "date", "summary"):
+            if entry.get(field):
+                continue
+            if field in {"source", "date"}:
+                # 真实来源/日期优先 news > push，ledger_pull 仅最后兜底
+                ordered = sorted(
+                    entries,
+                    key=lambda item: _EVIDENCE_META_PRIORITY.get(
+                        item[1].split(":", 1)[0], 3
+                    ),
+                )
+            else:
+                ordered = entries
+            for _, _, other in ordered:
+                if other.get(field):
+                    entry[field] = other[field]
+                    break
+        kind = evidence_id.split(":", 1)[0]
+        if not entry.get("title"):
+            entry["title"] = f"{kind}:{evidence_id.split(':', 1)[-1]}"
+        if not entry.get("source"):
+            entry["source"] = kind
+        if not entry.get("summary"):
+            entry["summary"] = entry["title"]
+        index[evidence_id] = entry
+
+    phase = _capital_phase(state) or "silent"
+    layer1 = _get(state, "layer1_flow") or {}
+    width = _num(_get(layer1, "up_breadth"))
+    delta3 = _num(_get(layer1, "amt_share_delta_3d"))
+    width_text = f"{width:.0%}" if width is not None else "NA"
+    delta_text = f"{delta3:+.2%}" if delta3 is not None else "NA"
+    history_basis = str(_get(layer1, "history_basis") or "")
+    history_latest = str(_get(layer1, "history_latest_date") or "")[:10]
+    if history_basis == "single_point" and history_latest:
+        delta_label = f"较 {history_latest}份额"
+    else:
+        delta_label = "3日份额"
+    cap_title = (
+        f"资金:{CAPITAL_PHASE_ZH.get(phase, phase)} | "
+        f"宽度:{width_text} | {delta_label}:{delta_text}"
+    )
+    index[f"cap:{sector_code}"] = {
+        "board_code": sector_code,
+        "kind": "capital",
+        "title": cap_title,
+        "source": "capital",
+        "date": _coerce_date(as_of).isoformat() if as_of not in (None, "") else "",
+        "summary": cap_title,
+        "phase": phase,
+    }
+    if woken:
+        index[f"cap:{sector_code}"]["status"] = "dormant_woken"
+    return index
 
 
 # ---------------------------------------------------------------------------
@@ -758,15 +995,21 @@ def _build_intel(
     has_ths: bool,
     sentiment: Any,
     timeline: list[str],
+    composite_score: float,
+    confidence: float,
+    evidence_score: float,
 ) -> SectorIntel:
     detail = board.detail
-    terms = board.terms or {}
-    term_count = max(1, len(terms))
-    missing = sum(1 for term in board.missing_terms if term in terms)
-    coverage = clip(1.0 - missing / term_count, 0.0, 1.0)
-    confidence = clip(0.5 + 0.5 * coverage, 0.0, 1.0)
+    confidence = clip(float(confidence), 0.0, 1.0)
 
-    tech_card = _semantic_card(sector, board.code, board.name, tier, policy)
+    tech_card = _semantic_card(
+        sector,
+        board.code,
+        board.name,
+        tier,
+        policy,
+        woken=any(reason.startswith("dormant_woken") for reason in reasons),
+    )
     capital_card = _capital_card(state)
     crowding = _crowding_tag(board.name, hot_lookup, has_ths, sentiment)
     phase = _capital_phase(state) or None
@@ -809,7 +1052,7 @@ def _build_intel(
         news_check="catalyzed" if any(r.startswith("dormant_woken") for r in reasons) else "neutral",
         sentiment_check=sentiment_check,
         sentiment_detail=crowding or "",
-        composite_score=round(clip(board.evidence_score * 100.0, 0.0, 100.0), 1),
+        composite_score=round(clip(float(composite_score), 0.0, 100.0), 1),
         confidence=round(confidence, 3),
         classification=classification,
         reasoning=reason_text,
@@ -821,8 +1064,8 @@ def _build_intel(
         shortlist_rank=None,
         ma60_bias=ma60_bias,
         policy_version=POLICY_VERSION_V5_DEFENSIVE,
-        evidence_score=clip(float(board.evidence_score), 0.0, 1.0),
-        score_contributions=dict(board.contributions),
+        evidence_score=clip(float(evidence_score), 0.0, 1.0),
+        score_contributions={"rule": clip(float(evidence_score), 0.0, 1.0)},
         selection_rank=selection_rank,
         veto_reason=None,
         capital_phase=phase,
@@ -1071,6 +1314,12 @@ def _build_core(
             "excluded": {},
             "woken_dormant": [],
             "soft_downgrade": [],
+            "ice_point": False,
+            "evidence_floor": 0.0,
+            "step5_rule": "deterministic_v1",
+            "step5_probing_cap": int(policy.step5_probing_cap),
+            "step5_probing_trimmed": 0,
+            "family_cap_trimmed": 0,
             "watch_alerts": len(watch_alerts),
             "position_limit": position_limit,
         }
@@ -1117,14 +1366,16 @@ def _build_core(
             if match:
                 spec.board_codes = [match.code]
 
+    macro = _get(supply, "macro") or {}
+    ice_point = bool(_get(macro, "ice_point", False))
+
     candidate_codes = sorted(set(sectors_by_code) | set(feature_by_code) | set(tier_map))
-    pool_rows: list[_ApertureRow] = []
     excluded: dict[str, str] = {}
     woken: list[str] = []
     soft_codes: list[str] = []
     capital_missing: list[str] = []
-    reasons_by_code: dict[str, list[str]] = {}
-    tier_by_code: dict[str, str] = {}
+    admitted: list[_AdmissionRow] = []
+    tier2_rows: list[_AdmissionRow] = []
     active_total = 0
     active_covered = 0
 
@@ -1139,7 +1390,6 @@ def _build_core(
         tier = _tier_of(code, sector, tier_map)
         if tier not in {"active_core", "dormant", "veto_shell"}:
             tier = "active_core"
-        tier_by_code[code] = tier
 
         if tier == "veto_shell":
             excluded[code] = "veto_shell"
@@ -1153,84 +1403,169 @@ def _build_core(
         state = states.get(code)
         phase = _capital_phase(state)
         reasons: list[str] = []
-
         if tier == "active_core":
             active_total += 1
             if state is not None:
                 active_covered += 1
-            if capital_mode in {"engine_off", "silent_all"}:
-                reasons.append(
-                    "capital_engine_off" if capital_mode == "engine_off" else "capital_silent_all"
-                )
-                if state is None and code not in capital_missing:
-                    capital_missing.append(code)
-            elif state is None:
-                reasons.append("capital_missing")
-                if code not in capital_missing:
-                    capital_missing.append(code)
-            elif phase in CAPITAL_ACTIVE_PHASES:
-                reasons.append(f"capital_{phase}")
-            elif phase == "climax":
-                if code not in soft_codes:
-                    soft_codes.append(code)
-                reasons.append("capital_climax")
-            elif phase in CAPITAL_OFF_PHASES:
-                excluded[code] = f"capital_{phase}"
-                continue
-            else:
-                reasons.append("capital_missing")
-                if code not in capital_missing:
-                    capital_missing.append(code)
-        else:  # dormant：confirming / 正向催化 / 发酵簇 才解冻
-            woke = False
-            wake_reasons: list[str] = []
-            if phase == "confirming":
+
+        # D4：消息权拉平——任何 314 板块都计算 confirm/wake，不再看证据分。
+        woke, wake_reasons = _positive_wake(news, code, identity, policy)
+        if not woke:
+            cluster = _fermenting_wake(news, code, identity)
+            if cluster:
                 woke = True
-                wake_reasons = ["capital_confirming"]
+                wake_reasons = [cluster]
+
+        if phase == "confirming":
+            group = "confirming"
+            if tier == "dormant":
+                woken.append(code)
+                reasons.append("dormant_woken:capital_confirming")
             else:
-                woke, wake_reasons = _positive_wake(news, code, identity, policy)
-                if not woke:
-                    cluster = _fermenting_wake(news, code, identity)
-                    if cluster:
-                        woke = True
-                        wake_reasons = [cluster]
-            if not woke:
-                excluded[code] = "dormant_no_wake"
-                continue
-            woken.append(code)
-            reasons.append("dormant_woken:" + "; ".join(wake_reasons))
+                reasons.append("capital_confirming")
+        elif woke:
+            group = "wake"
+            wake_text = "; ".join(wake_reasons)
+            if tier == "dormant":
+                woken.append(code)
+                reasons.append("dormant_woken:" + wake_text)
+            else:
+                reasons.append("woken:" + wake_text)
+        elif tier == "active_core" and capital_mode in {"engine_off", "silent_all"}:
+            # Node 3 降级模式显式入池（caution，不塌池）。
+            group = "caution"
+            reasons.append(
+                "capital_engine_off" if capital_mode == "engine_off" else "capital_silent_all"
+            )
+            if state is None and code not in capital_missing:
+                capital_missing.append(code)
+        elif tier == "active_core" and state is None:
+            group = "caution"
+            reasons.append("capital_missing")
+            capital_missing.append(code)
+        elif tier == "active_core" and phase == "probing":
+            group = "probing"
+            reasons.append("capital_probing")
+        elif tier == "active_core" and phase == "climax":
+            group = "climax"
+            reasons.append("capital_climax")
+            if code not in soft_codes:
+                soft_codes.append(code)
+        elif tier == "active_core" and phase in CAPITAL_OFF_PHASES:
+            excluded[code] = f"capital_{phase}"
+            continue
+        elif tier == "dormant":
+            excluded[code] = "dormant_no_wake"
+            continue
+        else:
+            group = "caution"
+            reasons.append("capital_missing")
+            if code not in capital_missing:
+                capital_missing.append(code)
 
         if _sector_soft(sector, policy):
             if code not in soft_codes:
                 soft_codes.append(code)
-            reasons.append("soft_downgrade")
+            if "soft_downgrade" not in reasons:
+                reasons.append("soft_downgrade")
+            group = "soft"
 
-        detail = feature.detail if feature is not None else _AttrView(sector or {"code": code, "name": name})
-        pool_rows.append(_ApertureRow(code, name, detail))
-        reasons_by_code[code] = reasons
+        layer1 = _get(state, "layer1_flow") or {}
+        family = str(_get(sector, "frame_group") or "")
+        if not family and feature is not None:
+            family = str(_get(feature.detail, "frame_group") or "")
+        if not family:
+            family = identity.by_code[code].family if code in identity.by_code else ""
+        row = _AdmissionRow(
+            code=code,
+            name=name,
+            detail=feature.detail if feature is not None else _AttrView(
+                sector or {"code": code, "name": name}
+            ),
+            tier=tier,
+            source="shortlist",
+            family=family,
+            phase=phase,
+            group=group,
+            classification="actionable" if group in ACTIONABLE_ORDER else "caution",
+            reasons=reasons,
+            up_breadth=_num(_get(layer1, "up_breadth")),
+            delta3=_num(_get(layer1, "amt_share_delta_3d")),
+        )
+        if group == "probing":
+            tier2_rows.append(row)
+        else:
+            row.apply_scores()
+            admitted.append(row)
 
-    pool_codes = {row.code for row in pool_rows}
-    ledger_pull: Optional[dict] = None
-    if pull_ledger and pool_codes:
-        try:
-            from src.got.node4.pull import pull_for_boards  # noqa: PLC0415
+    step5_probing_trimmed = 0
+    family_trimmed = 0
+    if tier2_rows and ice_point:
+        for row in tier2_rows:
+            row.group = "caution"
+            row.classification = "caution"
+            row.reasons.append("ice_point")
+            row.apply_scores()
+            admitted.append(row)
+    elif tier2_rows:
+        tier2_rows.sort(key=_admission_sort_key)
+        cap = max(0, int(policy.step5_probing_cap))
+        kept, trimmed = tier2_rows[:cap], tier2_rows[cap:]
+        for row in trimmed:
+            row.group = "caution"
+            row.classification = "caution"
+            row.reasons.append("step5_cap")
+            step5_probing_trimmed += 1
+            row.apply_scores()
+            admitted.append(row)
+        family_counts: dict[str, int] = {}
+        for row in kept:
+            family = (row.family or "").strip()
+            capped = family not in UNKNOWN_FAMILIES
+            if capped and family_counts.get(family, 0) >= max(1, int(policy.family_cap)):
+                row.group = "caution"
+                row.classification = "caution"
+                row.reasons.append("family_cap")
+                family_trimmed += 1
+            elif capped:
+                family_counts[family] = family_counts.get(family, 0) + 1
+            row.apply_scores()
+            admitted.append(row)
 
-            ledger_pull = pull_for_boards(
-                news, sorted(pool_codes), as_of_date,
-            )
-        except Exception as exc:  # noqa: BLE001 — 账本旁路失败静默降级为仅 Push 证据
-            logger.warning("[Node6/v5] 小池台账回拉失败（fail-open）: %s", exc)
-            ledger_pull = {"boards": len(pool_codes), "evidence_rows": 0, "status": "failed"}
-    holding_rows: list[_ApertureRow] = []
+    actionable = [row for row in admitted if row.classification == "actionable"]
+    actionable.sort(
+        key=lambda row: (ACTIONABLE_ORDER.get(row.group, 9), _admission_sort_key(row))
+    )
+    for rank, row in enumerate(actionable, start=1):
+        row.selection_rank = rank
+
+    included_codes = {row.code for row in admitted}
+
+    holding_rows: list[_AdmissionRow] = []
     seen_hold_codes: set[str] = set()
     for spec in holding_specs:
         for code in spec.board_codes:
-            if not code or code in pool_codes or code in seen_hold_codes:
+            if not code or code in included_codes or code in seen_hold_codes:
                 continue
             sector = sectors_by_code.get(code)
             name = _sector_name(sector) or spec.sector_name or code
             detail = _AttrView(sector or {"code": code, "name": name})
-            holding_rows.append(_ApertureRow(code, name, detail))
+            family = str(_get(sector, "frame_group") or "")
+            if not family and code in identity.by_code:
+                family = identity.by_code[code].family
+            row = _AdmissionRow(
+                code=code,
+                name=name,
+                detail=detail,
+                tier=_tier_of(code, sector, tier_map),
+                source="holdings",
+                family=family,
+                phase=_capital_phase(states.get(code)),
+                group="watch",
+                classification="watch",
+            )
+            row.apply_scores()
+            holding_rows.append(row)
             seen_hold_codes.add(code)
 
     holding_extra_boards = [
@@ -1245,81 +1580,55 @@ def _build_core(
     if holding_extra_boards:
         identity = IdentityIndex(sector_rows + extra_boards + holding_extra_boards)
 
-    aperture = build_aperture(pool_rows, holding_rows)
-    package = build_evidence_package(
-        aperture,
-        None,
-        capital,
-        news,
-        sentiment,
-        glue=None,  # glue 已退役
-        mode="R",
-        as_of=as_of_date,
-        identity=identity,
-        policy=policy,
-    )
+    pool_codes = {row.code for row in admitted if row.source != "holdings"}
+    ledger_pull: Optional[dict] = None
+    if pull_ledger and pool_codes:
+        try:
+            from src.got.node4.pull import pull_for_boards  # noqa: PLC0415
 
-    macro = _get(supply, "macro") or {}
-    ice_point = bool(_get(macro, "ice_point", False))
-    floor = (
-        float(policy.ice_point_evidence_floor)
-        if ice_point
-        else float(policy.actionable_evidence_floor)
-    )
+            ledger_pull = pull_for_boards(
+                news, sorted(pool_codes), as_of_date,
+            )
+        except Exception as exc:  # noqa: BLE001 — 账本旁路失败静默降级为仅 Push 证据
+            logger.warning("[Node6/v5] 小池台账回拉失败（fail-open）: %s", exc)
+            ledger_pull = {"boards": len(pool_codes), "evidence_rows": 0, "status": "failed"}
+
     hot_rows = _ths_hot_rows(sector_tiers, supply, market)
     hot_lookup = _hot_lookup(hot_rows)
 
-    ordered = sorted(package, key=lambda board: (-float(board.evidence_score), board.name))
     intels: list[SectorIntel] = []
     timelines: dict[str, list[str]] = {}
-    family_counts: dict[str, int] = {}
-    family_trimmed = 0
-    actionable_rank = 0
-
-    for board in ordered:
-        sector = sectors_by_code.get(board.code)
-        state = states.get(board.code)
-        tier = tier_by_code.get(board.code) or _tier_of(board.code, sector, tier_map)
-        reasons = list(reasons_by_code.get(board.code, []))
-        timeline = _event_timeline(news, board.code, identity)
+    for row in admitted + holding_rows:
+        sector = sectors_by_code.get(row.code)
+        state = states.get(row.code)
+        timeline = _event_timeline(news, row.code, identity)
         if timeline:
-            timelines[board.code] = timeline
-
-        selection_rank: Optional[int] = None
-        if board.source == "holdings":
-            classification = "watch"
-        elif board.code in soft_codes:
-            classification = "caution"
-        elif float(board.evidence_score) + 1e-12 >= floor:
-            family = (board.family or "").strip()
-            capped = family not in UNKNOWN_FAMILIES
-            if capped and family_counts.get(family, 0) >= max(1, int(policy.family_cap)):
-                classification = "caution"
-                family_trimmed += 1
-                reasons.append("family_cap")
-            else:
-                classification = "actionable"
-                actionable_rank += 1
-                selection_rank = actionable_rank
-                if capped:
-                    family_counts[family] = family_counts.get(family, 0) + 1
-        else:
-            classification = "caution"
-            reasons.append(f"evidence_below_floor:{floor:.2f}")
-
+            timelines[row.code] = timeline
+        board = BoardEvidence(
+            code=row.code,
+            name=row.name,
+            detail=row.detail,
+            source=row.source,
+            shortlist_rank=None,
+            family=row.family,
+            evidence_score=row.evidence_score,
+        )
         intels.append(_build_intel(
             board=board,
             sector=sector,
-            tier=tier,
+            tier=row.tier,
             state=state,
-            classification=classification,
-            reasons=reasons,
-            selection_rank=selection_rank,
+            classification=row.classification,
+            reasons=list(row.reasons),
+            selection_rank=row.selection_rank,
             policy=policy,
             hot_lookup=hot_lookup,
             has_ths=bool(hot_rows),
             sentiment=sentiment,
             timeline=timeline,
+            composite_score=row.composite_score,
+            confidence=row.confidence,
+            evidence_score=row.evidence_score,
         ))
 
     intels.sort(
@@ -1342,9 +1651,9 @@ def _build_core(
         "effective_core": policy.effective_core,
         "policy_snapshot": policy.snapshot(),
         "as_of": as_of_date.isoformat(),
-        "aperture_size": len(aperture.entries),
+        "aperture_size": len(intels),
         "features_size": len(feature_by_code),
-        "supply_only_size": sum(1 for row in pool_rows if row.code not in feature_by_code),
+        "supply_only_size": sum(1 for row in admitted if row.code not in feature_by_code),
         "holdings_size": len(holding_specs),
         "holdings_board_size": len(holding_rows),
         "capital_state_mode": capital_mode,
@@ -1355,7 +1664,10 @@ def _build_core(
         ),
         "capital_missing": capital_missing,
         "ice_point": ice_point,
-        "evidence_floor": round(floor, 4),
+        "evidence_floor": 0.0,
+        "step5_rule": "deterministic_v1",
+        "step5_probing_cap": int(policy.step5_probing_cap),
+        "step5_probing_trimmed": step5_probing_trimmed,
         "family_cap": int(policy.family_cap),
         "family_cap_trimmed": family_trimmed,
         "counts": counts,
@@ -1410,6 +1722,7 @@ def _run_awaitable(value: Any) -> Any:
 def _verify_cards(
     intels: Iterable[SectorIntel],
     timelines: Mapping[str, list[str]],
+    states: Mapping[str, Any],
 ) -> list[dict]:
     cards: list[dict] = []
     for intel in intels:
@@ -1422,6 +1735,8 @@ def _verify_cards(
                 intel.crowding_tag,
             ) if part
         )
+        state = states.get(intel.sector_code)
+        layer1 = _get(state, "layer1_flow") or {}
         cards.append({
             "board_code": intel.sector_code,
             "board_name": intel.sector_name,
@@ -1431,6 +1746,9 @@ def _verify_cards(
             "crowding": intel.crowding_tag,
             "event_timeline": list(timelines.get(intel.sector_code) or []),
             "evidence_score": intel.evidence_score,
+            "capital_phase": _capital_phase(state) or "silent",
+            "up_breadth": _num(_get(layer1, "up_breadth")),
+            "amt_share_delta_3d": _num(_get(layer1, "amt_share_delta_3d")),
         })
     return cards
 
@@ -1470,7 +1788,7 @@ def _verify_prompt(
     events: list[Any],
     capital_summary: Optional[dict],
     migration_summary: Any,
-    allowed_evidence_ids: list[str],
+    allowed_evidence_ids: Any,
 ) -> Optional[str]:
     builder = getattr(module, "build_verify_prompt", None)
     if not callable(builder):
@@ -1493,7 +1811,7 @@ def _parse_verify(
     module: Any,
     raw: Any,
     allowed_codes: list[str],
-    allowed_evidence_ids: list[str],
+    allowed_evidence_ids: Any,
 ) -> tuple[Optional[list[dict]], dict, str]:
     parser = getattr(module, "parse_verify_response", None)
     if not callable(parser):
@@ -1603,15 +1921,32 @@ def _apply_verify(
         _fail_closed(result, actionable, f"module_missing:{exc}")
         return
 
-    cards = _verify_cards(actionable, result.meta.get("event_timeline") or {})
+    states = _capital_lookup(capital)
+    cards = _verify_cards(
+        actionable,
+        result.meta.get("event_timeline") or {},
+        states,
+    )
     allowed_codes = [card["board_code"] for card in cards]
     allowed_evidence_ids: list[str] = []
+    evidence_index: dict[str, dict[str, str]] = {}
+    as_of = result.meta.get("as_of")
+    woken_codes = {
+        intel.sector_code
+        for intel in actionable
+        if "dormant_woken" in intel.reasoning
+    }
     events: list[dict] = []
     for card in cards:
         code = card["board_code"]
-        for evidence_id in _evidence_ids(news, code, identity):
+        board_index = _board_evidence_index(
+            news, code, identity, states.get(code), as_of,
+            woken=code in woken_codes,
+        )
+        for evidence_id, meta in board_index.items():
             if evidence_id not in allowed_evidence_ids:
                 allowed_evidence_ids.append(evidence_id)
+            evidence_index.setdefault(evidence_id, meta)
         for line in _event_timeline(news, code, identity):
             events.append({"board_code": code, "fact": line})
 
@@ -1621,7 +1956,7 @@ def _apply_verify(
     try:
         prompt = _verify_prompt(
             module, cards, events, capital_summary,
-            migration_summary, allowed_evidence_ids,
+            migration_summary, evidence_index,
         )
     except Exception as exc:  # noqa: BLE001 — 提示词构造失败不得放行
         _fail_closed(result, actionable, f"prompt_builder_failed:{exc}")
@@ -1643,7 +1978,7 @@ def _apply_verify(
 
     try:
         verdicts, counters, error = _parse_verify(
-            module, raw, allowed_codes, allowed_evidence_ids,
+            module, raw, allowed_codes, evidence_index,
         )
     except Exception as exc:  # noqa: BLE001
         _fail_closed(result, actionable, f"parse_failed:{exc}")
@@ -1675,7 +2010,7 @@ def _apply_verify(
     if callable(applier):
         try:
             applied, summary = applier(
-                allowed_codes, verdicts, allowed_evidence_ids=allowed_evidence_ids,
+                allowed_codes, verdicts, allowed_evidence_ids=evidence_index,
             )
         except TypeError:
             try:
@@ -1906,7 +2241,8 @@ def render_defensive_summary(payload: Any) -> list[str]:
     ]
     if meta.get("ice_point"):
         lines.append(
-            f"- 冰点环境：证据门槛抬至 {meta.get('evidence_floor')}，允许 0 actionable"
+            "- 冰点环境：仅放行 confirming + 高置信唤醒，"
+            f"probing 降级（{meta.get('step5_probing_cap', '-')} 上限）"
         )
     if meta.get("family_cap_trimmed"):
         lines.append(f"- 家族上限裁剪 {meta.get('family_cap_trimmed')} 个")

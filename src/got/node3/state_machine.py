@@ -152,19 +152,36 @@ def _sign_pct(value: float) -> str:
     return f"{value * 100.0:+.1f}%"
 
 
-def _phase_from_fields(l1: Dict[str, Any], l2: Dict[str, Any], l3: Dict[str, Any]) -> str:
-    """四阶段判定，顺序固定 climax > fading > confirming > probing > silent。"""
+def _phase_decision(
+    l1: Dict[str, Any],
+    l2: Dict[str, Any],
+    l3: Dict[str, Any],
+    *,
+    market_ret: Optional[float] = None,
+) -> tuple[str, Optional[str]]:
+    """四阶段判定，返回 ``(phase, note)``。
+
+    顺序固定 climax > fading > confirming > probing > silent：
+    - ``confirming`` 必须有价格项（``board_ret`` 存在且 ``pv_confirm_tag``
+      不是 ``missing_price``），无价格不得确认；
+    - ``probing`` 需 ``up_breadth > 0.25`` 或板块收益不弱于大盘
+      （无 ``market_ret`` 时退化为 ``board_ret > 0``），剔除纯 0% 宽度板块；
+    - ``climax`` 需 ``board_ret > 0`` 或 ``up_breadth >= 0.50``；拥挤度触发
+      但方向不成立时归 ``fading`` 并附 ``distribution_climax`` 语义标签。
+    """
     pct60 = _finite(l1.get("amt_share_pct_60d"))
     ratio20 = _finite(l1.get("amt_ratio_20d"))
     delta3 = _finite(l1.get("amt_share_delta_3d"))
     up_breadth = _finite(l1.get("up_breadth"))
     pv_score = _finite(l1.get("pv_confirm_score"))
+    pv_tag = str(l1.get("pv_confirm_tag") or "")
+    board_ret = _finite(l1.get("board_ret"))
     ex_top2 = _finite(l1.get("ex_top2_median_ret"))
     leader = _tri_bool(l1.get("leader_continuity_3d"))
     game_tag = _field(l2, "position_game_tag", "")
     divergence = _field(l3, "divergence_tag", "")
 
-    # 1) climax：高位拥挤 + 放量加速 / 融资接盘
+    # 1) climax：高位拥挤 + 放量加速 / 融资接盘 + 方向不弱（价格或宽度）
     if (
         pct60 is not None
         and pct60 >= 0.90
@@ -173,7 +190,12 @@ def _phase_from_fields(l1: Dict[str, Any], l2: Dict[str, Any], l3: Dict[str, Any
             or game_tag == "margin_chasing_risk"
         )
     ):
-        return "climax"
+        climax_direction = (board_ret is not None and board_ret > 0.0) or (
+            up_breadth is not None and up_breadth >= 0.50
+        )
+        if climax_direction:
+            return "climax", None
+        return "fading", "distribution_climax"
 
     # 2) fading：龙头破位失血 / 派发背离 / 失血且内部承接不足
     if (
@@ -186,14 +208,16 @@ def _phase_from_fields(l1: Dict[str, Any], l2: Dict[str, Any], l3: Dict[str, Any
             and up_breadth < 0.45
         )
     ):
-        return "fading"
+        return "fading", None
 
     # 3) confirming：蓄水 + 价量验证 + 普涨扩散 + 去头为正 + 龙头未破位 + 未到拥挤
+    price_ok = board_ret is not None and pv_tag != "missing_price"
     if (
         delta3 is not None
         and delta3 > 0
         and pv_score is not None
         and pv_score > 0.15
+        and price_ok
         and up_breadth is not None
         and up_breadth >= 0.55
         and ex_top2 is not None
@@ -202,30 +226,54 @@ def _phase_from_fields(l1: Dict[str, Any], l2: Dict[str, Any], l3: Dict[str, Any
         and pct60 is not None
         and pct60 < 0.90
     ):
-        return "confirming"
+        return "confirming", None
 
-    # 4) probing：低位初现蓄水
+    # 4) probing：低位初现蓄水 + 方向地板（宽度 > 25% 或不弱于大盘）
     if delta3 is not None and delta3 > 0 and pct60 is not None and pct60 < 0.70:
-        return "probing"
+        breadth_ok = up_breadth is not None and up_breadth > 0.25
+        if market_ret is not None and board_ret is not None:
+            direction_ok = board_ret >= market_ret
+        else:
+            direction_ok = board_ret is not None and board_ret > 0.0
+        if breadth_ok or direction_ok:
+            return "probing", None
 
-    return "silent"
+    return "silent", None
+
+
+def _phase_from_fields(l1: Dict[str, Any], l2: Dict[str, Any], l3: Dict[str, Any]) -> str:
+    """兼容旧调用：返回 ``_phase_decision`` 的 phase 部分。"""
+    return _phase_decision(l1, l2, l3)[0]
 
 
 # --------------------------------------------------------------------------- #
 # 语义卡
 # --------------------------------------------------------------------------- #
+def _history_window_label(l1: Dict[str, Any]) -> str:
+    """历史 < 3 行时用真实基期日期（``较 YYYY-MM-DD``），否则写 ``3日``。"""
+    rows = _finite_int(l1.get("history_rows"))
+    latest = str(l1.get("history_latest_date") or "")[:10]
+    basis = str(l1.get("history_basis") or "")
+    if latest and (
+        (rows is not None and 0 < rows < 3) or basis == "single_point"
+    ):
+        return f"较 {latest}"
+    return "3日"
+
+
 def _migration_segment(l1: Dict[str, Any]) -> Optional[str]:
     delta3 = _finite(l1.get("amt_share_delta_3d"))
     pct60 = _finite(l1.get("amt_share_pct_60d"))
     pct = _pct_int(pct60)
+    window = _history_window_label(l1)
     if delta3 is not None and delta3 > 0:
         if pct is not None:
-            return f"流动:3日蓄水(占比P{pct})"
-        return "流动:3日蓄水"
+            return f"流动:{window}蓄水(占比P{pct})"
+        return f"流动:{window}蓄水"
     if delta3 is not None and delta3 < 0:
         if pct is not None:
-            return f"流动:3日失血(占比P{pct})"
-        return "流动:3日失血"
+            return f"流动:{window}失血(占比P{pct})"
+        return f"流动:{window}失血"
     if pct is not None:
         return f"流动:占比P{pct}"
     return None
@@ -349,6 +397,8 @@ def build_semantic_card(state: Any) -> str:
     ):
         if segment:
             segments.append(segment)
+    if str(_field(state, "phase_note", "") or "") == "distribution_climax":
+        segments.append("派发:高潮拥挤")
 
     card = _sanitize_card(" | ".join(segments))
     # 超长时按段整段舍弃，避免截断出半截数字；单段异常仍超长才硬裁。
@@ -368,8 +418,14 @@ def build_board_states(
     layer1: Optional[Dict[str, Dict[str, Any]]],
     layer2: Optional[Dict[str, Dict[str, Any]]],
     layer3: Optional[Dict[str, Dict[str, Any]]],
+    *,
+    market_ret: Optional[float] = None,
 ) -> Dict[str, Dict[str, Any]]:
-    """为 universe 全量板块生成状态；universe 外代码不输出。"""
+    """为 universe 全量板块生成状态；universe 外代码不输出。
+
+    ``market_ret`` 为大盘当日收益率（小数）；提供时 ``probing`` 用
+    「板块收益不弱于大盘」判方向，缺失时退化为 ``board_ret > 0``。
+    """
     universe = universe or {}
     layer1 = layer1 or {}
     layer2 = layer2 or {}
@@ -390,11 +446,12 @@ def build_board_states(
         if not isinstance(l3, dict):
             l3 = {}
 
-        phase = _phase_from_fields(l1, l2, l3)
+        phase, phase_note = _phase_decision(l1, l2, l3, market_ret=market_ret)
         state: Dict[str, Any] = {
             "board_code": code,
             "board_name": str(_field(row, "name", "") or ""),
             "capital_phase": phase,
+            "phase_note": phase_note,
             "layer1_flow": _sanitize_mapping(l1),
             "layer2_game": _sanitize_mapping(l2),
             "layer3_netflow": _sanitize_mapping(l3),
