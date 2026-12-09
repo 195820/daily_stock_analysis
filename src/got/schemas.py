@@ -1161,6 +1161,24 @@ class SectorIntel(BaseModel):
         default=None,
         description="Node 3 v2 板块级资金告警摘要（如摩擦/背离/衰竭）；无告警=None",
     )
+    # ── Node 6 v2.0 双卡装配字段（2026-12-09，默认 None 保持向后兼容）──
+    tech_supply_card: Optional[str] = Field(
+        default=None,
+        description="Node 2 供给侧语义卡（与技术面/供给逻辑相关的单行摘要）；未装配=None",
+    )
+    capital_game_card: Optional[str] = Field(
+        default=None,
+        description="Node 3 资金博弈语义卡（与资金相位/派发相关的单行摘要）；未装配=None",
+    )
+    crowding_tag: Optional[str] = Field(
+        default=None,
+        description="Node 5 拥挤度标签（如过热/高位拥挤）；未装配=None",
+    )
+    verify_label: Optional[str] = Field(
+        default=None,
+        description="Node 6 语义核验四档标签（resonance_confirm / logic_divergence_downgrade / "
+                    "mystic_reject / insufficient_evidence_watch）；未核验=None",
+    )
 
 
 class AmbushCandidate(BaseModel):
@@ -1244,6 +1262,10 @@ class HoldingBrief(BaseModel):
     sector_name: str = Field(default="", description="入口锚板块（holding_thesis.sector_name，无则空串）")
     catalyst_event_id: str = Field(default="", description="入口锚催化剂事件（B2-c 埋伏买入补锚，无则空串）")
     entry_source: str = Field(default="none", description="thesis / ambush / none（与 WI-P-2 同词表）")
+    board_codes: list[str] = Field(
+        default_factory=list,
+        description="当日 PIT 成分股反查得到的 board_code 列表（确定性，按 code 升序）",
+    )
 
 
 class HoldingsContext(BaseModel):
@@ -1404,18 +1426,17 @@ class UnifiedContext(BaseModel):
     # ── Node 6 v3 观测/身份归档（Phase 0，零决策改动）──
     node6_policy_version: str = Field(
         default="v2",
-        description="本次聚合生效的 Node 6 policy 版本（v2 / v3 / v5_defensive）；缺省 v2，"
-                    "GOT_NODE6_CORE=v3 启用 v3 核心；v5_defensive 需 GOT_NODE6_SHADOW=0 才生效",
+        description="本次聚合生效的 Node 6 policy 版本；2026-12-09 v2.0 起恒为 v5_defensive，"
+                    "历史归档可为 v2 / v3（只读兼容，不再有核心切换开关）",
     )
     node6_v3_meta: Optional[dict] = Field(
         default=None,
-        description="v3 选择核心元信息（mode/aperture/n_used/provisional_n/vetoed/evidence_missing_terms）；v2=null",
+        description="v3 选择核心历史元信息（只读兼容）；v2.0 起恒为 null",
     )
     node6_v5_meta: Optional[dict] = Field(
         default=None,
-        description="v5-defensive 选择核心元信息（status/aperture/actionable/watch/soft_downgrade/"
-                    "semantic_verify）；仅 GOT_NODE6_CORE=v5_defensive 生效时填充；影子态只落 "
-                    "shadow_node6_v5_defensive.json，此字段保持 null。",
+        description="v5-defensive 唯一核心元信息（status/aperture/counts/capital_state_mode/"
+                    "verify/watch_alerts）；生产运行填充，产物落 node6_v5_defensive.json",
     )
     board_identity: list[dict] = Field(
         default_factory=list,
@@ -1519,10 +1540,10 @@ class UnifiedContext(BaseModel):
     # ── Phase 4b / MarketThemeContext Step 2 观测留痕（批次 5 §2，2026-09-28）──
     market_theme_shadow: Optional[dict] = Field(
         default=None,
-        description="市场结构（题材阶段）影子观测留痕: {status, source, "
+        description="市场结构（题材阶段）影子观测留痕（历史字段）: {status, source, "
                     "top5_concepts:[{name,rank,change_pct}], breadth, note}。"
-                    "影子模式（GOT_MARKET_THEME_SHADOW=1 默认）只落此字段、不改任何决策；"
-                    "仅留痕，不参与判定。【按 #5a 先例：不进 R-B8/幂等不变组，按设计 SKIP】",
+                    "Phase 4b 已于 2026-12-09 Node 6 v2.0 退役；新运行恒为 None，"
+                    "仅保留归档只读兼容，不参与判定。",
     )
     market_theme: Optional[MarketThemeContext] = Field(
         default=None,
@@ -1543,11 +1564,11 @@ class UnifiedContext(BaseModel):
     # ── Phase 3b / 分歧摘要观测留痕（批次 5 §3.2，2026-09-28）──
     conflict_summary_shadow: Optional[dict] = Field(
         default=None,
-        description="分歧摘要影子观测留痕（remote §8.2 build_agent_disagreement_summary 形状）: "
+        description="分歧摘要观测留痕（remote §8.2 build_agent_disagreement_summary 形状）: "
                     "{conflict_type, decision_path_hint, bullish/bearish/neutral_agents, "
                     "consensus, risk_control, risk_override_present, weights_equal}。"
-                    "影子模式（GOT_DISAGREEMENT_SHADOW=1 默认）只落此字段、不改既有矛盾检测/LLM 仲裁；"
-                    "仅留痕，不参与判定。【按 #5a 先例：不进 R-B8/幂等不变组，按设计 SKIP】",
+                    "Node 6 侧 3b 已于 2026-12-09 v2.0 退役；字段仅保留归档兼容，"
+                    "新运行恒为 None，不参与判定。",
     )
 
 

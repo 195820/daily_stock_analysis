@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+# HISTORICAL READ-ONLY (2026-12-09 Node 6 v2.0): 依赖已退役的 Node 6 v2/v3/A6/埋伏/K30 接口，仅保留供历史审计阅读，不可直接运行；现行核心见 src/got/node6/regime.py + v5_defensive.py。
 """Node 2 v2 离线回测（全宇宙口径）：用板指 OHLCV 重算 4 维因子，不用归档桶。
 
 为什么需要这一版：`backtest_node2_v2.py` 的候选来自归档 `sector.json` 的桶内板块

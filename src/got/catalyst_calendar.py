@@ -14,7 +14,6 @@ import logging
 import os
 import re
 from datetime import date, datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.got.schemas import CatalystEvent, CatalystCalendar, NewsEvent
@@ -285,10 +284,6 @@ class CatalystCalendarBuilder:
         self.got_runtime = got_runtime
         self._run_date: Optional[date] = None
         self._concept_set: Optional[Set[str]] = None
-        # T2 批判者判 DROP 的 event_id 集合（影子模式下 events 仍原样返回上层，
-        # 但 _save_events 落库/注册 P6 前必须过滤——audit_20260922 Q6-C①：
-        # Run 3 孤儿行成因正是「影子 DROP 后仍写盘」）
-        self._critic_drop_ids: Set[str] = set()
         # 身份锚定存储（None 禁用锚定——单测钩子）
         self._identity_store: Optional[_IdentityAnchorStore] = _IdentityAnchorStore()
         self._identity_hits: Dict[str, int] = {}  # 本轮 identity 再命中计数（供日志）
@@ -1027,9 +1022,6 @@ class CatalystCalendarBuilder:
 
             events = self._parse_llm_narrative(content, start, end)
 
-            # T2: 叙事校验者（D1/D2 结构守卫之后，语义层校验）
-            events = await self._critic_verify_narrative(events, news_events)
-
             return events
 
         except Exception as exc:
@@ -1173,186 +1165,6 @@ class CatalystCalendarBuilder:
             )
             event.affected_sectors = list(dict.fromkeys([event.sector] + fanout))
         return events
-
-    # =================================================================
-    # T2: 叙事事件校验者（反 Sycophancy 批判角色）
-    # =================================================================
-
-    _CRITIC_PROMPT = """你是催化剂事件的批判性审查员。你的角色是质疑和验证，不是赞同。
-
-给定一组 LLM 生成的催化剂事件和原始新闻素材，逐事件判断是否应保留。
-
-## 检查清单
-对每个事件检查以下 4 项：
-1. **时态**：事件描述的是未来将发生的事，还是已发生的事后描述？（已发生 → drop）
-2. **方向**：direction 标注是否与事件内容一致？（矛盾 → drop）
-3. **板块映射**：sector 选择是否合理？（明显错位 → drop）
-4. **证据支撑**：原始新闻素材中是否有支撑该事件的证据？（纯推测 → drop）
-
-## 原始新闻素材
-{source_news_summary}
-
-## 待审事件
-{events_json}
-
-## 输出格式
-JSON 数组: [{{"event_id": "...", "verdict": "keep/drop", "reason": "一句话理由", "checks": {{"temporal": "ok/fail", "direction": "ok/fail", "sector": "ok/fail", "evidence": "ok/fail"}}}}]
-
-只输出 JSON，不要其他文字。"""
-
-    def _write_t2_shadow(
-        self,
-        events: List[CatalystEvent],
-        verdicts: List[dict],
-        *,
-        executed: bool,
-        reason: str = "",
-    ) -> None:
-        """落 T2 影子判据（仅 shadow 模式），供误杀率/兑现率评估。
-
-        产物：``data/got_daily/YYYYMMDD/shadow_t2.json``。``verdicts`` 包含 keep/drop 全部
-        逐事件判据；``drop_ids`` 是实际（或影子下拟）丢弃集合，二者用于算误杀/漏杀。
-        """
-        from src.got.catalyst_config import NARRATIVE_CRITIC_SHADOW
-
-        if not NARRATIVE_CRITIC_SHADOW:
-            return
-        try:
-            day_dir = Path("data/got_daily") / (self._run_date or date.today()).strftime("%Y%m%d")
-            day_dir.mkdir(parents=True, exist_ok=True)
-            record = {
-                "line": "t2",
-                "executed": executed,
-                "mode": "shadow",
-                "event_count": len(events),
-                "drop_ids": sorted(self._critic_drop_ids),
-                "verdicts": verdicts,
-            }
-            if reason:
-                record["reason"] = reason
-            tmp = day_dir / "shadow_t2.json.tmp"
-            tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, day_dir / "shadow_t2.json")
-        except OSError as exc:
-            logger.warning("[T2校验] 影子产物落盘失败（已忽略）: %s", exc)
-
-    async def _critic_verify_narrative(
-        self, events: List[CatalystEvent], source_news: List["NewsEvent"]
-    ) -> List[CatalystEvent]:
-        """T2: 批判者校验 — 对 LLM 叙事事件做反 Sycophancy 审查
-
-        影子模式（NARRATIVE_CRITIC_SHADOW=true）：只记录 drop 日志，不实际丢弃。
-        正式模式：drop 的事件从结果中移除。
-
-        D1/D2/D3/D4 结构守卫已在前置过滤，此方法是语义层补充。
-        """
-        from src.got.catalyst_config import NARRATIVE_CRITIC_SHADOW
-
-        self._critic_drop_ids = set()
-        if not events:
-            self._write_t2_shadow(events, [], executed=False, reason="no_events")
-            return events
-
-        # 构建原始新闻摘要（只取标题+情感）
-        source_summary = "\n".join(
-            f"- [{n.sentiment}] {n.title[:60]}"
-            for n in source_news[:20]
-        ) if source_news else "（无原始新闻素材）"
-
-        # 构建事件摘要
-        events_json = json.dumps(
-            [
-                {
-                    "event_id": e.event_id,
-                    "title": e.title[:80],
-                    "sector": e.sector,
-                    "direction": e.direction,
-                    "confidence": e.confidence,
-                    "source_news": (e.source_news or "")[:60],
-                }
-                for e in events[:20]  # 最多 20 个一批
-            ],
-            ensure_ascii=False,
-        )
-
-        prompt = self._CRITIC_PROMPT.format(
-            source_news_summary=source_summary,
-            events_json=events_json,
-        )
-
-        # R5: 串行 + 空响应重试（runtime 内统一重试/usage/trace）
-        content = await self._call_llm_async(
-            prompt,
-            system="你是批判性审查员，只输出 JSON。",
-            temperature=0.2,
-            max_tokens=2000,
-            task_id="catalyst.t2_critic",
-        )
-        try:
-            if not content:
-                logger.warning("[T2校验] LLM 返回空（已重试），降级保留全部事件")
-                self._write_t2_shadow(events, [], executed=False, reason="llm_empty")
-                return events
-
-            cleaned = content.strip()
-            if cleaned.startswith("```"):
-                lines = cleaned.split("\n")
-                cleaned = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:])
-            verdicts = json.loads(cleaned)
-
-            if not isinstance(verdicts, list):
-                logger.warning("[T2校验] LLM 输出非数组，降级保留全部")
-                self._write_t2_shadow(events, [], executed=False, reason="non_array")
-                return events
-
-            # 建立 event_id → verdict 映射
-            drop_ids: set = set()
-            self._critic_drop_ids = drop_ids
-            verdict_records: List[dict] = []
-            for v in verdicts:
-                if not isinstance(v, dict):
-                    continue
-                event_id = str(v.get("event_id", ""))
-                verdict = str(v.get("verdict", ""))
-                reason = str(v.get("reason", "未说明"))
-                checks = v.get("checks") if isinstance(v.get("checks"), dict) else {}
-                verdict_records.append({
-                    "event_id": event_id,
-                    "verdict": verdict,
-                    "reason": reason[:200],
-                    "checks": checks,
-                })
-                if verdict == "drop":
-                    drop_ids.add(event_id)
-                    failed = [k for k, val in checks.items() if val == "fail"]
-                    logger.info(
-                        "[T2校验%s] DROP %s: %s (失败项: %s)",
-                        "影子" if NARRATIVE_CRITIC_SHADOW else "",
-                        event_id[:16],
-                        reason[:40],
-                        ", ".join(failed) if failed else "未标注",
-                    )
-
-            self._write_t2_shadow(events, verdict_records, executed=True)
-
-            if NARRATIVE_CRITIC_SHADOW:
-                # 影子模式：只记日志，不实际丢弃
-                return events
-            else:
-                # 正式模式：移除被 drop 的事件
-                kept = [e for e in events if e.event_id not in drop_ids]
-                dropped = len(events) - len(kept)
-                if dropped > 0:
-                    logger.info("[T2校验] 批判者丢弃 %d/%d 个事件", dropped, len(events))
-                return kept
-
-        except Exception as exc:
-            logger.warning("[T2校验] LLM 调用失败，降级保留全部: %s", exc)
-            self._write_t2_shadow(
-                events, [], executed=False,
-                reason=f"exception:{type(exc).__name__}",
-            )
-            return events
 
     @staticmethod
     def _is_echo_event(title: str, source_news: Optional[str], direction: str) -> bool:
@@ -1512,14 +1324,12 @@ JSON 数组: [{{"event_id": "...", "verdict": "keep/drop", "reason": "一句话�
     def _save_events(self, events: List[CatalystEvent], target_date: date, bar_complete: bool = True) -> None:
         """UPSERT 事件到 catalyst_events 表
 
-        落库口径：T2 批判者判 DROP 的事件（含影子模式）一律不写盘、不注册 P6，
-        避免「影子校验只记日志不拦截」产生孤儿行（audit_20260922 Q6-C①）。
+        落库口径：给定事件全部写盘并注册 P6，不再做 T2 叙事批判过滤。
         """
         if not events:
             return
 
         from src.storage import DatabaseManager, CatalystEventRecord
-        from src.got.catalyst_config import NARRATIVE_CRITIC_SHADOW
 
         db = DatabaseManager()
 
@@ -1531,23 +1341,8 @@ JSON 数组: [{{"event_id": "...", "verdict": "keep/drop", "reason": "一句话�
                 return _trade_days_offset(anchor, CATALYST_DRIFT_TAIL_TRADE_DAYS)
             return anchor + timedelta(days=CATALYST_WINDOW_DAYS)
 
-        # Q6-C①：DROP 联动——无论影子与否，写盘集合都遵循批判者裁决
-        drop_ids = self._critic_drop_ids
-        if drop_ids:
-            persisted = [e for e in events if e.event_id not in drop_ids]
-            blocked = len(events) - len(persisted)
-            if blocked:
-                logger.info(
-                    "[CatalystCalendar] T2 DROP 落库拦截: %d/%d 个事件不写盘（影子=%s）",
-                    blocked, len(events), NARRATIVE_CRITIC_SHADOW,
-                )
-        else:
-            persisted = events
-        if not persisted:
-            return
-
         with db.get_session() as session:
-            for event in persisted:
+            for event in events:
                 # A2 证据档：按 source 静态映射（一期未接 LLM 逐事件 tier，global/narrative=reported）。
                 # 已知 source 一律按表赋值（否则 CatalystEvent 默认 reported 会掩盖 macro→confirmed）；
                 # 未知 source 保留事件自带值（二期 LLM 逐事件 tier 接入后生效）。
@@ -1613,13 +1408,13 @@ JSON 数组: [{{"event_id": "...", "verdict": "keep/drop", "reason": "一句话�
 
             session.commit()
 
-        logger.debug("[CatalystCalendar] 持久化 %d 事件", len(persisted))
+        logger.debug("[CatalystCalendar] 持久化 %d 事件", len(events))
 
-        # P6: 同步注册到兑现归档表（与落库同口径，DROP 事件不注册）
+        # P6: 同步注册到兑现归档表（与落库同口径）
         try:
             from src.got.catalyst_realization import CatalystRealizationTracker
             tracker = CatalystRealizationTracker()
-            for event in persisted:
+            for event in events:
                 tracker.register_event(event, source_type="forward", bar_complete=bar_complete)
         except Exception as exc:
             logger.warning("[CatalystCalendar] P6 注册失败（已降级）: %s", exc)

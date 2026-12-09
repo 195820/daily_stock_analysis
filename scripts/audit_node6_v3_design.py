@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+# HISTORICAL READ-ONLY (2026-12-09 Node 6 v2.0): 依赖已退役的 Node 6 v2/v3/A6/埋伏/K30 接口，仅保留供历史审计阅读，不可直接运行；现行核心见 src/got/node6/regime.py + v5_defensive.py。
 """Node 6 v3 预注册回测（Phase 3）：veto / a6 / n / compare。
 
 只读离线；口径见 `docs/got/archive/node2_node6/GOT_NODE6_V3_PREREGISTRATION_20261118.md`。

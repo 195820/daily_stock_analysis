@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# HISTORICAL READ-ONLY (2026-12-09 Node 6 v2.0): 依赖已退役的 Node 6 v2/v3/A6/埋伏/K30 接口，仅保留供历史审计阅读，不可直接运行；现行核心见 src/got/node6/regime.py + v5_defensive.py。
 """F1 埋伏道一致性校验（_build_ambush_lane_validation）— 归档离线回测。
 
 **回测范围声明**：只读归档消费者，零生产改动、零 LLM。产出口径：

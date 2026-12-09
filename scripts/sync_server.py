@@ -150,6 +150,9 @@ def remove_remote(files: list[str]) -> None:
 
 
 def main() -> int:
+    if os.getenv("DSA_DISABLE_ECS_SYNC", "").strip().lower() in {"1", "true", "yes", "on"}:
+        print("[sync][skip] DSA_DISABLE_ECS_SYNC=1，跳过 ECS 同步", file=sys.stderr)
+        return 0
     ap = argparse.ArgumentParser()
     ap.add_argument("--check", action="store_true", help="只打印待同步清单，不传输")
     ap.add_argument("--init", action="store_true", help="重置基准为当前 HEAD（不做传输）")

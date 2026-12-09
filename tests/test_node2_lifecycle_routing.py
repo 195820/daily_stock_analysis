@@ -3,7 +3,7 @@
 
 v1 的桶路由/`state` 分支已随 cutover 删除，本文件锁定 v2 契约：
 `_apply_lifecycle_state_machine` 的相位映射语义不变，出口改为 `derive_labels` 的
-`(risk, lane_hint, tier_hint)`，桶/分组/截断归 Node 6（`_build_groups_from_features`）。
+`(risk, lane_hint, tier_hint)`；分组/截断归新 Node 6 内核。
 """
 
 from __future__ import annotations
@@ -18,11 +18,9 @@ import pandas as pd
 from src.got.node2.routing import derive_labels
 from src.got.nodes.sector_analysis import SectorAnalysisNode
 from src.got.schemas import (
-    AmbushCandidate,
     DataQuality,
     LifecycleInfo,
     Node2Diagnostics,
-    SectorContext,
     SectorDetail,
 )
 from src.got.sector_lifecycle import (
@@ -297,57 +295,6 @@ class TestDiagnostics(TestCase):
         self.assertTrue(diagnostics.top_by_strength)
 
 
-class TestMainlineEntryConstraint(TestCase):
-    """主线入口位置约束（v2：Node 6 `_build_groups_from_features`）：贴高不进新主线。"""
-
-    @staticmethod
-    def _agg():
-        from src.got.nodes.aggregator import AggregatorNode
-
-        return AggregatorNode(use_mock=True)
-
-    def _board(self, code: str, name: str, close: float, high20: float,
-               lane: str = "mainline") -> SectorDetail:
-        return detail(code, name, strength=90.0, lane_hint=lane,
-                      indicators={"pos_close": close, "pos_high20": high20})
-
-    def test_at_high_excluded_pullback_kept(self):
-        high = self._board("880001", "贴高", 99.5, 100.0)      # dist = -0.5%
-        pull = self._board("880002", "回调", 94.0, 100.0)      # dist = -6.0%
-        with mock.patch.dict(os.environ, {"GOT_MAINLINE_ENTRY_MAX_DIST": "-0.02"}):
-            groups = self._agg()._build_groups_from_features([high, pull], attack_power=0.5)
-        names = [m.name for g in groups for m in g.members]
-        self.assertEqual(names, ["回调"])
-
-    def test_missing_position_fields_fail_open(self):
-        board = detail("880003", "缺字段", strength=90.0, indicators={})
-        with mock.patch.dict(os.environ, {"GOT_MAINLINE_ENTRY_MAX_DIST": "-0.02"}):
-            groups = self._agg()._build_groups_from_features([board], attack_power=0.5)
-        self.assertEqual(len(groups), 1)
-
-    def test_off_disables_constraint(self):
-        high = self._board("880004", "贴高", 99.9, 100.0)
-        with mock.patch.dict(os.environ, {"GOT_MAINLINE_ENTRY_MAX_DIST": "off"}):
-            groups = self._agg()._build_groups_from_features([high], attack_power=0.5)
-        self.assertEqual(len(groups), 1)
-
-    def test_all_at_high_yields_empty_mainline(self):
-        boards = [self._board(f"88001{i}", f"贴高{i}", 99.0, 100.0) for i in range(3)]
-        with mock.patch.dict(os.environ, {"GOT_MAINLINE_ENTRY_MAX_DIST": "-0.02"}):
-            groups = self._agg()._build_groups_from_features(boards, attack_power=0.5)
-        self.assertEqual(groups, [])
-
-    def test_launch_member_stays_observation_only(self):
-        """launch 自 2026-11-16 起降级观察：不进主线组（P1 未过 BH-FDR + 前向无正超额）。"""
-        launch_board = self._board("880020", "兜底", 94.0, 100.0, lane="launch")
-        ambush_board = detail("880021", "低位", strength=60.0, accumulation=0.6,
-                              lane_hint="ambush")
-        groups = self._agg()._build_groups_from_features(
-            [launch_board, ambush_board], attack_power=0.5,
-        )
-        self.assertEqual(groups, [])
-
-
 class TestUniversePercentile(TestCase):
     node = SectorAnalysisNode(use_mock=True)
 
@@ -419,59 +366,6 @@ class TestUniversePercentile(TestCase):
         self.assertNotIn("000001", codes)
 
 
-class TestSingleTimeWeight(TestCase):
-    """时间权重只在 Node 6 composite 计一次；Node 2/Node 7 不再另乘或另加减分。"""
-
-    def test_compute_sector_scores_is_pure_strength(self):
-        from src.got.nodes.aggregator import AggregatorNode
-
-        agg = AggregatorNode.__new__(AggregatorNode)
-        d = detail("880001", "加速", strength=70.0,
-                   lifecycle=LifecycleInfo(phase="acceleration", days_since_launch=5,
-                                           continuous_phase=PHASE_EXPANSION, time_weight=0.98))
-        score, *_ = agg._compute_sector_scores("加速", d)
-        self.assertAlmostEqual(score, 70.0, places=4)
-
-    def test_time_weight_applied_once_when_ranking_enabled(self):
-        from src.got.nodes.aggregator import AggregatorNode
-
-        d = detail("880001", "成熟", strength=80.0,
-                   lifecycle=LifecycleInfo(phase="mature", days_since_launch=15,
-                                           continuous_phase=PHASE_MATURE, time_weight=0.73))
-        row = ("成熟", 90.0, "neutral", "neutral", d, "mainline",
-               {"role": "mainline", "tier": "A", "quality": "strong", "mainline_days": 15}, {})
-        with mock.patch.dict(os.environ, {"GOT_NODE2_TIME_WEIGHT_RANKING": "1"}):
-            patched = AggregatorNode._apply_lifecycle_time_weight([row])
-        self.assertAlmostEqual(patched[0][1], 90.0 * 0.73, places=4)
-        self.assertEqual(patched[0][-1]["_lifecycle_time_weight"], 0.73)
-        agg = AggregatorNode.__new__(AggregatorNode)
-        base, *_ = agg._compute_sector_scores("成熟", d)
-        self.assertAlmostEqual(base, 80.0, places=4)
-        self.assertAlmostEqual(base * d.lifecycle.time_weight, 58.4, places=4)
-
-    def test_classify_orders_by_composite_only(self):
-        from src.got.nodes.aggregator import AggregatorNode
-
-        agg = AggregatorNode.__new__(AggregatorNode)
-        old = detail("880001", "老波", strength=90.0)
-        new = detail("880002", "新波", strength=85.0)
-        cands = [
-            ("老波", 90.0, "neutral", "neutral", old, "mainline"),
-            ("新波", 85.0, "neutral", "neutral", new, "mainline"),
-        ]
-        classification = agg._classify_all_sectors(list(cands), top_n=1)
-        self.assertEqual(classification.get("老波"), "actionable")
-        self.assertEqual(classification.get("新波"), "caution")
-
-    def test_missing_lifecycle_weight_is_one(self):
-        from src.got.nodes.aggregator import AggregatorNode
-
-        d = detail("880002", "中性", strength=60.0, lane_hint="neutral")
-        row = ("中性", 60.0, "neutral", "neutral", d, "mainline", {}, {})
-        patched = AggregatorNode._apply_lifecycle_time_weight([row])
-        self.assertAlmostEqual(patched[0][1], 60.0, places=4)
-
-
 class TestShortHistoryBreakSignals(TestCase):
     """<20 根 K 线时 MA20/20 日高不可算 → None，不误判破位。"""
 
@@ -520,27 +414,6 @@ class TestShortHistoryBreakSignals(TestCase):
             },
         )
         self.assertIsNone(evidence.trend_broken)
-
-
-class TestPoolDetailBackfill(TestCase):
-    def test_phase_lookup_backfills_synthetic_detail(self):
-        from src.got.nodes.aggregator import AggregatorNode
-
-        info = launch_info(score=0.7, age=3)
-        sector = SectorContext(
-            strength_lookup={"池外启动": 62.0},
-            phase_lookup={"池外启动": info.model_dump(mode="json")},
-        )
-        cand = AmbushCandidate(
-            sector_name="池外启动", sector_code="880999",
-            catalyst_score=0.0, category_tag="test", accumulation_detail="test",
-        )
-        resolved = AggregatorNode._resolve_pool_sector_detail(sector, cand)
-        self.assertIsNotNone(resolved)
-        self.assertIsNotNone(resolved.lifecycle)
-        self.assertEqual(resolved.lifecycle.continuous_phase, PHASE_LAUNCH)
-        self.assertEqual(resolved.lifecycle.days_since_launch, 3)
-        self.assertEqual(resolved.lane_hint, "ambush")
 
 
 if __name__ == "__main__":

@@ -3,14 +3,13 @@
 催化剂身份锚定（2026-10-21）：global_map 同一真实事件的多次新闻命中在 CATALYST_WINDOW_DAYS
 内只锚定一次，杜绝滚动重锚生成新 event_id 导致 P6 样本被重复行稀释（Tetlock 2011 stale news 实证）。
 
-七用例覆盖：身份复用 / anchor_count 递增 / 超窗重锚 / macro 评分入口排除 /
+六用例覆盖：身份复用 / anchor_count 递增 / 超窗重锚 /
 跨日 event_id 幂等 / store=None 禁用钩子 / 增量路径过期锚定不产新事件；
 另含 calibration 脚本纯函数回归（无 DB）。
 """
 
 import os
 import sys
-import types
 import unittest
 from datetime import date
 
@@ -157,32 +156,6 @@ class TestStaleIdentityReanchor(unittest.TestCase):
         self.assertEqual(len(store.upserts), 1)
         self.assertEqual(store.upserts[0][2], date(2026, 10, 21))  # catalyst_date
         self.assertEqual(store.rows[ikey]["anchor_count"], 1)
-
-
-class TestMacroExcludedFromGrouping(unittest.TestCase):
-    """用例 4：AggregatorNode._exclude_macro_regime_ref 按开关过滤 macro_rule"""
-
-    def test_macro_excluded_from_grouping(self):
-        from src.got.nodes.aggregator import AggregatorNode
-
-        macro = types.SimpleNamespace(source="macro_rule")
-        global_map = types.SimpleNamespace(source="global_map")
-        mixed = [macro, global_map]
-
-        # 开关 true → 过滤掉 macro_rule
-        with unittest.mock.patch(
-            "src.got.nodes.aggregator.CATALYST_MACRO_AS_REGIME_REF", True
-        ):
-            result = AggregatorNode._exclude_macro_regime_ref(mixed)
-        self.assertEqual(len(result), 1)
-        self.assertIs(result[0], global_map)
-
-        # 开关 false → 原样返回（同一 list 对象）
-        with unittest.mock.patch(
-            "src.got.nodes.aggregator.CATALYST_MACRO_AS_REGIME_REF", False
-        ):
-            result = AggregatorNode._exclude_macro_regime_ref(mixed)
-        self.assertIs(result, mixed)
 
 
 class TestEventIdStableAcrossDays(unittest.TestCase):

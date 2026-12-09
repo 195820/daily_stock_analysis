@@ -2,7 +2,7 @@
 """持仓模块三原则接线（H1/H2/H3）回归。
 
 覆盖：
-- H1 供数：HoldingsContext 构建、板块名解析、Node 3 资金流索引、Node 6 持仓专属情报
+- H1 供数：HoldingsContext 构建、板块名解析、Node 3 资金流索引
 - H2 裁决归位：`decision_plan.assess_holding` 分支表（含 sector_confirmed 守卫）
 - H3 历史回查：`lookup_decision_history` 三表 join + n<3 不出比率 + 催化剂双锚
 
@@ -25,7 +25,7 @@ from src.got.decision_plan import (
     build_verdict_shadow,
     lookup_decision_history,
 )
-from src.got.schemas import HoldingBrief, HoldingsContext, SectorContext, SectorDetail
+from src.got.schemas import HoldingBrief, HoldingsContext
 from src.storage import (
     AmbushPositionSnapshotRecord,
     CatalystEventRecord,
@@ -445,67 +445,6 @@ def test_build_holdings_flow_index_none_without_wishes():
     assert CapitalAnalysisNode._build_holdings_flow_index({}, HoldingsContext()) is None
 
 
-def _sector_detail(name: str, strength: float = 66.0, phase: str = "acceleration") -> SectorDetail:
-    from src.got.schemas import LifecycleInfo
-
-    return SectorDetail(
-        code="880999",
-        name=name,
-        lane_hint="neutral",
-        strength_score=strength,
-        lifecycle=LifecycleInfo(
-            phase=phase, days_since_launch=9,
-            continuous_phase="expansion", data_status="ok",
-        ),
-    )
-
-
-def test_build_holdings_intel_isolated_from_confirmed():
-    from src.got.schemas import SectorIntel
-    from src.got.nodes.aggregator import AggregatorNode
-
-    node = AggregatorNode(use_mock=True)
-    sector = SectorContext(
-        holdings_sectors=[_sector_detail("白酒"), _sector_detail("半导体")],
-        strength_lookup={"白酒": 66.0, "半导体": 66.0, "银行": 52.0},
-    )
-    confirmed = [SectorIntel(sector_name="半导体", sector_role="mainline", classification="actionable")]
-    holdings = HoldingsContext(sector_wishes=["白酒", "半导体", "银行"])
-
-    intel = node._build_holdings_intel(sector, confirmed, holdings)
-    names = {i.sector_name for i in intel}
-
-    # 已被 confirmed 覆盖的半导体不重复；白酒来自 holdings_sectors；银行只有强度
-    assert names == {"白酒", "银行"}
-    for item in intel:
-        assert item.sector_role == "holding"
-        assert item.classification == "watch"
-    by_name = {i.sector_name: i for i in intel}
-    assert by_name["白酒"].lifecycle.phase == "acceleration"
-    assert by_name["白酒"].phase == "expansion"
-    assert by_name["白酒"].lane_hint == "neutral"
-    assert by_name["银行"].lifecycle is None
-    assert by_name["银行"].confidence == 0.3
-
-
-def test_build_holdings_intel_reads_detail_from_features():
-    """持仓诉求板块在 Node 2 特征行里（未 confirmed）时，用真实 detail 带出车道。"""
-    from src.got.nodes.aggregator import AggregatorNode
-
-    node = AggregatorNode(use_mock=True)
-    amb = SectorDetail(
-        code="880777", name="埋伏道",
-        strength_score=52.0, lane_hint="ambush",
-    )
-    sector = SectorContext(features=[amb])
-    holdings = HoldingsContext(sector_wishes=["埋伏道"])
-
-    intel = node._build_holdings_intel(sector, [], holdings)
-    assert len(intel) == 1
-    assert intel[0].lane_hint == "ambush"
-    assert intel[0].phase is None
-
-
 def test_sector_intel_row_carries_lane_and_entry_role():
     from src.got.nodes.portfolio_decision import PortfolioDecisionNode
     from src.got.schemas import SectorIntel
@@ -541,13 +480,6 @@ def test_is_sector_confirmed_prefers_lane():
         {"classification": "actionable", "sector_role": "mainline"},
     )
     assert not PortfolioDecisionNode._is_sector_confirmed(None)
-
-
-def test_build_holdings_intel_without_wishes_returns_empty():
-    from src.got.nodes.aggregator import AggregatorNode
-
-    node = AggregatorNode(use_mock=True)
-    assert node._build_holdings_intel(SectorContext(), [], None) == []
 
 
 def test_sector_intel_map_uses_holdings_intel_but_confirmed_wins():

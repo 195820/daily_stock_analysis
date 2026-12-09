@@ -19,7 +19,10 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from src.got.catalyst_config import GOT_NODE4_PULL_LOOKBACK_DAYS
+from src.got.catalyst_config import (
+    GOT_NODE4_PULL_LOOKBACK_DAYS,
+    GOT_NODE4_PULL_MAX_BOARDS,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -52,9 +55,10 @@ def _board_code_of(state: Any, fallback: Any) -> str:
 
 
 def detect_capital_anomaly_boards(capital_ctx: Any, max_boards: int = 10) -> list[str]:
-    """挑出资金异动板块（相位 ≥ probing 或持仓资金告警命中）。
+    """挑出资金异动板块（相位 ≥ probing、Layer3 派发背离或持仓资金告警命中）。
 
     排序按相位强度降序（climax > confirming > probing），同强度保持输入顺序；
+    ``divergence_tag == "distributing"`` 的板块按 probing 级（1 分）参与排序；
     持仓告警板块若同时有相位读数则沿用相位强度，否则按 probing 级参与排序。
     """
     scores: dict[str, int] = {}
@@ -62,6 +66,14 @@ def detect_capital_anomaly_boards(capital_ctx: Any, max_boards: int = 10) -> lis
     if isinstance(states, dict):
         for key, state in states.items():
             score = _capital_phase_score(state)
+            if score <= 0:
+                # 相位静默但 Layer3 背离标记为派发（拉高派发）同样视作异动。
+                layer3 = _field(state, "layer3_netflow") or {}
+                divergence = str(
+                    _field(layer3, "divergence_tag") or ""
+                ).strip().lower()
+                if divergence == "distributing":
+                    score = 1
             if score <= 0:
                 continue
             code = _board_code_of(state, key)
@@ -87,8 +99,9 @@ def detect_capital_anomaly_boards(capital_ctx: Any, max_boards: int = 10) -> lis
 def _evidence_row(item: dict) -> dict:
     """台账行 → 证据行（``board_ledger_evidence`` 行形状）。"""
     confidence = float(item.get("confidence") or 0.5)
-    return {
-        "cluster_id": item.get("item_id"),
+    item_id = item.get("item_id")
+    row = {
+        "cluster_id": item_id,
         "title": item.get("title") or "",
         "direction": str(item.get("direction") or "neutral"),
         "impact": 1,
@@ -100,7 +113,17 @@ def _evidence_row(item: dict) -> dict:
         "summary": item.get("summary"),
         "event_kind": item.get("event_kind"),
         "mention_count": item.get("mention_count"),
+        "source": "ledger_pull",
     }
+    if item_id:
+        # 供 Step 5 证据闭包直接引用；已带前缀的 item_id 不重复加前缀。
+        evidence_id = str(item_id)
+        row["evidence_id"] = (
+            evidence_id
+            if evidence_id.startswith("ledger:")
+            else f"ledger:{evidence_id}"
+        )
+    return row
 
 
 def _set_meta(news_ctx: Any, payload: dict) -> None:
@@ -109,22 +132,92 @@ def _set_meta(news_ctx: Any, payload: dict) -> None:
         meta["pull"] = payload
 
 
+def _set_pull_pool_meta(news_ctx: Any, payload: dict) -> None:
+    meta = getattr(news_ctx, "node4_v2_meta", None)
+    if isinstance(meta, dict):
+        meta["pull_pool"] = payload
+
+
+def _resolve_max_boards(max_boards: int | None) -> int:
+    """未显式指定时使用配置上限（``GOT_NODE4_PULL_MAX_BOARDS``）。"""
+    value = GOT_NODE4_PULL_MAX_BOARDS if max_boards is None else max_boards
+    return max(0, int(value or 0))
+
+
+def _clean_board_codes(board_codes: Any, limit: int) -> list[str]:
+    """去空、去重、保序并截断到 ``limit``。"""
+    boards: list[str] = []
+    try:
+        if isinstance(board_codes, str):
+            board_codes = [board_codes]
+        for ref in board_codes or []:
+            code = str(ref or "").strip()
+            if not code or code in boards:
+                continue
+            boards.append(code)
+    except Exception as exc:  # noqa: BLE001 — 旁路供数，输入异常按空处理
+        logger.warning("[Node4/pull] 板块列表解析失败（fail-open）: %s", exc)
+        return []
+    return boards[:limit]
+
+
+def _merge_ledger_evidence(
+    news_ctx: Any, ledger: dict[str, Any], boards: list[str],
+) -> int:
+    """把台账行转换为证据行并合并进 ``board_ledger_evidence``（不覆盖其他板块）。"""
+    existing = getattr(news_ctx, "board_ledger_evidence", None)
+    merged: dict[str, list[dict]] = (
+        {code: list(rows or []) for code, rows in existing.items()}
+        if isinstance(existing, dict)
+        else {}
+    )
+    total = 0
+    for code in boards:
+        bucket = ledger.get(code) or {}
+        items = bucket.get("items") or []
+        rows = [_evidence_row(item) for item in items if isinstance(item, dict)]
+        if not rows:
+            continue
+        merged[code] = list(merged.get(code) or []) + rows
+        total += len(rows)
+    news_ctx.board_ledger_evidence = merged
+    return total
+
+
+def _pull_summary(boards: int, evidence_rows: int) -> dict:
+    ledger_empty = bool(boards) and evidence_rows == 0
+    return {
+        "boards": boards,
+        "evidence_rows": evidence_rows,
+        "status": "ok" if evidence_rows else "empty",
+        "ledger_empty": ledger_empty,
+    }
+
+
 def pull_for_capital_anomalies(
     news_ctx: Any,
     capital_ctx: Any,
     as_of: Any,
-    max_boards: int = 10,
+    max_boards: int | None = None,
 ) -> dict:
     """为资金异动板块回拉近 N 日台账证据，写入 ``news_ctx.board_ledger_evidence``。
 
+    Args:
+        max_boards: 最多回拉的板块数；``None`` 时取
+            :data:`src.got.catalyst_config.GOT_NODE4_PULL_MAX_BOARDS`。
+
     Returns:
-        ``{"boards": int, "evidence_rows": int, "status": "ok"|"empty"|"failed"}``
+        ``{"boards": int, "evidence_rows": int,
+        "status": "ok"|"empty"|"failed", "ledger_empty": bool}``
     """
     try:
-        boards = detect_capital_anomaly_boards(capital_ctx, max_boards=max_boards)
+        boards = detect_capital_anomaly_boards(
+            capital_ctx, max_boards=_resolve_max_boards(max_boards),
+        )
         if not boards:
-            _set_meta(news_ctx, {"boards": 0, "evidence_rows": 0, "status": "empty"})
-            return {"boards": 0, "evidence_rows": 0, "status": "empty"}
+            summary = _pull_summary(0, 0)
+            _set_meta(news_ctx, summary)
+            return summary
 
         from src.got.node4.ledger import pull_ledger_for_boards
 
@@ -132,29 +225,69 @@ def pull_for_capital_anomalies(
             boards, as_of, lookback_days=GOT_NODE4_PULL_LOOKBACK_DAYS,
         ) or {}
 
-        evidence: dict[str, list[dict]] = {}
-        total = 0
-        for code in boards:
-            bucket = ledger.get(code) or {}
-            items = bucket.get("items") or []
-            rows = [_evidence_row(item) for item in items if isinstance(item, dict)]
-            if not rows:
-                continue
-            evidence[code] = rows
-            total += len(rows)
-
-        news_ctx.board_ledger_evidence = evidence
-        summary = {
-            "boards": len(boards),
-            "evidence_rows": total,
-            "status": "ok" if total else "empty",
-        }
+        total = _merge_ledger_evidence(news_ctx, ledger, boards)
+        summary = _pull_summary(len(boards), total)
         _set_meta(news_ctx, summary)
         return summary
     except Exception as exc:  # noqa: BLE001 — 旁路供数，绝不阻断 GOT
         logger.warning("[Node4/pull] 资金异动板块台账回拉失败（fail-open）: %s", exc)
+        summary = {
+            "boards": 0,
+            "evidence_rows": 0,
+            "status": "failed",
+            "ledger_empty": False,
+        }
         try:
-            _set_meta(news_ctx, {"boards": 0, "evidence_rows": 0, "status": "failed"})
+            _set_meta(news_ctx, summary)
         except Exception:  # noqa: BLE001
             pass
-        return {"boards": 0, "evidence_rows": 0, "status": "failed"}
+        return summary
+
+
+def pull_for_boards(
+    news_ctx: Any,
+    board_codes: Any,
+    as_of: Any,
+    max_boards: int | None = None,
+) -> dict:
+    """按显式板块列表回拉台账证据（Node 4 v2.0 选股池/触发板块用）。
+
+    去重、保序并截断到 ``max_boards``（``None`` 时取配置上限），回拉行经
+    ``_evidence_row`` 转换后合并进 ``news_ctx.board_ledger_evidence``；摘要写入
+    ``news_ctx.node4_v2_meta["pull_pool"]``。台账 0 行是正常 ``empty``，不抛异常。
+
+    Returns:
+        ``{"boards": int, "evidence_rows": int,
+        "status": "ok"|"empty"|"failed", "ledger_empty": bool}``
+    """
+    try:
+        limit = _resolve_max_boards(max_boards)
+        boards = _clean_board_codes(board_codes, limit)
+        if not boards:
+            summary = _pull_summary(0, 0)
+            _set_pull_pool_meta(news_ctx, summary)
+            return summary
+
+        from src.got.node4.ledger import pull_ledger_for_boards
+
+        ledger = pull_ledger_for_boards(
+            boards, as_of, lookback_days=GOT_NODE4_PULL_LOOKBACK_DAYS,
+        ) or {}
+
+        total = _merge_ledger_evidence(news_ctx, ledger, boards)
+        summary = _pull_summary(len(boards), total)
+        _set_pull_pool_meta(news_ctx, summary)
+        return summary
+    except Exception as exc:  # noqa: BLE001 — 旁路供数，绝不阻断 GOT
+        logger.warning("[Node4/pull] 板块台账回拉失败（fail-open）: %s", exc)
+        summary = {
+            "boards": 0,
+            "evidence_rows": 0,
+            "status": "failed",
+            "ledger_empty": False,
+        }
+        try:
+            _set_pull_pool_meta(news_ctx, summary)
+        except Exception:  # noqa: BLE001
+            pass
+        return summary

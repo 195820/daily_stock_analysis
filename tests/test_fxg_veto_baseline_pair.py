@@ -176,9 +176,9 @@ class TestFxgBaselineIntegrationSmoke(unittest.IsolatedAsyncioTestCase):
     async def test_helper_drives_real_score_candidates(self):
         from src.got.nodes.portfolio_decision import PortfolioDecisionNode
         from src.got.orchestrator import GOTOrchestrator
-        from tests.test_family_topping_suppression import (
+        from tests.test_winrate_optimization import (
             _make_stock, _make_unified, _make_sector_ctx, _make_capital, _make_news,
-            _make_sentiment, _market_with_regime, _intel_fxg, _fs_full,
+            _make_sentiment, _intel,
         )
 
         stock = _make_stock(code="600000", name="浦发银行", sector_name="半导体")
@@ -186,8 +186,11 @@ class TestFxgBaselineIntegrationSmoke(unittest.IsolatedAsyncioTestCase):
         screener_mock._extract_got_universe.return_value = [{"code": stock.code}]
         screener_mock._filter_got_finalists.return_value = [stock]
 
-        intel = {"创新药": _intel_fxg(), "半导体": _intel_fxg(family="半导体")}
-        unified = _make_unified(family_suppression=[_fs_full(members=["创新药"])])
+        market = MagicMock()
+        market.model_dump.return_value = {}
+        market.market_state = MagicMock(regime="transition")
+        intel = {"创新药": _intel(), "半导体": _intel()}
+        unified = _make_unified()
         orch = GOTOrchestrator.__new__(GOTOrchestrator)
 
         old = os.getcwd()
@@ -202,7 +205,7 @@ class TestFxgBaselineIntegrationSmoke(unittest.IsolatedAsyncioTestCase):
             os.chdir(d)
             try:
                 await orch._maybe_capture_fxg_baseline(
-                    unified, _market_with_regime("transition"), _make_sector_ctx(),
+                    unified, market, _make_sector_ctx(),
                     _make_capital(), _make_news(), _make_sentiment(), date(2026, 10, 10))
                 p = Path("data/got_daily/20261010") / "fxg_baseline_scoring.json"
                 self.assertTrue(p.exists())

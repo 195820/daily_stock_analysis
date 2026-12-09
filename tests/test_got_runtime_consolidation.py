@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Consolidation behavior tests: shared relations, backfill, event identity."""
+"""Consolidation behavior tests: shared relations and event identity."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import json
 from datetime import date
 from types import SimpleNamespace
 
-from src.got.glue_relations import apply_glue_relations, relation_signal_map
+from src.got.glue_relations import apply_glue_relations
 from src.got.nodes.aggregator import AggregatorNode
 from src.got.nodes.news_analysis import NewsAnalysisNode
 from src.got.schemas import (
@@ -17,7 +17,6 @@ from src.got.schemas import (
     GlueRelation,
     NewsContext,
     SemanticGlueResult,
-    SentimentContext,
 )
 
 
@@ -55,45 +54,6 @@ def test_news_id_is_stable_and_rescue_independent():
     node._assign_stable_event_ids(events, as_of)
     assert events[0].event_id == node._generate_event_id("事件一", "cls", as_of)
     assert events[1].event_id == "keep"
-
-
-def test_validate_glue_superset_and_closure():
-    node = AggregatorNode(use_mock=True)
-    parsed = {
-        "evidence_ids": ["ev_a"],
-        "relations": [{
-            "event_id": "e1", "board_code": "TD_半导体", "strength": 0.8,
-            "direction": "negative", "propagation_path": ["设备"],
-            "confidence": 0.9, "evidence_ids": ["ev_a"],
-        }],
-        "strengths": [{
-            "board_code": "TD_半导体", "strength": 0.7, "confidence": 0.8,
-            "evidence": "资金流入", "evidence_ids": ["ev_a"],
-        }],
-        "families": [],
-        "concept_suggestions": [{"concept_name": "具身智能", "evidence": "两源", "mention_frequency": 2}],
-        "key_risks": ["海外需求下修"],
-        "hot_topics": ["具身智能"],
-        "narrative": "半导体强，风险在外需",
-        "cross_sector_risks": ["风格切换"],
-    }
-    result = node._validate_glue(parsed, _candidates(), allowed_evidence_ids={"ev_a"})
-    assert result.relations[0].direction == "negative"
-    assert result.relations[0].evidence_ids == ["ev_a"]
-    assert result.concept_suggestions[0]["concept_name"] == "具身智能"
-    assert result.key_risks == ["海外需求下修"]
-    assert result.cross_sector_risks == ["风格切换"]
-    assert result.hot_topics == ["具身智能"]
-    assert result.narrative
-
-    forged = dict(parsed)
-    forged["relations"] = [dict(parsed["relations"][0], evidence_ids=["ev_fake"])]
-    try:
-        node._validate_glue(forged, _candidates(), allowed_evidence_ids={"ev_a"})
-    except ValueError as exc:
-        assert "证据闭包" in str(exc)
-    else:  # pragma: no cover
-        raise AssertionError("伪造 evidence_id 必须失败")
 
 
 def test_apply_glue_relations_keeps_direction_and_unmapped():
@@ -159,24 +119,6 @@ def test_node4_analysis_has_no_concept_or_risk_llm(monkeypatch):
     asyncio.run(node._analyze_with_llm([{"title": "news", "snippet": "s"}]))
     assert calls == ["node4.title_shortlist", "node4.event_extraction"]
     assert not any("concept" in c or "risk" in c for c in calls)
-
-
-def test_backfill_semantic_aggregates():
-    node = AggregatorNode(use_mock=True)
-    news = NewsContext(overall_impact="positive", impact_score=0.3)
-    sentiment = SentimentContext(
-        overall_sentiment="neutral", sentiment_score=0.0, sentiment_stage="neutral",
-    )
-    glue = SemanticGlueResult(
-        concept_suggestions=[{"concept_name": "具身智能"}],
-        key_risks=["外需下修"],
-        hot_topics=["具身智能"],
-    )
-    node._backfill_semantic_aggregates(news, sentiment, glue)
-    assert news.concept_suggestions[0]["concept_name"] == "具身智能"
-    assert news.key_risks == ["外需下修"]
-    assert sentiment.hot_topics == ["具身智能"]
-    assert "具身智能" in news.reasoning
 
 
 def test_logical_narrative_dedupe_keeps_earliest():

@@ -5,8 +5,8 @@ Phase 2 单元测试：Node 6 Regime 状态机。
 覆盖：
 1. load_previous_regime_state 归档回读
 2. load_regime_state_history 历史序列
-3. _apply_regime_state_machine 4 种场景（持续/确认切换/待确认/冷启动）
-4. _compute_position_from_regime dwell 感知缩放
+3. apply_regime_state_machine 4 种场景（持续/确认切换/待确认/冷启动）
+4. jump penalty 模型（apply_regime_jump_model / jump_argmin）
 5. MarketRegime Schema 向后兼容
 """
 
@@ -97,7 +97,7 @@ class TestLoadRegimeStateHistory(unittest.TestCase):
 
 
 class TestApplyRegimeStateMachine(unittest.TestCase):
-    """测试 _apply_regime_state_machine 4 种场景。"""
+    """测试 apply_regime_state_machine 4 种场景。"""
 
     def _make_regime(self, regime="bull", **kwargs):
         from src.got.schemas import MarketRegime
@@ -109,7 +109,7 @@ class TestApplyRegimeStateMachine(unittest.TestCase):
 
     def test_continuation_dwell_increments(self):
         """raw == previous → dwell+1，清除 pending。"""
-        from src.got.nodes.aggregator import AggregatorNode
+        from src.got.node6 import regime as node6_regime
         regime = self._make_regime("bull")
         prev_state = {
             "regime": "bull",
@@ -118,18 +118,18 @@ class TestApplyRegimeStateMachine(unittest.TestCase):
             "transition_count": 1,
             "transition_pending": None,
         }
-        with patch("src.got.nodes.aggregator.load_previous_regime_state", return_value=prev_state), \
-             patch("src.got.nodes.aggregator.load_regime_state_history", return_value=[
+        with patch("src.got.node6.regime.load_previous_regime_state", return_value=prev_state), \
+             patch("src.got.node6.regime.load_regime_state_history", return_value=[
                  ("20260825", "transition"), ("20260826", "bull"), ("20260827", "bull")
              ]):
-            result = AggregatorNode._apply_regime_state_machine(regime)
+            result = node6_regime.apply_regime_state_machine(regime)
         self.assertEqual(result.regime, "bull")
         self.assertEqual(result.dwell_days, 4)
         self.assertIsNone(result.transition_pending)
 
     def test_confirmed_switch(self):
         """raw != previous 且 raw == transition_pending → 确认切换，dwell=1。"""
-        from src.got.nodes.aggregator import AggregatorNode
+        from src.got.node6 import regime as node6_regime
         regime = self._make_regime("bear")
         prev_state = {
             "regime": "bull",
@@ -138,11 +138,11 @@ class TestApplyRegimeStateMachine(unittest.TestCase):
             "transition_count": 1,
             "transition_pending": "bear",  # pending 与 raw 相同
         }
-        with patch("src.got.nodes.aggregator.load_previous_regime_state", return_value=prev_state), \
-             patch("src.got.nodes.aggregator.load_regime_state_history", return_value=[
+        with patch("src.got.node6.regime.load_previous_regime_state", return_value=prev_state), \
+             patch("src.got.node6.regime.load_regime_state_history", return_value=[
                  ("20260825", "transition"), ("20260826", "bull"), ("20260827", "bear")
              ]):
-            result = AggregatorNode._apply_regime_state_machine(regime)
+            result = node6_regime.apply_regime_state_machine(regime)
         self.assertEqual(result.regime, "bear")
         self.assertEqual(result.dwell_days, 1)
         self.assertIsNone(result.transition_pending)
@@ -155,7 +155,7 @@ class TestApplyRegimeStateMachine(unittest.TestCase):
 
     def test_pending_first_appearance(self):
         """raw != previous 且 raw != transition_pending → 保持 previous，设新 pending。"""
-        from src.got.nodes.aggregator import AggregatorNode
+        from src.got.node6 import regime as node6_regime
         regime = self._make_regime("bear")
         prev_state = {
             "regime": "bull",
@@ -164,11 +164,11 @@ class TestApplyRegimeStateMachine(unittest.TestCase):
             "transition_count": 1,
             "transition_pending": None,
         }
-        with patch("src.got.nodes.aggregator.load_previous_regime_state", return_value=prev_state), \
-             patch("src.got.nodes.aggregator.load_regime_state_history", return_value=[
+        with patch("src.got.node6.regime.load_previous_regime_state", return_value=prev_state), \
+             patch("src.got.node6.regime.load_regime_state_history", return_value=[
                  ("20260825", "transition"), ("20260826", "bull"), ("20260827", "bear")
              ]):
-            result = AggregatorNode._apply_regime_state_machine(regime)
+            result = node6_regime.apply_regime_state_machine(regime)
         # 保持 previous（bull），设新 pending（bear）
         self.assertEqual(result.regime, "bull")
         self.assertEqual(result.dwell_days, 4)  # dwell 继续+1
@@ -176,11 +176,11 @@ class TestApplyRegimeStateMachine(unittest.TestCase):
 
     def test_cold_start_no_archive(self):
         """冷启动：无归档 → current=raw, dwell=1。"""
-        from src.got.nodes.aggregator import AggregatorNode
+        from src.got.node6 import regime as node6_regime
         regime = self._make_regime("transition")
-        with patch("src.got.nodes.aggregator.load_previous_regime_state", return_value=None), \
-             patch("src.got.nodes.aggregator.load_regime_state_history", return_value=[]):
-            result = AggregatorNode._apply_regime_state_machine(regime)
+        with patch("src.got.node6.regime.load_previous_regime_state", return_value=None), \
+             patch("src.got.node6.regime.load_regime_state_history", return_value=[]):
+            result = node6_regime.apply_regime_state_machine(regime)
         self.assertEqual(result.regime, "transition")
         self.assertEqual(result.dwell_days, 1)
         self.assertIsNone(result.previous_regime)
@@ -188,7 +188,7 @@ class TestApplyRegimeStateMachine(unittest.TestCase):
 
     def test_transition_count_from_history(self):
         """transition_count 从 20 日历史中统计切换次数。"""
-        from src.got.nodes.aggregator import AggregatorNode
+        from src.got.node6 import regime as node6_regime
         regime = self._make_regime("bull")
         prev_state = {
             "regime": "bull",
@@ -205,9 +205,9 @@ class TestApplyRegimeStateMachine(unittest.TestCase):
             ("20260826", "transition"),
             ("20260827", "bull"),
         ]
-        with patch("src.got.nodes.aggregator.load_previous_regime_state", return_value=prev_state), \
-             patch("src.got.nodes.aggregator.load_regime_state_history", return_value=history):
-            result = AggregatorNode._apply_regime_state_machine(regime)
+        with patch("src.got.node6.regime.load_previous_regime_state", return_value=prev_state), \
+             patch("src.got.node6.regime.load_regime_state_history", return_value=history):
+            result = node6_regime.apply_regime_state_machine(regime)
         self.assertEqual(result.transition_count, 4)
 
 
@@ -232,7 +232,7 @@ class TestRegimeOscillationFix(unittest.TestCase):
 
     def _run_day(self, raw, prev_state, history=None, today=None):
         from datetime import date as _real_date, datetime as _real_dt
-        from src.got.nodes.aggregator import AggregatorNode
+        from src.got.node6 import regime as node6_regime
 
         if today is None:
             today = _real_date.today().strftime("%Y%m%d")
@@ -242,11 +242,11 @@ class TestRegimeOscillationFix(unittest.TestCase):
             def today():
                 return _real_dt.strptime(today, "%Y%m%d").date()
 
-        with patch("src.got.nodes.aggregator.load_previous_regime_state", return_value=prev_state), \
-             patch("src.got.nodes.aggregator.load_regime_state_history",
+        with patch("src.got.node6.regime.load_previous_regime_state", return_value=prev_state), \
+             patch("src.got.node6.regime.load_regime_state_history",
                    return_value=history if history is not None else []), \
-             patch("src.got.nodes.aggregator.date", _FixedDate):
-            return AggregatorNode._apply_regime_state_machine(self._make_regime(raw))
+             patch("src.got.node6.regime.date", _FixedDate):
+            return node6_regime.apply_regime_state_machine(self._make_regime(raw))
 
     def test_seed_from_output_diff(self):
         """迁移种子：旧输出 diff 法的切换日列表。"""
@@ -386,7 +386,7 @@ class TestRegimeJumpModel(unittest.TestCase):
 
     def _run_jump(self, raw, history, today=None, lam=None):
         from datetime import date as _real_date, datetime as _real_dt
-        from src.got.nodes.aggregator import AggregatorNode
+        from src.got.node6 import regime as node6_regime
         from src.got.schemas import MarketRegime as _MR
 
         if today is None:
@@ -403,10 +403,10 @@ class TestRegimeJumpModel(unittest.TestCase):
         regime = _MR(
             regime="transition", risk_budget=0.4, raw_regime_score=raw,
         )
-        with patch("src.got.persistence.load_regime_jump_history",
+        with patch("src.got.node6.regime.load_regime_jump_history",
                    return_value=history), \
-             patch("src.got.nodes.aggregator.date", _FixedDate):
-            return AggregatorNode._apply_regime_jump_model(regime)
+             patch("src.got.node6.regime.date", _FixedDate):
+            return node6_regime.apply_regime_jump_model(regime)
 
     @staticmethod
     def _row(day, raw, regime):
@@ -414,7 +414,7 @@ class TestRegimeJumpModel(unittest.TestCase):
 
     def test_argmin_tie_keeps_previous(self):
         """切换与保持代价相等 → 保持 s_{t-1}（不动点优先）。"""
-        from src.got.nodes.aggregator import AggregatorNode
+        from src.got.node6 import regime as node6_regime
         # raw=-0.05: stay transition=0.05; bear=0.25+λ → 任取 λ 使 0.25+λ==0.05 不可能，
         # 改造对称 tie：raw=0.3, prev=bull: stay=0.0? |0.3-0.3|=0 → bull 显然。
         # tie 构造：raw=0.25, prev=bull → stay |0.25-0.3|=0.05; transition 0.25+λ;
@@ -423,7 +423,7 @@ class TestRegimeJumpModel(unittest.TestCase):
         # raw=-0.3, prev=bull: stay=0.6, bear=0.0+0.25=0.25 → bear wins（非 tie）。
         # tie 唯一可达：stay==切换代价，如 raw=-0.05, prev=transition, λ=-0.2 非法 →
         # 实际 tie 面为测度零，此处验证主导序（严格 <）即可。
-        s, cost = AggregatorNode._jump_argmin(-0.36, "transition", 0.25)
+        s, cost = node6_regime.jump_argmin(-0.36, "transition", 0.25)
         self.assertEqual(s, "bear")       # 0.06+0.25=0.31 < 0.36
         self.assertEqual(cost, 0.36)
 
@@ -492,71 +492,6 @@ class TestRegimeJumpModel(unittest.TestCase):
         self.assertEqual(result.pinned_days, 0)
         self.assertIsNone(result.transition_pending)
         self.assertFalse(result.regime_switch_exempt)
-
-
-class TestComputePositionDwellAware(unittest.TestCase):
-    """测试 _compute_position_from_regime dwell 感知缩放。"""
-
-    def _make_regime(self, regime, dwell_days, transition_count=0, risk_budget=0.6):
-        from src.got.schemas import MarketRegime
-        return MarketRegime(
-            regime=regime,
-            risk_budget=risk_budget,
-            dwell_days=dwell_days,
-            transition_count=transition_count,
-        )
-
-    def _make_sector_intels(self, count=2, classification="actionable"):
-        from src.got.schemas import SectorIntel
-        return [
-            SectorIntel(
-                sector_name=f"板块{i}",
-                classification=classification,
-                confidence=0.7,
-                composite_score=60.0,
-            )
-            for i in range(count)
-        ]
-
-    def test_bull_fresh_lower_than_established(self):
-        """bull fresh (dwell<5) 比 established 仓位低。"""
-        from src.got.nodes.aggregator import AggregatorNode
-        # 使用较高的 risk_budget 避免被截断
-        regime_fresh = self._make_regime("bull", dwell_days=2, risk_budget=0.8)
-        regime_established = self._make_regime("bull", dwell_days=10, risk_budget=0.8)
-        sectors = self._make_sector_intels(3)
-
-        pos_fresh = AggregatorNode._compute_position_from_regime(regime_fresh, sectors)
-        pos_established = AggregatorNode._compute_position_from_regime(regime_established, sectors)
-
-        # fresh 应该比 established 低（0.9 vs 1.0 系数）
-        self.assertLess(pos_fresh, pos_established)
-
-    def test_bear_fresh_higher_than_established(self):
-        """bear fresh (dwell<5) 比 established 仓位高（初期不那么悲观）。"""
-        from src.got.nodes.aggregator import AggregatorNode
-        regime_fresh = self._make_regime("bear", dwell_days=2, risk_budget=0.8)
-        regime_established = self._make_regime("bear", dwell_days=10, risk_budget=0.8)
-        sectors = self._make_sector_intels(3)
-
-        pos_fresh = AggregatorNode._compute_position_from_regime(regime_fresh, sectors)
-        pos_established = AggregatorNode._compute_position_from_regime(regime_established, sectors)
-
-        self.assertGreater(pos_fresh, pos_established)
-
-    def test_transition_count_penalty(self):
-        """transition_count ≥ 5 → × 0.8 震荡惩罚。"""
-        from src.got.nodes.aggregator import AggregatorNode
-        # 使用较高的 risk_budget 和更多 sectors 避免被截断
-        regime_low = self._make_regime("bull", dwell_days=10, transition_count=3, risk_budget=0.8)
-        regime_high = self._make_regime("bull", dwell_days=10, transition_count=6, risk_budget=0.8)
-        sectors = self._make_sector_intels(5)  # 更多 sectors
-
-        pos_low = AggregatorNode._compute_position_from_regime(regime_low, sectors)
-        pos_high = AggregatorNode._compute_position_from_regime(regime_high, sectors)
-
-        # high 应该比 low 低（因为有 0.8 惩罚）
-        self.assertLess(pos_high, pos_low)
 
 
 class TestMarketRegimeBackwardCompat(unittest.TestCase):

@@ -438,25 +438,27 @@ class CapitalAnalysisNode:
         return mapping or None
 
     @staticmethod
-    def _resolve_leaf_industry_codes(universe: dict[str, dict]) -> list[str]:
+    def _resolve_leaf_industry_codes(
+        universe: dict[str, dict],
+        as_of: Any = None,
+    ) -> list[str]:
         """真·叶级行业 board_code（108）：TDX 元数据优先，缺失时退回 type 过滤。
 
         Node 2 的 314 词表里 ``type == "industry_t"`` 可能混入父级层级行，
         `migration_summary` 只能按叶级行业（`split_universe(...)["leaf_industry"]`）聚合。
         本地 TDX 文件不可用/结果为空时 fail-open 回退旧过滤（Node 3 不因元数据缺失中断）。
+        ``as_of`` 来自当日供数快照：PIT 优先，缺失回退 replay 元数据。
         """
         universe_codes = {str(code) for code in universe}
         try:
             from src.got.node2.sector_tiers import (
-                load_board_members_raw,
-                load_leaf_industry_codes,
+                load_tier_metadata,
                 split_universe,
             )
 
-            members = load_board_members_raw()
-            leaf_codes = load_leaf_industry_codes()
-            if members and leaf_codes:
-                split = split_universe(members, leaf_codes)
+            metadata = load_tier_metadata(as_of=as_of)
+            if metadata.members and metadata.leaf_codes:
+                split = split_universe(metadata.members, metadata.leaf_codes)
                 leaf = sorted(
                     str(code)
                     for code in (split.get("leaf_industry") or {})
@@ -545,7 +547,9 @@ class CapitalAnalysisNode:
                 market_amount_total=macro.get("amount_total"),
             )
             states = build_board_states(universe, layer1, layer2, layer3)
-            leaf_industry_codes = self._resolve_leaf_industry_codes(universe)
+            leaf_industry_codes = self._resolve_leaf_industry_codes(
+                universe, as_of=(supply or {}).get("as_of")
+            )
             migration = build_migration_summary(
                 universe, layer1, leaf_industry_codes=leaf_industry_codes or None,
             )

@@ -327,29 +327,6 @@ def test_price_filter_keeps_whole_batch_on_empty_response():
     assert stats["filter_status"] == "partial"
 
 
-def test_a6_prompt_board_news_block_is_switch_gated(monkeypatch):
-    from src.got.nodes.aggregator import AggregatorNode
-    from src.got.schemas import NewsContext, SectorDetail
-
-    monkeypatch.delenv("GOT_A6_BOARD_NEWS", raising=False)
-    news = NewsContext(
-        status="normal", overall_impact="neutral", impact_score=0.0,
-        board_news_evidence={"BK01": [{"cluster_id": "c1", "title": "半导体设备订单大增"}]},
-    )
-    candidate = (
-        "半导体",
-        SectorDetail(code="BK01", name="半导体", strength_score=70.0, lane_hint="mainline"),
-        {"role": "mainline"},
-    )
-    base_prompt = AggregatorNode._build_glue_prompt([candidate], news, None, None)
-    assert "半导体设备订单大增" not in base_prompt
-
-    monkeypatch.setenv("GOT_A6_BOARD_NEWS", "1")
-    prompt = AggregatorNode._build_glue_prompt([candidate], news, None, None)
-    assert "板块新闻证据" in prompt
-    assert "半导体设备订单大增" in prompt
-
-
 def test_attribution_prompt_numbers_titles_within_cluster():
     cluster = NewsCluster(
         cluster_id="c1",

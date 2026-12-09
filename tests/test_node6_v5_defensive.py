@@ -1,33 +1,44 @@
 # -*- coding: utf-8 -*-
-"""Node 6 v5-defensive 影子骨架：孔径/硬删除/唤醒/软降权/持仓旁路/去配额。
+"""Node 6 v5-defensive 唯一核心：小池 / 双态 / 持仓旁路 / Fail-Closed / 去配额。
 
-只覆盖 v5 自身机制；v2/v3 回归由既有 `test_node6_*` 负责。
+覆盖 `got_node_6_v2_0.md` §三 的主路径；不依赖 v2/v3 旧核心。
 """
 
 from __future__ import annotations
 
+import inspect
 import json
+import re
 from datetime import date
 from types import SimpleNamespace
 
 import pytest
 
+from src.got.node6 import policy as policy_mod
 from src.got.node6 import v5_defensive as v5
 from src.got.node6.evidence import BoardEvidence
 from src.got.node6.policy import (
     POLICY_VERSION_V5_DEFENSIVE,
     Node6V5Policy,
-    load_node6_policy,
     load_node6_v5_policy,
-    node6_shadow_enabled,
-    resolve_requested_core,
 )
 
 D0 = date(2026, 12, 4)
 
 
-def _feature(code: str, name: str, *, lane: str = "mainline", family: str | None = None,
-             strength: float = 50.0) -> SimpleNamespace:
+# ---------------------------------------------------------------------------
+# 合成供数
+# ---------------------------------------------------------------------------
+
+
+def _feature(
+    code: str,
+    name: str,
+    *,
+    lane: str = "mainline",
+    family: str | None = None,
+    strength: float = 50.0,
+) -> SimpleNamespace:
     return SimpleNamespace(
         code=code,
         name=name,
@@ -42,8 +53,15 @@ def _feature(code: str, name: str, *, lane: str = "mainline", family: str | None
     )
 
 
-def _stock(code: str, name: str, board_codes: list[str], *, veto_red: bool = False,
-           veto_score: float = 0.5, **extra) -> dict:
+def _stock(
+    code: str,
+    name: str,
+    board_codes: list[str],
+    *,
+    veto_red: bool = False,
+    veto_score: float = 0.5,
+    **extra,
+) -> dict:
     data = {
         "code": code,
         "name": name,
@@ -123,8 +141,13 @@ def _macro(*, ice_point: bool = False) -> dict:
     }
 
 
-def _supply(stocks: list[dict], sectors: list[dict], *, macro: dict | None = None,
-            meta: dict | None = None) -> SimpleNamespace:
+def _supply(
+    stocks: list[dict],
+    sectors: list[dict],
+    *,
+    macro: dict | None = None,
+    meta: dict | None = None,
+) -> SimpleNamespace:
     return SimpleNamespace(
         as_of=D0.isoformat(),
         stocks={stock["code"]: stock for stock in stocks},
@@ -134,15 +157,42 @@ def _supply(stocks: list[dict], sectors: list[dict], *, macro: dict | None = Non
     )
 
 
-def _news(events: list | None = None, board_evidence: dict | None = None) -> SimpleNamespace:
+def _news(
+    events: list | None = None,
+    *,
+    board_evidence: dict | None = None,
+    board_events: dict | None = None,
+    negative_alerts: list | None = None,
+    fermenting_clusters: list | None = None,
+    ledger_codes: list[str] | None = None,
+) -> SimpleNamespace:
+    ledger = {
+        code: [{
+            "item_id": f"{code}-id",
+            "title": f"{code} 台账",
+            "direction": "positive",
+            "confidence": 0.6,
+        }]
+        for code in (ledger_codes or [])
+    }
     return SimpleNamespace(
         catalyst_calendar=SimpleNamespace(events=list(events or [])),
         board_news_evidence=dict(board_evidence or {}),
+        board_events=dict(board_events or {}),
+        negative_alerts=list(negative_alerts or []),
+        fermenting_clusters=list(fermenting_clusters or []),
+        board_ledger_evidence=ledger,
     )
 
 
-def _event(sector: str, *, direction: str, confidence: float, impact: int = 2,
-           title: str = "事件") -> SimpleNamespace:
+def _calendar_event(
+    sector: str,
+    *,
+    direction: str,
+    confidence: float,
+    impact: int = 2,
+    title: str = "事件",
+) -> SimpleNamespace:
     return SimpleNamespace(
         sector=sector,
         affected_sectors=[],
@@ -154,8 +204,40 @@ def _event(sector: str, *, direction: str, confidence: float, impact: int = 2,
     )
 
 
+def _capital(
+    states: dict[str, dict] | None = None,
+    *,
+    alerts: list[dict] | None = None,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        board_capital_state=dict(states or {}),
+        holdings_capital_alerts=list(alerts or []),
+        migration_summary=None,
+        evidence=SimpleNamespace(sector_flow=None),
+    )
+
+
+def _state(code: str, phase: str, **extra) -> dict:
+    data = {
+        "board_code": code,
+        "board_name": "",
+        "capital_phase": phase,
+        "layer1_flow": {"amt_share_pct_60d": 0.5, "pv_confirm_tag": "confirm"},
+        "layer2_game": {},
+        "layer3_netflow": {"flow_ratio": 0.01, "divergence_tag": "neutral"},
+        "semantic_card": "",
+    }
+    data.update(extra)
+    return data
+
+
+# ---------------------------------------------------------------------------
+# 工具：固定证据分 / 合法 resonance 核验
+# ---------------------------------------------------------------------------
+
+
 def _patch_evidence(monkeypatch, scores: dict[str, float]) -> None:
-    """固定 evidence_score，隔离 v5 选择逻辑与 v3 证据原语。"""
+    """固定 evidence_score，隔离选择逻辑与证据原语。"""
 
     def fake(aperture, sector, capital, news, sentiment, glue, *, mode="R", as_of=None,
              identity=None, residual_by_code=None, policy=None):
@@ -182,384 +264,513 @@ def _patch_evidence(monkeypatch, scores: dict[str, float]) -> None:
     monkeypatch.setattr(v5, "build_evidence_package", fake)
 
 
-# ── 孔径：无 K30、无 lane 过滤 ───────────────────────────────────────────
+def _prompt_codes(prompt: str) -> list[str]:
+    codes = re.findall(r'"board_code"\s*:\s*"([^"]+)"', prompt)
+    if not codes:
+        codes = re.findall(r"\bB\d+\b", prompt)
+    out: list[str] = []
+    for code in codes:
+        if code not in out:
+            out.append(code)
+    return out
 
 
-def test_full_aperture_has_no_k30_or_lane_filter(monkeypatch):
-    features = [_feature(f"B{idx:03d}", f"板块{idx}", lane="neutral") for idx in range(35)]
-    sectors = [_sector(f"B{idx:03d}", f"板块{idx}") for idx in range(35)]
-    supply = _supply([_stock("S001", "股一", ["B000"])], sectors)
-    _patch_evidence(monkeypatch, {f"B{idx:03d}": 0.60 for idx in range(35)})
-
-    result = v5.build_v5_defensive(
-        supply=supply, features=features, as_of=D0,
-    )
-
-    assert result.meta["aperture_size"] == 35
-    assert result.meta["features_size"] == 35
-    assert result.meta["no_k_cutoff"] is True
-    assert result.meta["no_lane_filter"] is True
-    assert len(result.intels) == 35
-    assert result.meta["counts"]["actionable"] == 35
+def _verify_resonance(prompt: str) -> str:
+    """所有卡片返回 resonance，并附上合法台账证据 id。"""
+    verdicts = [
+        {
+            "board_code": code,
+            "label": "resonance_confirm",
+            "reason": "ok",
+            "evidence_id": f"ledger:{code}-id",
+            "evidence_ids": [f"ledger:{code}-id"],
+        }
+        for code in _prompt_codes(prompt)
+    ]
+    return json.dumps({"verdicts": verdicts}, ensure_ascii=False)
 
 
-# ── 硬删除：仅 veto_shell + 实质 negative catalyst ──────────────────────
+# ---------------------------------------------------------------------------
+# 契约：签名 / 单一核心
+# ---------------------------------------------------------------------------
 
 
-def test_supply_only_active_board_enters_full_aperture(monkeypatch):
-    """Node 2 特征未覆盖的 active_core 板块也必须进 v5 孔径（全量供数）。"""
-    features = [_feature("B1", "板块一")]
-    sectors = [_sector("B1", "板块一"), _sector("B2", "供数二", tier="active_core")]
-    supply = _supply([_stock("S001", "股一", ["B1"])], sectors)
+def test_signature_has_no_glue_and_exposes_sector_tiers():
+    params = inspect.signature(v5.build_v5_defensive).parameters
+    assert "glue" not in params
+    assert "sector_tiers" in params
+    assert "enforce_verify" in params
+    assert params["enforce_verify"].default is True
+
+
+def test_policy_is_v5_only():
+    policy = load_node6_v5_policy({"GOT_NODE6_CORE": "v2"})
+    assert policy.requested_core == POLICY_VERSION_V5_DEFENSIVE
+    assert policy.effective_core == POLICY_VERSION_V5_DEFENSIVE
+    assert policy.negative_min_confidence == pytest.approx(0.70)
+    snapshot = policy.snapshot()
+    json.dumps(snapshot, ensure_ascii=False)
+    assert snapshot["policy_version"] == POLICY_VERSION_V5_DEFENSIVE
+    assert not hasattr(policy_mod, "Node6V3Policy")
+    assert not hasattr(policy_mod, "resolve_veto_set")
+    assert not hasattr(policy_mod, "node6_shadow_enabled")
+
+
+# ---------------------------------------------------------------------------
+# Node 3 双态：engine_off vs silent_all
+# ---------------------------------------------------------------------------
+
+
+def test_engine_off_and_silent_all_are_distinguishable_and_keep_pool(monkeypatch):
+    features = [_feature("B1", "甲"), _feature("B2", "乙")]
+    sectors = [_sector("B1", "甲"), _sector("B2", "乙")]
+    supply = _supply([_stock("S1", "持仓", ["B1"])], sectors)
     _patch_evidence(monkeypatch, {"B1": 0.60, "B2": 0.60})
 
-    result = v5.build_v5_defensive(supply=supply, features=features, as_of=D0)
+    off = v5.build_v5_defensive(
+        supply=supply, features=features, as_of=D0, enforce_verify=False,
+    )
+    assert off.meta["capital_state_mode"] == "engine_off"
+    assert off.meta["aperture_size"] == 2
+    assert off.meta["counts"]["actionable"] == 2
+    assert off.meta["excluded"] == {}
 
-    assert result.meta["aperture_size"] == 2
-    assert result.meta["supply_only_size"] == 1
-    assert {intel.sector_code for intel in result.intels} == {"B1", "B2"}
+    silent = v5.build_v5_defensive(
+        supply=supply,
+        features=features,
+        capital=_capital({
+            "B1": _state("B1", "silent"),
+            "B2": _state("B2", "silent"),
+        }),
+        as_of=D0,
+        enforce_verify=False,
+    )
+    assert silent.meta["capital_state_mode"] == "silent_all"
+    assert silent.meta["aperture_size"] == 2
+    assert silent.meta["counts"]["actionable"] == 2
+    assert silent.meta["excluded"] == {}
 
 
-def test_veto_shell_is_hard_deleted(monkeypatch):
-    features = [_feature("B1", "活跃"), _feature("B2", "空壳"), _feature("B3", "活跃二")]
-    sectors = [
-        _sector("B1", "活跃"),
-        _sector("B2", "空壳", tier="veto_shell"),
-        _sector("B3", "活跃二"),
-    ]
-    supply = _supply([_stock("S001", "股一", ["B1"])], sectors)
-    _patch_evidence(monkeypatch, {"B1": 0.60, "B2": 0.90, "B3": 0.60})
-
-    result = v5.build_v5_defensive(supply=supply, features=features, as_of=D0)
-
-    codes = {intel.sector_code for intel in result.intels}
-    assert "B2" not in codes
-    assert result.meta["excluded"]["B2"] == "veto_shell"
-    assert result.meta["counts"]["exclude"] == 1
-
-
-def test_negative_catalyst_calendar_is_hard_deleted(monkeypatch):
-    features = [_feature("B1", "正常"), _feature("B2", "利空")]
-    sectors = [_sector("B1", "正常"), _sector("B2", "利空")]
-    supply = _supply([_stock("S001", "股一", ["B1"])], sectors)
-    _patch_evidence(monkeypatch, {"B1": 0.60, "B2": 0.90})
-    news = _news([_event("利空", direction="negative", confidence=0.80, title="监管处罚")])
+def test_non_314_supply_rows_are_outside_left_table(monkeypatch):
+    features = [_feature("B1", "甲")]
+    sectors = [_sector("B1", "甲"), _sector("X9", "风格板", tier="active_core")]
+    supply = _supply([_stock("S1", "持仓", ["B1"])], sectors)
+    _patch_evidence(monkeypatch, {"B1": 0.60, "X9": 0.90})
 
     result = v5.build_v5_defensive(
-        supply=supply, features=features, news=news, as_of=D0,
+        supply=supply,
+        features=features,
+        sector_tiers={"B1": "active_core"},
+        as_of=D0,
+        enforce_verify=False,
     )
 
-    assert "B2" not in {intel.sector_code for intel in result.intels}
-    assert result.meta["excluded"]["B2"].startswith("negative_catalyst")
+    assert "X9" not in {intel.sector_code for intel in result.intels}
+    assert result.meta["excluded"]["X9"] == "not_in_314_vocab"
 
 
-def test_negative_board_news_evidence_is_hard_deleted(monkeypatch):
-    features = [_feature("B1", "正常"), _feature("B2", "利空")]
-    sectors = [_sector("B1", "正常"), _sector("B2", "利空")]
-    supply = _supply([_stock("S001", "股一", ["B1"])], sectors)
-    _patch_evidence(monkeypatch, {"B1": 0.60, "B2": 0.90})
-    news = _news(board_evidence={
-        "B2": [{"direction": "negative", "confidence": 0.90, "title": "订单下修"}],
+# ---------------------------------------------------------------------------
+# active_core：相位驱动 + climax 软降级 + 缺失不硬杀
+# ---------------------------------------------------------------------------
+
+
+def test_active_core_phases(monkeypatch):
+    codes = [f"B{idx}" for idx in range(1, 7)]
+    names = ["试探", "确认", "静默", "衰竭", "高潮", "缺失"]
+    features = [_feature(code, name) for code, name in zip(codes, names)]
+    sectors = [_sector(code, name) for code, name in zip(codes, names)]
+    supply = _supply([_stock("S1", "持仓", ["B1"])], sectors)
+    _patch_evidence(monkeypatch, {code: 0.60 for code in codes})
+    capital = _capital({
+        "B1": _state("B1", "probing"),
+        "B2": _state("B2", "confirming"),
+        "B3": _state("B3", "silent"),
+        "B4": _state("B4", "fading"),
+        "B5": _state("B5", "climax"),
     })
 
     result = v5.build_v5_defensive(
-        supply=supply, features=features, news=news, as_of=D0,
+        supply=supply, features=features, capital=capital,
+        as_of=D0, enforce_verify=False,
     )
 
-    assert "B2" not in {intel.sector_code for intel in result.intels}
+    by_code = {intel.sector_code: intel for intel in result.intels}
+    assert {"B1", "B2", "B5", "B6"} <= set(by_code)
+    assert "B3" not in by_code and "B4" not in by_code
+    assert result.meta["excluded"]["B3"] == "capital_silent"
+    assert result.meta["excluded"]["B4"] == "capital_fading"
+    assert by_code["B5"].classification == "caution"
+    assert by_code["B5"].capital_phase == "climax"
+    assert "B6" in result.meta["capital_missing"]
+    assert by_code["B1"].classification == "actionable"
+    assert by_code["B2"].classification == "actionable"
 
 
-def test_composite_ma60_overheat_are_not_hard_deleted(monkeypatch):
-    """红线：低 composite / ma60 高位 / overheat 只允许软处理，不得硬删。"""
+# ---------------------------------------------------------------------------
+# dormant：confirming / 正向催化 / 发酵簇 解冻
+# ---------------------------------------------------------------------------
+
+
+def test_dormant_wake_paths(monkeypatch):
     features = [
-        _feature("B1", "低位", strength=20.0),
-        _feature("B2", "高位", strength=95.0),
+        _feature("B1", "活跃"),
+        _feature("B2", "冷门无醒"),
+        _feature("B3", "冷门确认"),
+        _feature("B4", "冷门催化"),
+        _feature("B5", "冷门发酵"),
     ]
-    features[1].indicators = {"ma60_bias": 0.45}
-    features[1].overheat_severity = 0.9
-    sectors = [_sector("B1", "低位"), _sector("B2", "高位")]
-    supply = _supply([_stock("S001", "股一", ["B1"])], sectors)
-    _patch_evidence(monkeypatch, {"B1": 0.10, "B2": 0.10})
+    sectors = [
+        _sector("B1", "活跃"),
+        _sector("B2", "冷门无醒", tier="dormant"),
+        _sector("B3", "冷门确认", tier="dormant"),
+        _sector("B4", "冷门催化", tier="dormant"),
+        _sector("B5", "冷门发酵", tier="dormant"),
+    ]
+    supply = _supply([_stock("S1", "持仓", ["B1"])], sectors)
+    _patch_evidence(monkeypatch, {code: 0.60 for code in ("B1", "B2", "B3", "B4", "B5")})
+    news = _news(
+        [_calendar_event("冷门催化", direction="positive", confidence=0.80, impact=2)],
+        fermenting_clusters=[{
+            "board_code": "B5",
+            "board_name": "冷门发酵",
+            "direction": "positive",
+            "mentions": 4,
+        }],
+    )
+    capital = _capital({
+        "B1": _state("B1", "probing"),
+        "B2": _state("B2", "silent"),
+        "B3": _state("B3", "confirming"),
+        "B4": _state("B4", "silent"),
+        "B5": _state("B5", "silent"),
+    })
 
-    result = v5.build_v5_defensive(supply=supply, features=features, as_of=D0)
+    result = v5.build_v5_defensive(
+        supply=supply, features=features, capital=capital, news=news,
+        as_of=D0, enforce_verify=False,
+    )
 
-    codes = {intel.sector_code for intel in result.intels}
-    assert codes == {"B1", "B2"}
-    assert result.meta["excluded"] == {}
+    by_code = {intel.sector_code: intel for intel in result.intels}
+    assert "B2" not in by_code
+    assert result.meta["excluded"]["B2"] == "dormant_no_wake"
+    assert {"B3", "B4", "B5"} <= set(by_code)
+    assert set(result.meta["woken_dormant"]) == {"B3", "B4", "B5"}
+    assert "dormant_woken:capital_confirming" in by_code["B3"].reasoning
+    assert "dormant_woken" in by_code["B4"].reasoning
+    assert "fermenting_cluster" in by_code["B5"].reasoning
+
+
+# ---------------------------------------------------------------------------
+# 持仓旁路：穿透 veto_shell，watch 告警照常产出
+# ---------------------------------------------------------------------------
+
+
+def test_holdings_veto_shell_watch_alert(monkeypatch):
+    sectors = [_sector("B9", "壳板块", tier="veto_shell")]
+    stocks = [_stock("S1", "持仓甲", ["B9"], veto_red=True, veto_score=0.91)]
+    supply = _supply(stocks, sectors)
+    _patch_evidence(monkeypatch, {"B9": 0.90})
+    holdings = [{
+        "symbol": "S1",
+        "name": "持仓甲",
+        "sector_name": "壳板块",
+        "board_codes": ["B9"],
+    }]
+
+    result = v5.build_v5_defensive(
+        supply=supply, features=[], holdings=holdings,
+        as_of=D0, enforce_verify=False,
+    )
+
+    assert result.meta["excluded"]["B9"] == "veto_shell"
+    intel = next(item for item in result.intels if item.sector_code == "B9")
+    assert intel.classification == "watch"
+    assert intel.sector_role == "holding"
+    alert = result.watch_alerts[0]
+    assert alert["code"] == "S1"
+    assert alert["level"] == "alert"
+    assert alert["stock_veto_alert"] is True
+    assert "stock_veto_red" in alert["reasons"]
+    assert "sector_veto_shell" in alert["reasons"]
+
+
+def test_holdings_reduce_on_capital_fading_and_alert_on_news(monkeypatch):
+    sectors = [_sector("B1", "甲")]
+    supply = _supply([_stock("S1", "持仓甲", ["B1"])], sectors)
+    _patch_evidence(monkeypatch, {"B1": 0.60})
+    capital = _capital(
+        {"B1": _state("B1", "fading")},
+        alerts=[{
+            "symbol": "S1",
+            "board_code": "B1",
+            "board_name": "甲",
+            "trigger": "leverage",
+            "severity": "high",
+            "detail": "两融异常",
+        }],
+    )
+    news = _news(negative_alerts=[{
+        "alert_scope": "holding_direct",
+        "stock_code": "S1",
+        "event_type": "reduce",
+        "alert_id": "n1",
+        "confidence": 0.9,
+    }])
+
+    result = v5.build_v5_defensive(
+        supply=supply, features=[_feature("B1", "甲")],
+        holdings=[{"symbol": "S1", "name": "持仓甲", "board_codes": ["B1"]}],
+        capital=capital, news=news,
+        as_of=D0, enforce_verify=False,
+    )
+
+    alert = result.watch_alerts[0]
+    assert alert["level"] == "alert"
+    assert alert["capital_alert"] is True
+    assert alert["news_alert"] is True
+    assert any(reason.startswith("capital_phase_fading") for reason in alert["reasons"])
+    assert any(reason.startswith("capital_alert:leverage") for reason in alert["reasons"])
+    assert any(reason.startswith("holding_negative:reduce") for reason in alert["reasons"])
+
+
+# ---------------------------------------------------------------------------
+# Fail-Closed：异常 / 省略判定
+# ---------------------------------------------------------------------------
+
+
+def _basic_actionable_supply(monkeypatch):
+    features = [_feature("B1", "甲"), _feature("B2", "乙")]
+    sectors = [_sector("B1", "甲"), _sector("B2", "乙")]
+    stocks = [_stock("S1", "持仓甲", ["B1"], veto_red=True)]
+    supply = _supply(stocks, sectors)
+    _patch_evidence(monkeypatch, {"B1": 0.80, "B2": 0.80})
+    news = _news(ledger_codes=["B1", "B2"])
+    holdings = [{"symbol": "S1", "name": "持仓甲", "board_codes": ["B1"]}]
+    return supply, features, news, holdings
+
+
+def test_verify_exception_is_fail_closed_but_watch_alerts_remain(monkeypatch):
+    supply, features, news, holdings = _basic_actionable_supply(monkeypatch)
+
+    def _boom(prompt: str) -> str:
+        raise RuntimeError("llm timeout")
+
+    result = v5.build_v5_defensive(
+        supply=supply, features=features, holdings=holdings, news=news,
+        as_of=D0, verify_fn=_boom, enforce_verify=True,
+    )
+
+    assert result.meta["verify"]["status"] == "failed"
+    assert result.meta["verify"]["llm_status"] == "failed"
+    assert result.meta["counts"]["actionable"] == 0
+    assert all(
+        intel.classification != "actionable"
+        for intel in result.intels
+        if intel.sector_code in {"B1", "B2"}
+    )
+    assert result.watch_alerts and result.watch_alerts[0]["level"] == "alert"
+
+
+def test_verify_missing_fn_is_fail_closed(monkeypatch):
+    supply, features, news, holdings = _basic_actionable_supply(monkeypatch)
+
+    result = v5.build_v5_defensive(
+        supply=supply, features=features, holdings=holdings, news=news,
+        as_of=D0, verify_fn=None, enforce_verify=True,
+    )
+
+    assert result.meta["verify"]["status"] == "failed"
     assert result.meta["counts"]["actionable"] == 0
 
 
-# ── 休眠：默认屏蔽，仅高置信实质正向催化唤醒 ───────────────────────────
+def test_omitted_verdict_is_not_actionable(monkeypatch):
+    supply, features, news, holdings = _basic_actionable_supply(monkeypatch)
 
-
-def test_dormant_excluded_without_wake(monkeypatch):
-    features = [_feature("B1", "活跃"), _feature("B2", "冷门")]
-    sectors = [_sector("B1", "活跃"), _sector("B2", "冷门", tier="dormant")]
-    supply = _supply([_stock("S001", "股一", ["B1"])], sectors)
-    _patch_evidence(monkeypatch, {"B1": 0.60, "B2": 0.90})
-
-    result = v5.build_v5_defensive(supply=supply, features=features, as_of=D0)
-
-    assert "B2" not in {intel.sector_code for intel in result.intels}
-    assert result.meta["excluded"]["B2"] == "dormant_no_wake"
-
-
-def test_dormant_woken_by_high_confidence_positive_event(monkeypatch):
-    features = [_feature("B1", "活跃"), _feature("B2", "冷门")]
-    sectors = [_sector("B1", "活跃"), _sector("B2", "冷门", tier="dormant")]
-    supply = _supply([_stock("S001", "股一", ["B1"])], sectors)
-    _patch_evidence(monkeypatch, {"B1": 0.60, "B2": 0.80})
-    news = _news([_event("冷门", direction="positive", confidence=0.80, impact=2)])
+    def _partial(prompt: str) -> str:
+        return json.dumps({
+            "verdicts": [{
+                "board_code": "B1",
+                "label": "resonance_confirm",
+                "reason": "ok",
+                "evidence_ids": ["ledger:B1-id"],
+            }],
+        }, ensure_ascii=False)
 
     result = v5.build_v5_defensive(
-        supply=supply, features=features, news=news, as_of=D0,
+        supply=supply, features=features, holdings=holdings, news=news,
+        as_of=D0, verify_fn=_partial, enforce_verify=True,
     )
 
-    intel = next(item for item in result.intels if item.sector_code == "B2")
-    assert intel.classification == "actionable"
-    assert "dormant_woken" in intel.reasoning
-    assert result.meta["woken_dormant"] == ["B2"]
+    by_code = {intel.sector_code: intel for intel in result.intels}
+    assert by_code["B1"].classification == "actionable"
+    assert by_code["B2"].classification == "caution"
+    assert by_code["B2"].verify_label is None
+    assert result.meta["counts"]["actionable"] == 1
 
 
-def test_dormant_not_woken_by_low_impact_or_low_confidence(monkeypatch):
-    features = [_feature("B1", "活跃"), _feature("B2", "冷门"), _feature("B3", "冷门二")]
-    sectors = [
-        _sector("B1", "活跃"),
-        _sector("B2", "冷门", tier="dormant"),
-        _sector("B3", "冷门二", tier="dormant"),
-    ]
-    supply = _supply([_stock("S001", "股一", ["B1"])], sectors)
-    _patch_evidence(monkeypatch, {"B1": 0.60, "B2": 0.80, "B3": 0.80})
-    news = _news([
-        _event("冷门", direction="positive", confidence=0.90, impact=1),
-        _event("冷门二", direction="positive", confidence=0.60, impact=3),
-    ])
+def test_pool_ledger_pull_feeds_evidence_closure(monkeypatch):
+    supply, features, news, holdings = _basic_actionable_supply(monkeypatch)
+    news.board_ledger_evidence = {}
+    calls: dict = {}
+
+    def _fake_pull(news_ctx, boards, as_of, max_boards=None):
+        calls["boards"] = list(boards)
+        news_ctx.board_ledger_evidence = {
+            "B1": [{
+                "item_id": "B1-id",
+                "title": "B1 潜伏台账",
+                "direction": "positive",
+                "confidence": 0.6,
+            }],
+        }
+        return {"boards": len(boards), "evidence_rows": 1, "status": "ok", "ledger_empty": False}
+
+    monkeypatch.setattr("src.got.node4.pull.pull_for_boards", _fake_pull)
 
     result = v5.build_v5_defensive(
-        supply=supply, features=features, news=news, as_of=D0,
+        supply=supply, features=features, holdings=holdings, news=news,
+        as_of=D0, verify_fn=_verify_resonance, enforce_verify=True,
+        pull_ledger=True,
     )
 
-    codes = {intel.sector_code for intel in result.intels}
-    assert "B2" not in codes and "B3" not in codes
+    assert calls["boards"] == ["B1", "B2"]
+    assert result.meta["ledger_pull"]["status"] == "ok"
+    by_code = {intel.sector_code: intel for intel in result.intels}
+    assert by_code["B1"].classification == "actionable"
+    assert "台账" in by_code["B1"].reasoning
 
 
-# ── 软降权：caution，不硬删 ──────────────────────────────────────────────
+def test_resonance_is_actionable_and_cards_are_filled(monkeypatch):
+    supply, features, news, holdings = _basic_actionable_supply(monkeypatch)
+
+    result = v5.build_v5_defensive(
+        supply=supply, features=features, holdings=holdings, news=news,
+        as_of=D0, verify_fn=_verify_resonance, enforce_verify=True,
+    )
+
+    actionable = [intel for intel in result.intels if intel.classification == "actionable"]
+    assert {intel.sector_code for intel in actionable} == {"B1", "B2"}
+    for intel in result.intels:
+        assert intel.tech_supply_card
+        assert intel.capital_game_card
+        assert intel.crowding_tag is not None
+    assert result.meta["verify"]["status"] == "ok"
+    assert result.meta["verify"]["llm_status"] == "ok"
+    assert "B1" in result.meta["event_timeline"]
 
 
-def test_soft_downgrade_is_caution_not_excluded(monkeypatch):
-    features = [_feature("B1", "正常"), _feature("B2", "派发")]
-    sectors = [
-        _sector("B1", "正常"),
-        _sector("B2", "派发", soft_downgrade=True),
-    ]
-    supply = _supply([_stock("S001", "股一", ["B1"])], sectors)
-    _patch_evidence(monkeypatch, {"B1": 0.60, "B2": 0.95})
-
-    result = v5.build_v5_defensive(supply=supply, features=features, as_of=D0)
-
-    intel = next(item for item in result.intels if item.sector_code == "B2")
-    assert intel.classification == "caution"
-    assert "soft_downgrade" in intel.reasoning
-    assert "B2" in result.meta["soft_downgrade"]
+# ---------------------------------------------------------------------------
+# 家族上限 / leader_spillover 0.70 消费侧过滤
+# ---------------------------------------------------------------------------
 
 
-# ── 去配额：family_cap=2，无 top_n / coverage floor ─────────────────────
-
-
-def test_family_cap_two_applies_to_actionable(monkeypatch):
-    features = [
-        _feature("B1", "甲一", family="家族甲"),
-        _feature("B2", "甲二", family="家族甲"),
-        _feature("B3", "甲三", family="家族甲"),
-        _feature("B4", "甲四", family="家族甲"),
-    ]
-    sectors = [_sector(f"B{idx}", f"甲{idx}") for idx in range(1, 5)]
-    supply = _supply([_stock("S001", "股一", ["B1"])], sectors)
+def test_family_cap_two(monkeypatch):
+    codes = ["B1", "B2", "B3", "B4"]
+    features = [_feature(code, f"甲{code}", family="家族甲") for code in codes]
+    sectors = [_sector(code, f"甲{code}") for code in codes]
+    supply = _supply([_stock("S1", "持仓", ["B1"])], sectors)
     _patch_evidence(monkeypatch, {"B1": 0.90, "B2": 0.80, "B3": 0.70, "B4": 0.60})
 
-    result = v5.build_v5_defensive(supply=supply, features=features, as_of=D0)
+    result = v5.build_v5_defensive(
+        supply=supply, features=features, as_of=D0, enforce_verify=False,
+    )
 
     actionable = [intel.sector_code for intel in result.intels
                   if intel.classification == "actionable"]
     assert actionable == ["B1", "B2"]
     assert result.meta["family_cap"] == 2
     assert result.meta["family_cap_trimmed"] == 2
-    assert result.meta["counts"]["actionable"] == 2
 
 
-def test_zero_actionable_allowed(monkeypatch):
-    features = [_feature("B1", "弱一"), _feature("B2", "弱二")]
-    sectors = [_sector("B1", "弱一"), _sector("B2", "弱二")]
-    supply = _supply([_stock("S001", "股一", ["B1"])], sectors)
-    _patch_evidence(monkeypatch, {"B1": 0.20, "B2": 0.10})
-
-    result = v5.build_v5_defensive(supply=supply, features=features, as_of=D0)
-
-    assert result.meta["counts"]["actionable"] == 0
-    assert all(intel.classification == "caution" for intel in result.intels)
-
-
-# ── 冰点：抬门槛，允许 0 actionable ─────────────────────────────────────
-
-
-def test_ice_point_raises_evidence_floor(monkeypatch):
-    features = [_feature("B1", "六毛"), _feature("B2", "八毛")]
-    sectors = [_sector("B1", "六毛"), _sector("B2", "八毛")]
-    supply = _supply([_stock("S001", "股一", ["B1"])], sectors, macro=_macro(ice_point=True))
-    _patch_evidence(monkeypatch, {"B1": 0.60, "B2": 0.80})
-
-    result = v5.build_v5_defensive(supply=supply, features=features, as_of=D0)
-
-    assert result.meta["ice_point"] is True
-    assert result.meta["evidence_floor"] == pytest.approx(0.70)
-    actionable = [intel.sector_code for intel in result.intels
-                  if intel.classification == "actionable"]
-    assert actionable == ["B2"]
-
-
-# ── 持仓旁路：穿透 dormant，字段契约固定 ────────────────────────────────
-
-
-def test_holdings_alert_bypass_dormant(monkeypatch):
-    features = [_feature("B1", "活跃"), _feature("B2", "冷门")]
-    sectors = [_sector("B1", "活跃"), _sector("B2", "冷门", tier="dormant")]
-    stocks = [
-        _stock("S001", "持仓甲", ["B2"], veto_red=True, veto_score=0.91),
-        _stock("S002", "持仓乙", ["B1"]),
-    ]
-    supply = _supply(stocks, sectors)
-    _patch_evidence(monkeypatch, {"B1": 0.60, "B2": 0.60})
-    holdings = [
-        {"code": "S001", "name": "持仓甲"},
-        {"code": "S002", "name": "持仓乙"},
-    ]
-
-    result = v5.build_v5_defensive(
-        supply=supply, features=features, holdings=holdings, as_of=D0,
-    )
-
-    by_code = {alert["code"]: alert for alert in result.watch_alerts}
-    assert set(by_code) == {"S001", "S002"}
-    assert set(by_code["S001"]) == {
-        "code", "name", "level", "stock_veto_alert",
-        "sector_dist_alert", "reasons", "sector_name",
-    }
-    assert by_code["S001"]["level"] == "alert"
-    assert by_code["S001"]["stock_veto_alert"] is True
-    assert by_code["S001"]["sector_name"] == "冷门"
-    assert by_code["S002"]["level"] == "hold"
-    # 持仓板块 B2 休眠被硬屏蔽，但持仓告警仍存在。
-    assert "B2" not in {intel.sector_code for intel in result.intels}
-
-
-def test_holdings_alert_reduce_on_distribution_risk(monkeypatch):
-    features = [_feature("B1", "活跃")]
-    sectors = [_sector("B1", "活跃", distribution_risk_weighted=0.50)]
-    stocks = [_stock("S001", "持仓甲", ["B1"])]
-    supply = _supply(stocks, sectors)
+def test_leader_spillover_threshold(monkeypatch):
+    features = [_feature("B1", "甲")]
+    sectors = [_sector("B1", "甲")]
+    supply = _supply([_stock("S1", "持仓", ["B1"])], sectors)
     _patch_evidence(monkeypatch, {"B1": 0.60})
+    capital = _capital({"B1": _state("B1", "probing")})
 
-    result = v5.build_v5_defensive(
-        supply=supply, features=features,
-        holdings=[{"code": "S001", "name": "持仓甲"}], as_of=D0,
+    below = v5.build_v5_defensive(
+        supply=supply,
+        features=features,
+        capital=capital,
+        news=_news(negative_alerts=[{
+            "alert_scope": "leader_spillover",
+            "board_code": "B1",
+            "board_codes": ["B1"],
+            "board_name": "甲",
+            "event_type": "regulatory",
+            "alert_id": "a1",
+            "confidence": 0.69,
+        }]),
+        as_of=D0,
+        enforce_verify=False,
     )
+    assert "B1" in {intel.sector_code for intel in below.intels}
 
-    alert = result.watch_alerts[0]
-    assert alert["level"] == "reduce"
-    assert alert["sector_dist_alert"] is True
+    at_threshold = v5.build_v5_defensive(
+        supply=supply,
+        features=features,
+        capital=capital,
+        news=_news(negative_alerts=[{
+            "alert_scope": "leader_spillover",
+            "board_code": "B1",
+            "board_codes": ["B1"],
+            "board_name": "甲",
+            "event_type": "regulatory",
+            "alert_id": "a2",
+            "confidence": 0.70,
+        }]),
+        as_of=D0,
+        enforce_verify=False,
+    )
+    assert "B1" not in {intel.sector_code for intel in at_threshold.intels}
+    assert at_threshold.meta["excluded"]["B1"].startswith("negative_catalyst")
 
 
-# ── 缺失供数：安全降级 ──────────────────────────────────────────────────
+# ---------------------------------------------------------------------------
+# 归档：无 shadow 命名
+# ---------------------------------------------------------------------------
 
 
-def test_missing_supply_is_safe():
+def test_artifact_name_and_summary_have_no_shadow(tmp_path):
+    payload = {
+        "as_of": D0.isoformat(),
+        "meta": {
+            "nan": float("nan"),
+            "inf": float("inf"),
+            "capital_state_mode": "active",
+            "counts": {"actionable": 0},
+            "verify": {"status": "failed", "llm_status": "failed"},
+        },
+        "watch_alerts": [],
+        "actionable": [],
+        "intels": [],
+    }
+    path = v5.write_defensive_artifact(D0, payload, base_dir=tmp_path)
+
+    assert path == tmp_path / "20261204" / v5.DEFENSIVE_ARTIFACT_NAME
+    assert "shadow" not in v5.DEFENSIVE_ARTIFACT_NAME
+    loaded = json.loads(path.read_text(encoding="utf-8"))
+    assert loaded["meta"]["nan"] is None
+    assert loaded["meta"]["inf"] is None
+    lines = v5.render_defensive_summary(loaded)
+    assert lines and "v5-defensive" in lines[0]
+    assert not any("shadow" in line.lower() for line in lines)
+    assert not hasattr(v5, "SHADOW_ARTIFACT_NAME")
+    assert not hasattr(v5, "build_shadow_payload")
+    assert not hasattr(v5, "write_shadow_artifact")
+    assert not hasattr(v5, "render_shadow_summary")
+
+
+def test_missing_supply_still_emits_watch_alerts():
     result = v5.build_v5_defensive(
         supply=None,
         features=[_feature("B1", "任意")],
-        holdings=[{"code": "S001", "name": "持仓甲"}],
+        holdings=[{"symbol": "S1", "name": "持仓甲", "board_codes": ["B1"]}],
         as_of=D0,
     )
 
     assert result.meta["status"] == "missing_supply"
     assert result.intels == []
-    assert result.watch_alerts == []
+    assert result.watch_alerts and result.watch_alerts[0]["reasons"] == ["supply_missing"]
     assert result.position_limit == pytest.approx(0.5)
-    assert result.meta["holdings_unchecked"] == 1
-
-
-# ── policy 开关：v5 请求 + 影子默认降级 v2；v3 行为不变 ─────────────────
-
-
-def test_policy_v5_requests_shadow_v2_by_default():
-    policy = load_node6_policy({"GOT_NODE6_CORE": "v5_defensive"})
-    assert policy.requested_core == POLICY_VERSION_V5_DEFENSIVE
-    assert policy.effective_core == "v2"
-    assert node6_shadow_enabled({}) is True
-    assert resolve_requested_core({"GOT_NODE6_CORE": "v5_defensive"}) == POLICY_VERSION_V5_DEFENSIVE
-
-
-def test_policy_v5_can_disable_shadow():
-    policy = load_node6_policy({
-        "GOT_NODE6_CORE": "v5_defensive",
-        "GOT_NODE6_SHADOW": "0",
-    })
-    assert policy.effective_core == POLICY_VERSION_V5_DEFENSIVE
-    assert node6_shadow_enabled({"GOT_NODE6_SHADOW": "0"}) is False
-
-
-def test_policy_v3_pending_veto_pack_unchanged():
-    with pytest.raises(ValueError, match="veto_pack"):
-        load_node6_policy({"GOT_NODE6_CORE": "v3"})
-
-
-def test_v5_policy_snapshot_json_safe():
-    policy = load_node6_v5_policy({"GOT_NODE6_CORE": "v5_defensive"})
-    snapshot = policy.snapshot()
-    json.dumps(snapshot, ensure_ascii=False)
-    assert snapshot["policy_version"] == POLICY_VERSION_V5_DEFENSIVE
-    assert snapshot["family_cap"] == 2
-    assert snapshot["evidence_coverage_floor"] == 0.0
-    assert Node6V5Policy().wake_min_impact == 2
-
-
-# ── 归档：JSON-safe + 原子写 + 中文摘要 ─────────────────────────────────
-
-
-def test_shadow_artifact_is_json_safe_and_atomic(tmp_path):
-    payload = {
-        "as_of": D0.isoformat(),
-        "meta": {"nan": float("nan"), "inf": float("inf"), "counts": {"actionable": 0}},
-        "watch_alerts": [],
-        "actionable": [],
-        "intels": [],
-    }
-    path = v5.write_shadow_artifact(D0, payload, base_dir=tmp_path)
-
-    assert path == tmp_path / "20261204" / v5.SHADOW_ARTIFACT_NAME
-    loaded = json.loads(path.read_text(encoding="utf-8"))
-    assert loaded["meta"]["nan"] is None
-    assert loaded["meta"]["inf"] is None
-    assert list((tmp_path / "20261204").glob("*.tmp")) == []
-    lines = v5.render_shadow_summary(loaded)
-    assert lines and "v5-defensive" in lines[0]
-
-
-# ── 真实证据原语接线 smoke（不 patch）──────────────────────────────────
-
-
-def test_real_evidence_package_smoke(monkeypatch):
-    features = [_feature("B1", "板块一"), _feature("B2", "板块二")]
-    sectors = [_sector("B1", "板块一"), _sector("B2", "板块二")]
-    supply = _supply([_stock("S001", "股一", ["B1"])], sectors)
-    capital = SimpleNamespace(evidence=SimpleNamespace(
-        sector_flow={"sector_flow_all_3d": {"板块一": 2.0, "板块二": 1.0}},
-    ))
-    news = _news()
-
-    result = v5.build_v5_defensive(
-        supply=supply, features=features, capital=capital, news=news, as_of=D0,
-    )
-
-    assert len(result.intels) == 2
-    assert result.intels[0].sector_code == "B1"
-    assert result.intels[0].classification == "actionable"

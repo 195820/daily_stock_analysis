@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
+from src.got.node2 import sector_tiers as tier_mod
 from src.got.node2.engine import SectorAnalysisNode
 from src.got.schemas import SectorDetail
 from src.got.node2.sector_tiers import (
@@ -19,6 +21,8 @@ from src.got.node2.sector_tiers import (
     concept_k_map,
     load_board_members_raw,
     load_leaf_industry_codes,
+    load_tier_metadata,
+    pit_tier_paths,
     split_universe,
 )
 
@@ -240,3 +244,113 @@ def test_engine_applies_tier_scheme_and_marks_unclassified(monkeypatch, tmp_path
     assert node._apply_sector_tier_scheme(
         details, SimpleNamespace(sectors=_sectors(), stocks=_stocks())
     ) is None
+
+
+def _write_tier_fixture(
+    base: Path,
+    board_code: str,
+    industry_key: str,
+) -> tuple[Path, Path]:
+    """写最小 PIT/replay 元数据夹具：一个叶级行业板块 + 一个行业键。"""
+    base.mkdir(parents=True, exist_ok=True)
+    members = base / "tdx_board_constituents.json"
+    members.write_text(
+        json.dumps(
+            {
+                "boards": {
+                    board_code: {
+                        "name": f"板块 {board_code}",
+                        "type": "industry_t",
+                        "codes": ["1"],
+                        "join": {"key": industry_key},
+                    }
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    tdxhy = base / "tdxhy.cfg"
+    tdxhy.write_text(f"1|0|{industry_key}|叶级\n", encoding="utf-8")
+    return members, tdxhy
+
+
+def test_pit_preferred_when_both_files_exist(tmp_path) -> None:
+    pit_root = tmp_path / "pit"
+    _write_tier_fixture(pit_root / "2026-12-07", "990001", "T9001")
+    expected = pit_tier_paths("2026-12-07", pit_root=pit_root)
+    assert expected == (
+        pit_root / "2026-12-07" / "tdx_board_constituents.json",
+        pit_root / "2026-12-07" / "tdxhy.cfg",
+    )
+
+    meta = load_tier_metadata("2026-12-07", pit_root=pit_root)
+    assert meta.source == "pit:2026-12-07"
+    assert meta.as_of == "2026-12-07"
+    assert set(meta.members) == {"990001"}
+    assert meta.leaf_codes == {"T9001"}
+
+
+def test_missing_pit_falls_back_to_replay_and_tags_date(
+    tmp_path, monkeypatch
+) -> None:
+    empty_pit = tmp_path / "empty-pit"
+    fallback_members, fallback_tdxhy = _write_tier_fixture(
+        tmp_path / "replay", "880001", "T0001"
+    )
+    monkeypatch.setattr(tier_mod, "DEFAULT_BOARD_MEMBERS", fallback_members)
+    monkeypatch.setattr(tier_mod, "DEFAULT_TDXHY", fallback_tdxhy)
+    monkeypatch.setattr(tier_mod, "DEFAULT_PIT_ROOT", empty_pit)
+
+    meta = load_tier_metadata("20261207", pit_root=empty_pit)
+    assert meta.source == "replay_fallback:2026-12-07"
+    assert meta.as_of == "2026-12-07"
+    assert set(meta.members) == {"880001"}
+    assert meta.leaf_codes == {"T0001"}
+
+    # 单入口经 load_* 的 as_of 关键字走同一裁决，且缺文件不抛异常。
+    assert set(load_board_members_raw(as_of="2026-12-07")) == {"880001"}
+    assert load_leaf_industry_codes(as_of="2026-12-07") == {"T0001"}
+    assert load_tier_metadata(as_of=None, pit_root=empty_pit).source == "replay"
+
+
+def test_explicit_paths_win_over_pit(tmp_path) -> None:
+    pit_root = tmp_path / "pit"
+    _write_tier_fixture(pit_root / "2026-12-07", "990001", "T9001")
+    explicit_members, explicit_tdxhy = _write_tier_fixture(
+        tmp_path / "explicit", "880002", "T0002"
+    )
+
+    meta = load_tier_metadata(
+        "2026-12-07",
+        members_path=explicit_members,
+        tdxhy_path=explicit_tdxhy,
+        pit_root=pit_root,
+    )
+    assert meta.source == "explicit"
+    assert meta.as_of == "2026-12-07"
+    assert set(meta.members) == {"880002"}
+    assert meta.leaf_codes == {"T0002"}
+
+    missing = load_tier_metadata(
+        "2026-12-07",
+        members_path=tmp_path / "absent.json",
+        tdxhy_path=tmp_path / "absent.cfg",
+        pit_root=pit_root,
+    )
+    assert missing.source == "explicit"
+    assert missing.members == {}
+    assert missing.leaf_codes == set()
+
+
+def test_report_carries_metadata_tags() -> None:
+    report = build_sector_tier_report(
+        _sectors(),
+        _stocks(),
+        _members(),
+        {"T0001", "T0002"},
+        metadata_source="pit:2026-12-07",
+        as_of="2026-12-07",
+    )
+    assert report.metadata_source == "pit:2026-12-07"
+    assert report.as_of == "2026-12-07"

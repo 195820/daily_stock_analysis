@@ -25,7 +25,7 @@ Usage
 -----
     python scripts/archive_pit_tdx_snapshot.py --refresh
     python scripts/archive_pit_tdx_snapshot.py --date 2026-12-08 --refresh
-    python scripts/archive_pit_tdx_snapshot.py --reuse-local --date 2026-12-08
+    python scripts/archive_pit_tdx_snapshot.py --allow-stale --date 2026-12-08
 
 Discipline: no LLM, no `.env` key reads, no writes outside `--out-dir` and the
 source cache. Network is used only by `--refresh` / missing-source downloads.

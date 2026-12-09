@@ -282,7 +282,6 @@ CATALYST_MACRO_AS_REGIME_REF = os.environ.get("GOT_CATALYST_MACRO_AS_REGIME_REF"
 # 增量加载/P6 注册（存量行由全量重建清理）。回滚：GOT_MACRO_CALENDAR_ENABLED=true。
 GOT_MACRO_CALENDAR_ENABLED = os.environ.get("GOT_MACRO_CALENDAR_ENABLED", "false").lower() == "true"
 
-NARRATIVE_CRITIC_SHADOW = os.environ.get("NARRATIVE_CRITIC_SHADOW", "true").lower() == "true"  # T2: 叙事校验者（影子 2 周）
 AGENT_STOCK_REVIEW_ENABLED = os.environ.get("AGENT_STOCK_REVIEW_ENABLED", "false").lower() == "true"  # T1: Agent 终审
 AGENT_STOCK_REVIEW_SHADOW = os.environ.get("AGENT_STOCK_REVIEW_SHADOW", "true").lower() == "true"  # T1: 影子模式（跑审查但不执行降级）
 AGENT_STOCK_REVIEW_MAX = 2           # T1: Agent 终审最大调用数（R7 成本预算）
@@ -316,7 +315,7 @@ GOT_NEWS_CARRY_MAX = int(os.environ.get("GOT_NEWS_CARRY_MAX", "1500"))
 # =============================================================================
 # P0-1 attention 影子：聚合当日 node4_raw_news 的 platform/rank/snapshot_count，
 # 落 shadow_attention.json（纯观测，不写 source_count、不进 prompt、不进发酵检测）。
-# 缺省 true（同 GOT_MARKET_THEME_SHADOW 先例）；false 时缺文件。
+# 缺省 true（纯观测开关先例）；false 时缺文件。
 GOT_ATTENTION_SHADOW = os.environ.get("GOT_ATTENTION_SHADOW", "true").lower() == "true"
 
 # P0-2 正文级精读（影子，缺省关）：阶段 2 细读的素材行把 snippet 从 150 字放到

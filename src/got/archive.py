@@ -280,9 +280,7 @@ def _write_reasoning_md(
             lines.append(f"- **宏观摘要:** {regime.macro_overlay}")
             lines.append("")
 
-        # 🧭 市场结构（Phase 4b）：转正后升格主正文；影子态改由 🧪 段承载，避免双处重复。
-        # 仅当启用真值（market_theme 非 None）才在此渲染，影子留痕（market_theme_shadow）
-        # 交给 _render_shadow_market_theme 统一收口到「影子模式观测」段。
+        # 🧭 市场结构（Phase 4b）：仅当启用真值（market_theme 非 None）时渲染。
         theme_ctx = getattr(unified_ctx, "market_theme", None)
         if theme_ctx is not None:
             lines.append("## 🧭 市场结构（Phase 4b，已启用）")
@@ -818,8 +816,8 @@ GLUE_ARTIFACT = "agent_glue.json"
 SHADOW_T1_ARTIFACT = "shadow_t1.json"
 SHADOW_T1H_ARTIFACT = "shadow_t1h.json"
 SHADOW_REGIME_JUMP_ARTIFACT = "shadow_regime_jump.json"
-# v5-defensive（2026-12-06）：aggregator 在归档前直写当日目录，必须随原子替换搬运。
-SHADOW_NODE6_V5_ARTIFACT = "shadow_node6_v5_defensive.json"
+# v5-defensive（2026-12-09 转正）：aggregator 在归档前直写当日目录，必须随原子替换搬运。
+NODE6_V5_ARTIFACT = "node6_v5_defensive.json"
 DEFENSIVE_SUPPLY_ARTIFACT = "defensive_supply.json"
 SHADOW_MEG_ARTIFACT = "shadow_meg.json"
 SHADOW_FTS_ARTIFACT = "shadow_fts.json"
@@ -843,7 +841,7 @@ THEME_LEDGER_ARTIFACT = "theme_ledger.json"
 
 PRE_ARCHIVE_ARTIFACTS = (
     THEME_LEDGER_ARTIFACT,
-    SHADOW_NODE6_V5_ARTIFACT,
+    NODE6_V5_ARTIFACT,
     DEFENSIVE_SUPPLY_ARTIFACT,
     SHADOW_LOW_EVENTS_ARTIFACT,
     SHADOW_AMBUSH_EXIT_GRACE_ARTIFACT,
@@ -1180,35 +1178,6 @@ def _render_shadow_theme_watch(unified: "dict | None", run_date: "date | None" =
             f"age={item.get('age_days')} strength={item.get('strength')} "
             f"段状态={item.get('status')} 输出桶={','.join(buckets) or '无'}"
         )
-    lines.append("")
-    return lines
-
-
-def _render_shadow_market_theme(unified: "dict | None") -> list[str]:
-    """4b 市场结构（影子态）：从主正文 🧭 收编至此，读 unified.json 的 market_theme_shadow。"""
-    shadow = (unified or {}).get("market_theme_shadow")
-    if not shadow:
-        if (unified or {}).get("market_theme"):
-            return ["**4b 市场结构**（已启用）：本运行 4b 已转正，读数见主正文「市场结构（Phase 4b，已启用）」段。", ""]
-        return ["**4b 市场结构**（影子，不参与评分）：本次无产物（`unified.json` 未落 `market_theme_shadow`，多为开关关闭或数据不可达）。", ""]
-    status = shadow.get("status", "unknown")
-    lines = [f"**4b 市场结构**（影子，不参与评分）：状态 `{status}`（源: {shadow.get('source', '')}）。"]
-    if status == "unknown":
-        lines.append(f"- ⚠️ 数据不可达: {shadow.get('note', '')}")
-    else:
-        top5 = shadow.get("top5_concepts") or []
-        if top5:
-            lines.append("- **领先概念:** " + "、".join(
-                f"{t.get('name')}(#{t.get('rank')} {t.get('change_pct'):+.1f}%)" for t in top5))
-        breadth = shadow.get("breadth") or {}
-        lines.append(
-            f"- **宽度:** accelerating={breadth.get('accelerating_count', 0)} "
-            f"warming={breadth.get('warming_count', 0)} "
-            f"cooling={breadth.get('cooling_count', 0)} "
-            f"total={breadth.get('total_count', 0)}"
-        )
-        if shadow.get("note"):
-            lines.append(f"- **备注:** {shadow.get('note')}")
     lines.append("")
     return lines
 
@@ -1583,9 +1552,6 @@ def _render_shadow_ambush_validation(unified: "dict | None") -> list[str]:
 #   status: active(≥N 数值天数) / frozen(已冻结不积算) / qualitative(无固定天数门槛，定性转正) / gate(闸门生效非影子线)
 #   required: ≥N 有效影子日（active 用）；clock_start: 起算日（该线首个可用产物的登记口径）
 SHADOW_PROGRESS_RULES = {
-    "market_theme": {"label": "4b 市场结构", "tag": "4b", "status": "qualitative",
-                     "needs": ["market_theme"],
-                     "note": "转正前置为相关性验收脚本（无固定天数门槛）"},
     "disagreement": {"label": "3b 分歧摘要", "tag": "3b", "status": "qualitative",
                      "needs": ["conflict_summary"],
                      "note": "分类摘要为观测（转正门槛见下方风控覆盖计划线）"},
@@ -1649,7 +1615,6 @@ def _build_shadow_day_index(base_dir: Path, run_date: date) -> list[dict]:
             "glue_ok": gj.get("status") == "ok",
             "sell": pdj.get("sell_source_shadow") is not None,
             "tradability": pdj.get("tradability_shadow") is not None,
-            "market_theme": uj.get("market_theme_shadow") is not None,
             "conflict_summary": uj.get("conflict_summary_shadow") is not None,
             "meg": (day_dir / SHADOW_MEG_ARTIFACT).exists(),
             "fts": ftsj is not None,
@@ -1745,7 +1710,7 @@ def _render_shadow_section(
 ) -> list[str]:
     """渲染「影子模式观测」段（reasoning.md 末尾，各影子线各一段）。
 
-    各线：4b 市场结构 / 3b 分歧摘要 / 3b 风控覆盖(RiskOverridePlan) / 4.1 超限减仓 / MEG / FTS（含 FXG）/ 工作流 B bear gate 留痕 / GATE-1 卖出可成交性 / C4 分道预算 / E1 T3 路由 / E2 cross_node 路由 / T1 候选股终审 / T1-H 持仓审查。
+    各线：3b 分歧摘要 / 3b 风控覆盖(RiskOverridePlan) / 4.1 超限减仓 / MEG / FTS（含 FXG）/ 工作流 B bear gate 留痕 / GATE-1 卖出可成交性 / C4 分道预算 / E1 T3 路由 / E2 cross_node 路由 / T1 候选股终审 / T1-H 持仓审查。
     A5 语义粘合层已转正（A6），改由 Node 6 正文子块 `_render_a6_glue_formal` 承载；
     仅当 glue 降级时才在本段留一条降级观测行。code_to_name 保留签名位（已转正线不再用）。
 
@@ -1761,8 +1726,6 @@ def _render_shadow_section(
         return _shadow_progress_note(SHADOW_PROGRESS_RULES[key], index)
 
     lines = [SHADOW_SECTION_TITLE, "", SHADOW_READING_BASELINE_NOTE, ""]
-    lines += _render_shadow_market_theme(unified)
-    lines += _prog("market_theme")
     lines += _render_shadow_theme_watch(unified, run_date=run_date)
     lines += _render_shadow_disagreement(unified)
     lines += _prog("disagreement")

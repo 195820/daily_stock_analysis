@@ -1,0 +1,406 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""本地每日 GOT Phase 1 串联运行器（PIT → 供数 → 聚合）。
+
+顺序：
+1. `archive_pit_tdx_snapshot.py --refresh` 归档当日 TDX PIT 成分（可 `--allow-stale`）；
+2. `src.got.node3.margin_cache` 刷新近 3 个交易日两融缓存（失败只告警）；
+3. `build_defensive_supply.py` 构建 Node 2 v5-defensive 供数快照；
+4. `GOTOrchestrator.run(..., phase1_only=True)` 只跑 Phase 1，不触发 Phase 2/P6。
+
+纪律：Phase 1 之外零决策；脚本自身不发 HTTP 请求，网络仅由 `--refresh`（TDX 源）
+与 `margin_cache` 刷新（SSE 两融源）产生。
+归档与供数均使用 `--date` 指定日，跨日上下文默认续跑（`--reset-context` 才归档旧基线）。
+
+用法：
+    python scripts/run_local_daily_got.py --date 2026-12-09
+    python scripts/run_local_daily_got.py --date 2026-12-09 --reuse-local-pit
+    python scripts/run_local_daily_got.py --date 2026-12-09 --reset-context
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import os
+import shutil
+import subprocess
+import sys
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator, Mapping, Optional, Sequence
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+PIT_ROOT = Path("data") / "pit" / "tdx"
+PIT_CONSTITUENTS_NAME = "tdx_board_constituents.json"
+REPLAY_CONSTITUENTS = Path("data") / "_replay" / "tdx_board_constituents.json"
+CONTEXT_DIR = Path("data") / "aggregator_contexts"
+RESET_DIR_PREFIX = "_reset_"
+EMA_BASELINE_NAME = "ema_baseline.json"
+PREVIOUS_CONTEXT_GLOB = "previous_context_*.json"
+ARCHIVE_SCRIPT = Path("scripts") / "archive_pit_tdx_snapshot.py"
+SUPPLY_SCRIPT = Path("scripts") / "build_defensive_supply.py"
+DAILY_ARCHIVE_ROOT = Path("data") / "got_daily"
+V5_ARTIFACT_NAMES = (
+    "node6_v5_defensive.json",
+)
+
+
+def _parse_date(text: str) -> str:
+    """校验并归一化 `YYYY-MM-DD`（argparse type 回调）。"""
+    try:
+        return date.fromisoformat(str(text)[:10]).isoformat()
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"非法日期 {text!r}；期望 YYYY-MM-DD"
+        ) from exc
+
+
+def _build_commands(
+    as_of: str,
+    *,
+    repo_root: Path = ROOT,
+    skip_pit: bool = False,
+    skip_margin: bool = False,
+    skip_supply: bool = False,
+    reuse_local_pit: bool = False,
+) -> list[list[str]]:
+    """纯函数：按步骤生成子进程命令（顺序 pit → margin → supply）。"""
+    commands: list[list[str]] = []
+    if not skip_pit:
+        pit_cmd = [sys.executable, str(ARCHIVE_SCRIPT), "--date", as_of]
+        pit_cmd.append("--allow-stale" if reuse_local_pit else "--refresh")
+        commands.append(pit_cmd)
+    if not skip_margin:
+        commands.append([
+            sys.executable,
+            "-m",
+            "src.got.node3.margin_cache",
+            "--date",
+            as_of,
+            "--days-back",
+            "3",
+        ])
+    if not skip_supply:
+        constituents, _source = _select_supply_constituents(repo_root, as_of)
+        commands.append([
+            sys.executable,
+            str(SUPPLY_SCRIPT),
+            "--date",
+            as_of,
+            "--constituents",
+            str(constituents),
+        ])
+    return commands
+
+
+def _select_supply_constituents(repo_root: Path, as_of: str) -> tuple[Path, str]:
+    """优先当日 PIT 成分表，缺失时回退可变 replay 表。
+
+    Returns:
+        (成分表路径, 来源标签 "pit" / "replay")
+    """
+    pit_path = repo_root / PIT_ROOT / as_of / PIT_CONSTITUENTS_NAME
+    if pit_path.is_file():
+        return pit_path, "pit"
+    return repo_root / REPLAY_CONSTITUENTS, "replay"
+
+
+def _archive_contexts(
+    repo_root: Path = ROOT,
+    *,
+    now: Optional[datetime] = None,
+) -> Optional[Path]:
+    """把跨日上下文与 EMA 基线移入 `_reset_<UTC 时间戳>/`（只移不删）。
+
+    Returns:
+        归档目录；无可归档文件时返回 None。
+    """
+    context_dir = repo_root / CONTEXT_DIR
+    if not context_dir.is_dir():
+        return None
+    targets = sorted(context_dir.glob(PREVIOUS_CONTEXT_GLOB))
+    baseline = context_dir / EMA_BASELINE_NAME
+    if baseline.is_file():
+        targets.append(baseline)
+    if not targets:
+        return None
+
+    stamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
+    archive_dir = context_dir / f"{RESET_DIR_PREFIX}{stamp}"
+    suffix = 1
+    while archive_dir.exists():
+        archive_dir = context_dir / f"{RESET_DIR_PREFIX}{stamp}_{suffix}"
+        suffix += 1
+    archive_dir.mkdir(parents=True)
+    for path in targets:
+        shutil.move(str(path), str(archive_dir / path.name))
+    return archive_dir
+
+
+@contextlib.contextmanager
+def _working_directory(path: Path) -> Iterator[None]:
+    """临时切换 cwd（GOT 归档/供数均使用相对仓库根路径）。"""
+    previous = Path.cwd()
+    os.chdir(path)
+    try:
+        yield
+    finally:
+        os.chdir(previous)
+
+
+@contextlib.contextmanager
+def _phase1_environment(as_of: str) -> Iterator[None]:
+    """把供数/分级日期钉到目标日，避免回补历史日时误读今天快照。"""
+    keys = ("GOT_DEFENSIVE_SUPPLY_DATE", "GOT_NODE2_TIER_DATE")
+    previous = {key: os.environ.get(key) for key in keys}
+    for key in keys:
+        os.environ[key] = as_of
+    try:
+        yield
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def _run_step(label: str, command: Sequence[str], *, repo_root: Path, fatal: bool) -> bool:
+    """执行一个子进程步骤；fatal=False 时失败仅告警。"""
+    print(f"\n▶ {label}: {' '.join(command)}", flush=True)
+    completed = subprocess.run(
+        list(command),
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+    )
+    if completed.stdout.strip():
+        print(completed.stdout.rstrip())
+    if completed.returncode == 0:
+        return True
+    stderr = (completed.stderr or "").strip()
+    print(f"✗ {label} 失败（exit {completed.returncode}）", file=sys.stderr)
+    if stderr:
+        print(stderr, file=sys.stderr)
+    if fatal:
+        raise SystemExit(completed.returncode)
+    print(f"⚠️ {label} 失败，继续后续步骤", file=sys.stderr)
+    return False
+
+
+def _run_phase1(as_of: str, repo_root: Path = ROOT) -> Any:
+    """只跑 GOT Phase 1；`phase1_only=True` 由编排器跳过 Phase 2/P6。"""
+    from src.got.orchestrator import GOTOrchestrator
+
+    check_date = date.fromisoformat(as_of)
+    with _working_directory(repo_root), _phase1_environment(as_of):
+        orchestrator = GOTOrchestrator(use_mock=False)
+        return asyncio.run(
+            orchestrator.run(check_date=check_date, phase1_only=True)
+        )
+
+
+def _intel_payload(intel: Any) -> dict:
+    """SectorIntel → 摘要渲染 payload（防御式 getattr）。"""
+    return {
+        "sector_name": str(getattr(intel, "sector_name", "") or ""),
+        "sector_code": str(getattr(intel, "sector_code", "") or ""),
+        "classification": str(getattr(intel, "classification", "") or ""),
+        "composite_score": getattr(intel, "composite_score", 0.0),
+        "confidence": getattr(intel, "confidence", 0.0),
+        "reasoning": str(getattr(intel, "reasoning", "") or ""),
+        "policy_version": str(getattr(intel, "policy_version", "") or ""),
+    }
+
+
+def _build_summary_payload(unified: Any, as_of: str) -> dict:
+    """从 UnifiedContext 重建 v5-defensive 渲染 payload（空字段不报错）。"""
+    raw_meta = getattr(unified, "node6_v5_meta", None)
+    meta: dict = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
+    raw_alerts = meta.get("watch_alerts")
+    if isinstance(raw_alerts, (list, tuple)):
+        watch_alerts = [
+            dict(alert) for alert in raw_alerts if isinstance(alert, Mapping)
+        ]
+        # aggregator 把 list 塞进 meta 同名字段；渲染器期望 counts 口径的整数。
+        meta["watch_alerts"] = len(watch_alerts)
+    else:
+        watch_alerts = []
+
+    intels: list[dict] = []
+    for attr in ("confirmed_sectors", "holdings_intel"):
+        for intel in getattr(unified, attr, None) or []:
+            intels.append(_intel_payload(intel))
+    actionable = [
+        intel for intel in intels if intel.get("classification") == "actionable"
+    ]
+    meta.setdefault("as_of", as_of)
+    return {
+        "as_of": as_of,
+        "meta": meta,
+        "watch_alerts": watch_alerts,
+        "actionable": actionable,
+        "intels": intels,
+    }
+
+
+def _find_v5_artifact(day_dir: Path) -> Optional[Path]:
+    """定位当日 v5 产物（优先已知文件名，其次通配）。"""
+    for name in V5_ARTIFACT_NAMES:
+        candidate = day_dir / name
+        if candidate.is_file():
+            return candidate
+    matches = sorted(day_dir.glob("*v5*.json"))
+    return matches[0] if matches else None
+
+
+def _render_summary(unified: Any, as_of: str, repo_root: Path = ROOT) -> list[str]:
+    """终端摘要：regime / 仓位 / v5 counts / 预警 / 核验 / 归档路径。"""
+    regime_obj = getattr(unified, "market_regime", None)
+    if isinstance(regime_obj, Mapping):
+        regime = str(regime_obj.get("regime") or "-")
+    else:
+        regime = str(getattr(regime_obj, "regime", "") or "-")
+    limit = getattr(unified, "final_position_limit", None)
+    limit_text = f"{float(limit):.0%}" if isinstance(limit, (int, float)) else "-"
+
+    lines = [
+        f"🗓 GOT Phase 1 完成 — {as_of}",
+        f"- regime：{regime} | final_position_limit：{limit_text}",
+    ]
+    payload = _build_summary_payload(unified, as_of)
+    meta = payload["meta"]
+    if meta:
+        try:
+            from src.got.node6.v5_defensive import render_defensive_summary
+
+            lines.extend(render_defensive_summary(payload))
+        except Exception as exc:  # noqa: BLE001 — CLI 摘要失败不得吞掉已完成结果
+            counts = meta.get("counts") or {}
+            actionable_count = counts.get("actionable", len(payload["actionable"]))
+            lines.append(
+                "- v5 counts："
+                f"actionable {actionable_count} | "
+                f"caution {counts.get('caution', '-')} | "
+                f"watch {counts.get('watch', '-')} | "
+                f"exclude {counts.get('exclude', '-')}"
+            )
+            lines.append(f"- v5 摘要渲染失败：{exc}")
+    else:
+        lines.append("- Node 6 v5：无 node6_v5_meta（v5 未生效或未产出）")
+
+    verify = meta.get("verify") if isinstance(meta, Mapping) else None
+    if isinstance(verify, Mapping) and verify:
+        if not any("语义核验" in line or "verify" in line.lower() for line in lines):
+            lines.append(f"- 语义核验：{verify.get('status') or '-'}")
+        llm_status = verify.get("llm_status")
+        if llm_status and not any("llm_status" in line for line in lines):
+            lines.append(f"- LLM 状态：{llm_status}")
+
+    day_dir = repo_root / DAILY_ARCHIVE_ROOT / as_of.replace("-", "")
+    if day_dir.is_dir():
+        lines.append(f"- 归档目录：{day_dir}")
+        artifact = _find_v5_artifact(day_dir)
+        if artifact is not None:
+            lines.append(f"- v5 产物：{artifact}")
+    return lines
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="本地每日 GOT Phase 1 串联运行器（PIT → 供数 → 聚合）",
+    )
+    parser.add_argument(
+        "--date",
+        type=_parse_date,
+        default=date.today().isoformat(),
+        help="运行日期 YYYY-MM-DD（默认今天）",
+    )
+    parser.add_argument("--skip-pit", action="store_true", help="跳过 TDX PIT 归档")
+    parser.add_argument("--skip-margin", action="store_true", help="跳过两融缓存刷新")
+    parser.add_argument("--skip-supply", action="store_true", help="跳过防御供数构建")
+    parser.add_argument(
+        "--reuse-local-pit",
+        action="store_true",
+        help="PIT 归档复用本地缓存（不联网 refresh）",
+    )
+    parser.add_argument(
+        "--reset-context",
+        action="store_true",
+        help="运行前把跨日上下文与 EMA 基线移入 _reset_<UTC>/（只移不删）",
+    )
+    parser.add_argument(
+        "--no-phase2",
+        action="store_true",
+        help="兼容保留；本脚本始终只跑 Phase 1",
+    )
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    as_of: str = args.date
+    repo_root = ROOT
+
+    print(f"=== 本地 GOT Phase 1 串联 — {as_of} ===")
+    if not args.skip_pit:
+        (pit_cmd,) = _build_commands(
+            as_of,
+            repo_root=repo_root,
+            skip_margin=True,
+            skip_supply=True,
+            reuse_local_pit=args.reuse_local_pit,
+        )
+        _run_step("1/4 PIT 归档", pit_cmd, repo_root=repo_root, fatal=True)
+    if not args.skip_margin:
+        (margin_cmd,) = _build_commands(
+            as_of,
+            repo_root=repo_root,
+            skip_pit=True,
+            skip_supply=True,
+        )
+        _run_step("2/4 两融缓存", margin_cmd, repo_root=repo_root, fatal=False)
+    if not args.skip_supply:
+        # PIT 归档完成后重新选择成分表，避免把“执行前尚不存在”的当日 PIT 误判为缺失。
+        _, source = _select_supply_constituents(repo_root, as_of)
+        if source == "replay":
+            print(
+                f"⚠️ 未找到 PIT 成分表 {PIT_ROOT / as_of / PIT_CONSTITUENTS_NAME}，"
+                f"回退 {REPLAY_CONSTITUENTS}（可变缓存，非 PIT）",
+                file=sys.stderr,
+            )
+        (supply_cmd,) = _build_commands(
+            as_of,
+            repo_root=repo_root,
+            skip_pit=True,
+            skip_margin=True,
+        )
+        _run_step("3/4 防御供数", supply_cmd, repo_root=repo_root, fatal=True)
+
+    if args.reset_context:
+        archived = _archive_contexts(repo_root)
+        if archived is None:
+            print("\n↺ 跨日上下文重置：无历史上下文可归档")
+        else:
+            print(f"\n↺ 跨日上下文已归档（未删除）：{archived}")
+
+    print("\n▶ 4/4 GOT Phase 1（不跑 Phase 2）", flush=True)
+    try:
+        unified = _run_phase1(as_of, repo_root)
+    except Exception as exc:  # noqa: BLE001 — CLI 边界，打印可读错误
+        print(f"✗ GOT Phase 1 失败：{exc}", file=sys.stderr)
+        return 1
+
+    print("")
+    for line in _render_summary(unified, as_of, repo_root):
+        print(line)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

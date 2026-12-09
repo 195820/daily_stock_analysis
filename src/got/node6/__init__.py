@@ -1,18 +1,18 @@
 # -*- coding: utf-8 -*-
-"""Node 6 v3 选择核心（`docs/got/archive/node2_node6/GOT_NODE6_V3_PLAN_20261118.md`）。
+"""Node 6 唯一核心：v5-defensive（`got_node_6_v2_0.md` §三）。
 
-Phase 0 只落 policy 骨架与观测字段；`GOT_NODE6_CORE` 缺省仍走 v2，
-选择/评分/仓位行为零改动。Phase 2 在此包内实现 aperture/identity/evidence/
-risk/score/select/output。
+`src/got/node6/v5_defensive.py` + `semantic_verify.py` + `regime.py` 是 Node 6
+的唯一实现；v2/v3 选择核心已退役。
 """
 
 from src.got.node6.policy import (  # noqa: F401
-    NODE6_CORE_ENV,
-    POLICY_VERSION_V2,
-    POLICY_VERSION_V3,
-    VETO_PACKS,
-    Node6V3Policy,
-    load_node6_policy,
-    resolve_policy_version,
-    resolve_veto_set,
+    POLICY_VERSION_V5_DEFENSIVE,
+    Node6V5Policy,
+    load_node6_v5_policy,
 )
+
+__all__ = [
+    "POLICY_VERSION_V5_DEFENSIVE",
+    "Node6V5Policy",
+    "load_node6_v5_policy",
+]

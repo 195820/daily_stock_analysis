@@ -134,12 +134,19 @@ class GOTOrchestrator:
         except Exception as exc:  # noqa: BLE001 — 纯观测，绝不冒泡到主链（否则真实 veto 决策被打成 failed）
             logger.warning("[FXG-baseline] 基线捕获失败（已忽略，不影响真实决策）: %s", exc)
 
-    async def run(self, check_date: Optional[date] = None) -> UnifiedContext:
+    async def run(
+        self,
+        check_date: Optional[date] = None,
+        *,
+        phase1_only: bool = False,
+    ) -> UnifiedContext:
         """
         执行 GOT 完整流程
 
         Args:
             check_date: 检查日期，默认为今天
+            phase1_only: 仅跑 Phase 1（聚合 + 归档 + 网络预检合并），
+                跳过 Phase 2 决策/P6 兑现/语义 run_card；供 DailyRunner 单跑 Phase 1 使用。
 
         Returns:
             UnifiedContext: 统一市场上下文
@@ -226,7 +233,10 @@ class GOTOrchestrator:
 
         # Step 2.15（Node 4 v2.0）：资金异动板块 → 台账历史证据回拉（Node 2/3 后、
         # Node 6 前）。只写 NewsContext.board_ledger_evidence 供数旁路，fail-open。
-        from src.got.catalyst_config import GOT_NODE4_V2_ENABLED
+        from src.got.catalyst_config import (
+            GOT_NODE4_PULL_MAX_BOARDS,
+            GOT_NODE4_V2_ENABLED,
+        )
         if GOT_NODE4_V2_ENABLED and not self.use_mock:
             try:
                 from src.got.node4.pull import pull_for_capital_anomalies
@@ -236,6 +246,7 @@ class GOTOrchestrator:
                     news_ctx,
                     capital_ctx,
                     target_date,
+                    max_boards=GOT_NODE4_PULL_MAX_BOARDS,
                 )
                 logger.info(
                     "[GOT] Node4 Pull: boards=%s evidence=%s status=%s",
@@ -278,10 +289,8 @@ class GOTOrchestrator:
                 )
                 from src.got.news_attribution import load_raw_news, run_attribution
 
-                shortlist = self.aggregator._pre_rank_features(
-                    list(getattr(sector_ctx, "features", None) or []),
-                    universe=list(getattr(sector_ctx, "candidate_universe", None) or []),
-                )
+                # K30 短名单已退役：legacy 归属直接消费 Node 2 全量特征。
+                shortlist = list(getattr(sector_ctx, "features", None) or [])
                 raw_news = await asyncio.to_thread(load_raw_news, target_date)
                 artifact_path = (
                     Path("data/got_daily") / target_date.strftime("%Y%m%d")
@@ -366,18 +375,6 @@ class GOTOrchestrator:
                 logger.warning("[GOT] 身份 Agent 失败（已忽略）: %s", exc)
                 narrative_ctx = None
 
-        # Step 2.5: Phase 4b 市场结构上下文构造（影子默认开，写入全局供 Node 6 只读消费）
-        # 独立于 Node 2 再拉一次 mootdx 快筛（方案 A 的“独立信号”前提）；取数失败目回退 unknown。
-        if not self.use_mock and (
-            os.getenv("GOT_MARKET_THEME_SHADOW", "1") == "1"
-            or os.getenv("GOT_MARKET_THEME_ENABLED", "0") == "1"
-        ):
-            try:
-                from src.got.market_theme import build_theme_context
-                await asyncio.to_thread(build_theme_context, self.sector_node.fetcher)
-            except Exception as exc:  # noqa: BLE001 - 构造失败不阻断 GOT 主流程
-                logger.warning("[GOT] 4b 市场结构构造失败（已忽略，下游回退 unknown）: %s", exc)
-
         # Step 2.6: P1 主题观察账本（GOT_THEME_LEDGER=off 缺省；shadow=只写产物）
         # 只写 theme_ledger.json + 观察表，不参与任何决策；失败 fail-open 不阻断主流程。
         ledger_mode = os.getenv("GOT_THEME_LEDGER", "off").strip().lower()
@@ -454,115 +451,120 @@ class GOTOrchestrator:
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("[GOT] net_preflight 合并进 meta.json 失败（已忽略）: %s", exc)
 
-            # ── Phase 2: 统一决策节点 ──
             decision = None
-            try:
-                logger.info("[GOT] Phase 2: 开始统一决策")
-                # FXG veto 双跑：先捕获"剔前原模式"基线（纯观测、自兜异常），随后真实 veto run 一次。
-                await self._maybe_capture_fxg_baseline(
-                    unified, market_ctx, sector_ctx, capital_ctx, news_ctx, sentiment_ctx, target_date,
-                )
-                from src.got.nodes.portfolio_decision import PortfolioDecisionNode
-
-                decision_node = PortfolioDecisionNode(use_mock=False, got_runtime=self.got_runtime)
-                decision = await decision_node.run(
-                    unified_context=unified,
-                    market_context=market_ctx,
-                    sector_context=sector_ctx,
-                    capital_context=capital_ctx,
-                    news_context=news_ctx,
-                    sentiment_context=sentiment_ctx,
-                    bar_complete=bar_complete,
-                    # 3-D 重放 harness：快照 entry/exit 参考日跟随目标日（生产当日二者相等，零行为变化）
-                    as_of=target_date,
-                    # A6 内存 relations（与 Phase 1 同一 run），选股消息面不再二次解释
-                    semantic_relations=getattr(self.aggregator, "_semantic_relations", {}),
-                )
-
+            if phase1_only:
                 logger.info(
-                    f"[GOT] Phase 2 完成 — 交易建议: {len(decision.allocation)} 条"
+                    "[GOT] phase1_only=True — 跳过 Phase 2 决策/P6 兑现/语义 run_card"
                 )
-
-                # 存档 Phase 2 决策
+            else:
+                # ── Phase 2: 统一决策节点 ──
                 try:
-                    from src.got.archive import archive_phase2
+                    logger.info("[GOT] Phase 2: 开始统一决策")
+                    # FXG veto 双跑：先捕获"剔前原模式"基线（纯观测、自兜异常），随后真实 veto run 一次。
+                    await self._maybe_capture_fxg_baseline(
+                        unified, market_ctx, sector_ctx, capital_ctx, news_ctx, sentiment_ctx, target_date,
+                    )
+                    from src.got.nodes.portfolio_decision import PortfolioDecisionNode
 
-                    archive_phase2(decision, run_date=target_date)
-                except Exception as archive_exc:
-                    logger.error(
-                        "[GOT] Phase 2 决策存档失败: %s", archive_exc
+                    decision_node = PortfolioDecisionNode(use_mock=False, got_runtime=self.got_runtime)
+                    decision = await decision_node.run(
+                        unified_context=unified,
+                        market_context=market_ctx,
+                        sector_context=sector_ctx,
+                        capital_context=capital_ctx,
+                        news_context=news_ctx,
+                        sentiment_context=sentiment_ctx,
+                        bar_complete=bar_complete,
+                        # 3-D 重放 harness：快照 entry/exit 参考日跟随目标日（生产当日二者相等，零行为变化）
+                        as_of=target_date,
+                        # A6 内存 relations（与 Phase 1 同一 run），选股消息面不再二次解释
+                        semantic_relations=getattr(self.aggregator, "_semantic_relations", {}),
                     )
 
-            except Exception as exc:
-                # Phase 2 失败不应阻断 Phase 1，但必须留下 status="failed" 占位产物，
-                # 保证"跑过就有文件"，回测/影子线可区分"停牌无数据"与"节点崩了"
-                logger.exception("[GOT] Phase 2 失败: %s", exc)
+                    logger.info(
+                        f"[GOT] Phase 2 完成 — 交易建议: {len(decision.allocation)} 条"
+                    )
+
+                    # 存档 Phase 2 决策
+                    try:
+                        from src.got.archive import archive_phase2
+
+                        archive_phase2(decision, run_date=target_date)
+                    except Exception as archive_exc:
+                        logger.error(
+                            "[GOT] Phase 2 决策存档失败: %s", archive_exc
+                        )
+
+                except Exception as exc:
+                    # Phase 2 失败不应阻断 Phase 1，但必须留下 status="failed" 占位产物，
+                    # 保证"跑过就有文件"，回测/影子线可区分"停牌无数据"与"节点崩了"
+                    logger.exception("[GOT] Phase 2 失败: %s", exc)
+                    try:
+                        from src.got.archive import archive_phase2
+                        from src.got.schemas import (
+                            DataQuality,
+                            PortfolioDecision,
+                            PortfolioRiskAssessment,
+                        )
+
+                        fallback = PortfolioDecision(
+                            status="failed",
+                            risk_assessment=PortfolioRiskAssessment(
+                                position_limit=0.0,
+                                current_position_ratio=0.0,
+                                constraint_reasoning=f"Phase 2 执行失败，未产生约束: {exc}",
+                            ),
+                            unified_scoring=[],
+                            allocation=[],
+                            summary="Phase 2 执行失败，当日无交易建议",
+                            warnings=[f"Phase 2 失败: {exc}"],
+                            reasoning=f"[failed] Phase 2 决策流水线异常: {exc}",
+                            data_quality=DataQuality(
+                                missing_fields=["phase2"],
+                                degradation_summary=f"Phase 2 失败: {exc}",
+                            ),
+                        )
+                        archive_phase2(fallback, run_date=target_date)
+                        logger.info("[GOT] Phase 2 失败占位产物已落盘 (status=failed)")
+                    except Exception as fb_exc:
+                        logger.error("[GOT] Phase 2 失败占位产物落盘也失败: %s", fb_exc)
+
+                # P6: 催化剂兑现检测（每日运行，记录过期事件的兑现结果）
                 try:
-                    from src.got.archive import archive_phase2
-                    from src.got.schemas import (
-                        DataQuality,
-                        PortfolioDecision,
-                        PortfolioRiskAssessment,
+                    from src.got.catalyst_realization import CatalystRealizationTracker
+                    tracker = CatalystRealizationTracker()
+                    realized = tracker.check_and_record_realization(target_date=target_date)
+                    if realized > 0:
+                        logger.info(f"[GOT] P6 兑现检测: 新兑现 {realized} 个事件")
+                except Exception as exc:
+                    logger.warning("[GOT] P6 兑现检测失败（已忽略）: %s", exc)
+
+                # 语义记忆兑现 + 每日评估口径卡（2026-10-30）：只处理窗口已结束的记录，
+                # 无可验证主题行情时标 unresolved；写入 run_card.json 供回测口径审计。
+                try:
+                    from pathlib import Path as _Path
+                    from src.got.semantic_memory import SemanticMemory
+
+                    _memory = SemanticMemory(
+                        target_date,
+                        agent_run_id=getattr(self.got_runtime, "run_id", None),
                     )
-
-                    fallback = PortfolioDecision(
-                        status="failed",
-                        risk_assessment=PortfolioRiskAssessment(
-                            position_limit=0.0,
-                            current_position_ratio=0.0,
-                            constraint_reasoning=f"Phase 2 执行失败，未产生约束: {exc}",
-                        ),
-                        unified_scoring=[],
-                        allocation=[],
-                        summary="Phase 2 执行失败，当日无交易建议",
-                        warnings=[f"Phase 2 失败: {exc}"],
-                        reasoning=f"[failed] Phase 2 决策流水线异常: {exc}",
-                        data_quality=DataQuality(
-                            missing_fields=["phase2"],
-                            degradation_summary=f"Phase 2 失败: {exc}",
-                        ),
+                    _stats = await asyncio.to_thread(_memory.record_realizations)
+                    _card = _memory.build_run_card()
+                    _day_dir = _Path("data/got_daily") / target_date.strftime("%Y%m%d")
+                    _day_dir.mkdir(parents=True, exist_ok=True)
+                    _card_path = _day_dir / "run_card.json"
+                    _tmp = _card_path.with_name(f"run_card.json.{os.getpid()}.tmp")
+                    import json as _json
+                    _tmp.write_text(_json.dumps(_card, ensure_ascii=False, indent=2), encoding="utf-8")
+                    os.replace(_tmp, _card_path)
+                    logger.info(
+                        "[GOT] 语义兑现: written=%d unresolved=%d skipped=%d",
+                        _stats.get("written", 0), _stats.get("unresolved", 0),
+                        _stats.get("skipped", 0),
                     )
-                    archive_phase2(fallback, run_date=target_date)
-                    logger.info("[GOT] Phase 2 失败占位产物已落盘 (status=failed)")
-                except Exception as fb_exc:
-                    logger.error("[GOT] Phase 2 失败占位产物落盘也失败: %s", fb_exc)
-
-            # P6: 催化剂兑现检测（每日运行，记录过期事件的兑现结果）
-            try:
-                from src.got.catalyst_realization import CatalystRealizationTracker
-                tracker = CatalystRealizationTracker()
-                realized = tracker.check_and_record_realization(target_date=target_date)
-                if realized > 0:
-                    logger.info(f"[GOT] P6 兑现检测: 新兑现 {realized} 个事件")
-            except Exception as exc:
-                logger.warning("[GOT] P6 兑现检测失败（已忽略）: %s", exc)
-
-            # 语义记忆兑现 + 每日评估口径卡（2026-10-30）：只处理窗口已结束的记录，
-            # 无可验证主题行情时标 unresolved；写入 run_card.json 供回测口径审计。
-            try:
-                from pathlib import Path as _Path
-                from src.got.semantic_memory import SemanticMemory
-
-                _memory = SemanticMemory(
-                    target_date,
-                    agent_run_id=getattr(self.got_runtime, "run_id", None),
-                )
-                _stats = await asyncio.to_thread(_memory.record_realizations)
-                _card = _memory.build_run_card()
-                _day_dir = _Path("data/got_daily") / target_date.strftime("%Y%m%d")
-                _day_dir.mkdir(parents=True, exist_ok=True)
-                _card_path = _day_dir / "run_card.json"
-                _tmp = _card_path.with_name(f"run_card.json.{os.getpid()}.tmp")
-                import json as _json
-                _tmp.write_text(_json.dumps(_card, ensure_ascii=False, indent=2), encoding="utf-8")
-                os.replace(_tmp, _card_path)
-                logger.info(
-                    "[GOT] 语义兑现: written=%d unresolved=%d skipped=%d",
-                    _stats.get("written", 0), _stats.get("unresolved", 0),
-                    _stats.get("skipped", 0),
-                )
-            except Exception as exc:  # noqa: BLE001 — 记忆兑现旁挂，不阻断决策
-                logger.warning("[GOT] 语义兑现/run card 失败（已忽略）: %s", exc)
+                except Exception as exc:  # noqa: BLE001 — 记忆兑现旁挂，不阻断决策
+                    logger.warning("[GOT] 语义兑现/run card 失败（已忽略）: %s", exc)
 
 
             # 批次 G：产出前运行时自查（一期只 warn，零行为影响；GOT_OUTPUT_REVIEW 默认开）

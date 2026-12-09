@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 from src.got.catalyst_config import GOT_NODE4_PULL_LOOKBACK_DAYS
 from src.got.node4.pull import (
     detect_capital_anomaly_boards,
+    pull_for_boards,
     pull_for_capital_anomalies,
 )
 from src.got.node6.policy import Node6V5Policy
@@ -91,6 +92,30 @@ class TestPullAnomalyDetection:
         )
         assert detect_capital_anomaly_boards(ctx) == []
 
+    def test_distributing_divergence_is_anomaly(self):
+        ctx = _capital_ctx(
+            board_capital_state={
+                "881001": SimpleNamespace(
+                    board_code="881001",
+                    capital_phase="silent",
+                    layer3_netflow={"divergence_tag": "distributing"},
+                ),
+                "881002": SimpleNamespace(
+                    board_code="881002",
+                    capital_phase="climax",
+                    layer3_netflow={"divergence_tag": "distributing"},
+                ),
+                "881003": SimpleNamespace(
+                    board_code="881003",
+                    capital_phase="silent",
+                    layer3_netflow={"divergence_tag": "accumulating"},
+                ),
+            },
+        )
+        # climax 保持 3 分排前；派发背离按 1 分参与排序；吸筹背离不算异动。
+        assert detect_capital_anomaly_boards(ctx) == ["881002", "881001"]
+        assert detect_capital_anomaly_boards(ctx, max_boards=1) == ["881002"]
+
 
 class TestPullEvidence:
     def test_evidence_rows_mapping_and_isolation(self):
@@ -120,7 +145,12 @@ class TestPullEvidence:
         ) as pull:
             summary = pull_for_capital_anomalies(news, ctx, D0)
 
-        assert summary == {"boards": 1, "evidence_rows": 1, "status": "ok"}
+        assert summary == {
+            "boards": 1,
+            "evidence_rows": 1,
+            "status": "ok",
+            "ledger_empty": False,
+        }
         pull.assert_called_once_with(
             ["881002"], D0, lookback_days=GOT_NODE4_PULL_LOOKBACK_DAYS,
         )
@@ -128,6 +158,8 @@ class TestPullEvidence:
         assert len(rows) == 1
         row = rows[0]
         assert row["cluster_id"] == "item-1"
+        assert row["evidence_id"] == "ledger:item-1"
+        assert row["source"] == "ledger_pull"
         assert row["title"] == "标题"
         assert row["direction"] == "positive"
         assert row["impact"] == 1
@@ -148,7 +180,12 @@ class TestPullEvidence:
         ctx = _capital_ctx(board_capital_state={"881001": _state("881001", "silent")})
         with patch("src.got.node4.ledger.pull_ledger_for_boards") as pull:
             summary = pull_for_capital_anomalies(news, ctx, D0)
-        assert summary == {"boards": 0, "evidence_rows": 0, "status": "empty"}
+        assert summary == {
+            "boards": 0,
+            "evidence_rows": 0,
+            "status": "empty",
+            "ledger_empty": False,
+        }
         assert news.board_ledger_evidence == {}
         assert news.node4_v2_meta["pull"]["status"] == "empty"
         pull.assert_not_called()
@@ -161,8 +198,34 @@ class TestPullEvidence:
             return_value={"881001": {"items": []}},
         ):
             summary = pull_for_capital_anomalies(news, ctx, D0)
-        assert summary == {"boards": 1, "evidence_rows": 0, "status": "empty"}
+        assert summary == {
+            "boards": 1,
+            "evidence_rows": 0,
+            "status": "empty",
+            "ledger_empty": True,
+        }
         assert news.board_ledger_evidence == {}
+
+    def test_default_cap_follows_config(self):
+        news = _news_ctx()
+        ctx = _capital_ctx(
+            board_capital_state={
+                "881001": _state("881001", "probing"),
+                "881002": _state("881002", "confirming"),
+            },
+        )
+        with patch(
+            "src.got.node4.pull.GOT_NODE4_PULL_MAX_BOARDS", 1,
+        ), patch(
+            "src.got.node4.ledger.pull_ledger_for_boards",
+            return_value={},
+        ) as pull:
+            summary = pull_for_capital_anomalies(news, ctx, D0)
+
+        assert summary["boards"] == 1
+        pull.assert_called_once_with(
+            ["881002"], D0, lookback_days=GOT_NODE4_PULL_LOOKBACK_DAYS,
+        )
 
     def test_fail_open_on_ledger_exception(self):
         news = _news_ctx()
@@ -172,9 +235,104 @@ class TestPullEvidence:
             side_effect=RuntimeError("db down"),
         ):
             summary = pull_for_capital_anomalies(news, ctx, D0)
-        assert summary == {"boards": 0, "evidence_rows": 0, "status": "failed"}
+        assert summary == {
+            "boards": 0,
+            "evidence_rows": 0,
+            "status": "failed",
+            "ledger_empty": False,
+        }
         assert news.node4_v2_meta["pull"]["status"] == "failed"
         assert news.board_news_evidence == {}
+
+    def test_evidence_id_prefix_and_omission(self):
+        news = _news_ctx()
+        ctx = _capital_ctx(board_capital_state={"881001": _state("881001", "probing")})
+        ledger_payload = {
+            "881001": {
+                "items": [
+                    {
+                        "item_id": "ledger:item-2",
+                        "title": "已带前缀",
+                        "confidence": 0.4,
+                    },
+                    {"title": "无 ID"},
+                ]
+            }
+        }
+        with patch(
+            "src.got.node4.ledger.pull_ledger_for_boards",
+            return_value=ledger_payload,
+        ):
+            summary = pull_for_capital_anomalies(news, ctx, D0)
+
+        assert summary["evidence_rows"] == 2
+        rows = news.board_ledger_evidence["881001"]
+        assert rows[0]["evidence_id"] == "ledger:item-2"
+        assert rows[1]["cluster_id"] is None
+        assert "evidence_id" not in rows[1]
+        assert rows[1]["source"] == "ledger_pull"
+
+
+class TestPullForBoards:
+    def test_merges_and_caps_at_config_limit(self):
+        news = _news_ctx(
+            board_ledger_evidence={"999999": [{"title": "旧证据"}]},
+            board_news_evidence={"888888": [{"title": "新闻证据"}]},
+        )
+        ledger_payload = {
+            "881001": {"items": [{"item_id": "a", "confidence": 0.5}]},
+            "881002": {"items": [{"item_id": "b", "confidence": 0.5}]},
+        }
+        with patch(
+            "src.got.node4.pull.GOT_NODE4_PULL_MAX_BOARDS", 2,
+        ), patch(
+            "src.got.node4.ledger.pull_ledger_for_boards",
+            return_value=ledger_payload,
+        ) as pull:
+            summary = pull_for_boards(
+                news, ["881001", "881001", "881002", "881003"], D0,
+            )
+
+        assert summary == {
+            "boards": 2,
+            "evidence_rows": 2,
+            "status": "ok",
+            "ledger_empty": False,
+        }
+        pull.assert_called_once_with(
+            ["881001", "881002"], D0, lookback_days=GOT_NODE4_PULL_LOOKBACK_DAYS,
+        )
+        assert news.board_ledger_evidence["999999"] == [{"title": "旧证据"}]
+        assert [
+            row["evidence_id"] for row in news.board_ledger_evidence["881001"]
+        ] == ["ledger:a"]
+        assert [
+            row["evidence_id"] for row in news.board_ledger_evidence["881002"]
+        ] == ["ledger:b"]
+        assert news.board_news_evidence == {"888888": [{"title": "新闻证据"}]}
+        assert news.node4_v2_meta["pull_pool"] == summary
+
+    def test_zero_rows_is_empty_and_preserves_other_boards(self):
+        news = _news_ctx(
+            board_ledger_evidence={"999999": [{"title": "旧证据"}]},
+        )
+        with patch(
+            "src.got.node4.ledger.pull_ledger_for_boards",
+            return_value={"881001": {"items": []}},
+        ) as pull:
+            summary = pull_for_boards(news, ["881001"], D0)
+
+        assert summary == {
+            "boards": 1,
+            "evidence_rows": 0,
+            "status": "empty",
+            "ledger_empty": True,
+        }
+        assert news.board_ledger_evidence == {"999999": [{"title": "旧证据"}]}
+        assert news.node4_v2_meta["pull_pool"]["status"] == "empty"
+        pull.assert_called_once_with(
+            ["881001"], D0, lookback_days=GOT_NODE4_PULL_LOOKBACK_DAYS,
+        )
 
 
 # =============================================================================

@@ -43,13 +43,10 @@ from src.got.node2.persistence import PersistenceMixin
 from src.got.node2.output import OutputMixin
 from src.got.node2.diagnostics import DiagnosticsMixin
 from src.got.node2.sector_tiers import (
-    DEFAULT_BOARD_MEMBERS,
-    DEFAULT_TDXHY,
     SCHEME_IND1_CONA2,
     SUPPORTED_SCHEMES,
     build_sector_tier_report,
-    load_board_members_raw,
-    load_leaf_industry_codes,
+    load_tier_metadata,
 )
 
 logger = logging.getLogger(__name__)
@@ -460,17 +457,21 @@ class SectorAnalysisNode(Node2Constants, DataMixin, FeaturesMixin, LifecycleMixi
         if scheme not in SUPPORTED_SCHEMES:
             logger.warning("[Node 2] 未知 tier scheme=%s，回退旧 v2", scheme)
             return None
-        members_path = (
-            os.getenv("GOT_NODE2_BOARD_MEMBERS") or str(DEFAULT_BOARD_MEMBERS)
+        members_path = os.getenv("GOT_NODE2_BOARD_MEMBERS") or None
+        tdxhy_path = os.getenv("GOT_NODE2_TDXHY") or None
+        metadata = load_tier_metadata(
+            as_of=getattr(supply, "as_of", None),
+            members_path=members_path,
+            tdxhy_path=tdxhy_path,
         )
-        tdxhy_path = os.getenv("GOT_NODE2_TDXHY") or str(DEFAULT_TDXHY)
-        members = load_board_members_raw(members_path)
-        leaf_codes = load_leaf_industry_codes(tdxhy_path)
+        members = metadata.members
+        leaf_codes = metadata.leaf_codes
         if not members or not leaf_codes:
             logger.warning(
-                "[Node 2] tier 元数据缺失（members=%s leaf=%s），回退旧 v2",
+                "[Node 2] tier 元数据缺失（members=%s leaf=%s source=%s），回退旧 v2",
                 bool(members),
                 bool(leaf_codes),
+                metadata.source,
             )
             return None
         report = build_sector_tier_report(
@@ -479,15 +480,19 @@ class SectorAnalysisNode(Node2Constants, DataMixin, FeaturesMixin, LifecycleMixi
             members,
             leaf_codes,
             scheme=scheme,
+            metadata_source=metadata.source,
+            as_of=metadata.as_of,
         )
         for detail in analyzed:
             detail.supply_tier = report.tiers.get(detail.code, "unclassified")
         logger.info(
-            "[Node 2] tier scheme=%s active=%s dormant=%s veto=%s",
+            "[Node 2] tier scheme=%s active=%s dormant=%s veto=%s source=%s as_of=%s",
             report.scheme,
             report.counts["active_core"],
             report.counts["dormant"],
             report.counts["veto_shell"],
+            report.metadata_source,
+            report.as_of,
         )
         return report
 

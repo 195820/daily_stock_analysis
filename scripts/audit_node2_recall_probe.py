@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
+# HISTORICAL READ-ONLY (2026-12-09 Node 6 v2.0): 依赖已退役的 Node 6 v2/v3/A6/埋伏/K30 接口，仅保留供历史审计阅读，不可直接运行；现行核心见 src/got/node6/regime.py + v5_defensive.py。
 """Phase 6c：阈值 population 召回探针（只读离线，不写生产）。
 
 预注册：`docs/got/archive/node2_node6/GOT_NODE2_PHASE6C_PREREGISTRATION_20261116.md`

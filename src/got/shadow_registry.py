@@ -82,23 +82,6 @@ class ShadowRecord:
 
 SHADOW_REGISTRY: dict[str, ShadowRecord] = {
     # ── gate：会改决策，且历史可复算/可回放；存量 legacy 必须带 waiver ──
-    "GOT_DISAGREEMENT_SHADOW": ShadowRecord(
-        env="GOT_DISAGREEMENT_SHADOW",
-        default="1",
-        kind="gate",
-        data_basis="replayable",
-        status="shadow",
-        artifact="conflict_summary_shadow + risk_override_shadow",
-        metric="回放一致率 + 11 类冲突覆盖",
-        min_samples=20,
-        max_days=20,
-        expiry="2026-11-30",
-        waiver=(
-            "legacy：回放 21/21 + 合成 9/9 已过；2026-11-04 负责人裁决："
-            "保持 shadow 至 11-30，不注入 T3"
-        ),
-        note="先做 bounded A/B / 合成用例；到期按结果 enable 或 retire。",
-    ),
     "GOT_THEME_LEDGER": ShadowRecord(
         env="GOT_THEME_LEDGER",
         default="off",
@@ -110,27 +93,6 @@ SHADOW_REGISTRY: dict[str, ShadowRecord] = {
         note=(
             "P1 账本只写观察产物（off 缺省）；影子期零决策改动。"
             "P2 若把 observation/setup 接入路由，必须改登记为 gate 并补 min_samples/expiry。"
-        ),
-    ),
-    "GOT_MARKET_THEME_SHADOW": ShadowRecord(
-        env="GOT_MARKET_THEME_SHADOW",
-        default="1",
-        kind="gate",
-        data_basis="backtestable",
-        status="enabled",
-        artifact="market_theme_shadow",
-        metric="题材阶段与主线的相关性验收",
-        min_samples=20,
-        max_days=20,
-        expiry="2026-11-30",
-        waiver=(
-            "legacy：2026-11-04 验收：21 非空日 / 21 status=ok / 真值违约 0（硬门槛 PASS）；"
-            "top5 strength 88.8 vs 全市场 50.2、同日相关 +0.35、同日主线重合 39.8%、"
-            "次日 20.4%、噪声 6.7%"
-        ),
-        note=(
-            "2026-11-04 负责人裁决 enable 试运行；ECS GOT_MARKET_THEME_ENABLED=1，"
-            "shadow 产物继续留痕；回滚=0。下个 --got 核对 market_theme 真值非空。"
         ),
     ),
     "AGENT_STOCK_REVIEW_SHADOW": ShadowRecord(
@@ -167,23 +129,6 @@ SHADOW_REGISTRY: dict[str, ShadowRecord] = {
         expiry="2026-12-31",
         waiver="legacy：26 天仅 1 次 reduce，触发条件过窄；先改触发/历史持仓回放",
         note="继续按天挂影子攒不到样本。",
-    ),
-    "NARRATIVE_CRITIC_SHADOW": ShadowRecord(
-        env="NARRATIVE_CRITIC_SHADOW",
-        default="true",
-        kind="gate",
-        data_basis="replayable",
-        status="shadow",
-        artifact="shadow_t2.json",
-        metric="drop 事件的误杀率 / 保留事件的兑现率",
-        min_samples=30,
-        max_days=20,
-        expiry="2026-11-30",
-        waiver=(
-            "legacy：2026-11-04 补 shadow_t2.json（event_id/verdict/reason/checks）；"
-            "尚无归档样本，误杀/兑现评估脚本待跑"
-        ),
-        note="artifact 已落；下个 Node 4 归档日产生首样本；无样本前不得转正。",
     ),
     "GOT_MOM_EXHAUST_MODE": ShadowRecord(
         env="GOT_MOM_EXHAUST_MODE",
@@ -467,46 +412,6 @@ SHADOW_REGISTRY: dict[str, ShadowRecord] = {
         metric="category_dist / 单类目超额",
         expiry="2026-12-31",
         note="归档短名单已有类目分布，可一次性 A/B；不是 gate 影子。",
-    ),
-
-    # ── v5-defensive：Node 2 供数 + Node 6 防御/唤醒中枢（2026-12-06）──
-    "GOT_NODE6_SEMANTIC_VERIFY_SHADOW": ShadowRecord(
-        env="GOT_NODE6_SEMANTIC_VERIFY_SHADOW",
-        default="0",
-        kind="gate",
-        data_basis="forward_only",
-        status="shadow",
-        artifact="shadow_node6_v5_defensive.json · meta.verify",
-        metric="四档标签分布 / 逻辑背离降权后续 5 日回撤规避率",
-        min_samples=10,
-        max_days=30,
-        expiry="2027-01-20",
-        note=(
-            "仅 GOT_NODE6_CORE=v5_defensive 且显式 =1 时调用 LLM；缺省 0 不产生调用。"
-            "只对精评小池（active_core ∪ 唤醒）核验，不输出绝对排序分；"
-            "标签只降级 caution，不硬删板块/成分股。"
-        ),
-    ),
-    "GOT_NODE6_SHADOW": ShadowRecord(
-        env="GOT_NODE6_SHADOW",
-        default="1",
-        kind="gate",
-        data_basis="forward_only",
-        status="shadow",
-        artifact="shadow_node6_v5_defensive.json",
-        metric=(
-            "前瞻 15–20 日：①持仓红灯后续5日回撤规避率；②veto_shell/negative_catalyst "
-            "剔除标的负尾规避率；③dormant 唤醒事件匹配准确度；④弱市日 actionable=0 执行率"
-        ),
-        min_samples=15,
-        max_days=30,
-        expiry="2027-01-20",
-        note=(
-            "仅 GOT_NODE6_CORE=v5_defensive 时读取；=1（缺省）时 v5 只算并落影子产物，"
-            "生产仍按 v2 输出；=0 才让 v5 生效。默认 v2 生产零侵入。"
-            "到期按四项前瞻读数决定 enable 或 retire，不做 2026 OOS 调参。"
-            "产物已登记 archive.PRE_ARCHIVE_ARTIFACTS，避免同日归档原子替换删除。"
-        ),
     ),
 
     # ── dead：已转正/删除，保留仅防复活 ──

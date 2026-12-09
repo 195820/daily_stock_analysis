@@ -1,13 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-Phase 1 单元测试：Node 3 资金面多窗口 + 吸筹闸门三档 + Schema 向后兼容。
+Phase 1 单元测试：Node 3 资金面多窗口 + Schema 向后兼容。
 
 覆盖：
 1. load_capital_flow_series 归档回读
 2. _score_sector_flow 多窗口扩展字段
-3. _check_accumulation_gate 四档判定
-4. AmbushCandidate accum_strength 向后兼容
-5. load_capital_flow_series(require_clean=True) 剔除 THS 残缺日（2026-12-08 P0）
+3. AmbushCandidate accum_strength 向后兼容
+4. load_capital_flow_series(require_clean=True) 剔除 THS 残缺日（2026-12-08 P0）
 
 （缺陷③A：原 _score_dde 测试类已随 DDE 维度摘除删除）
 """
@@ -106,100 +105,6 @@ class TestScoreSectorFlowMultiday(unittest.TestCase):
         node = CapitalAnalysisNode()
         _, ev = node._score_sector_flow(self._make_data(), sector_context=None)
         self.assertEqual(ev["mainline_consistency_days"], {})
-
-
-class TestAccumulationGateTiers(unittest.TestCase):
-    """测试 _check_accumulation_gate 四档判定。"""
-
-    def setUp(self):
-        from src.got.nodes.aggregator import AggregatorNode
-        self.node = AggregatorNode(use_mock=True)
-
-    def _make_capital(self, sector_flow_all, sector_flow_all_3d=None):
-        """构造带指定板块资金的 CapitalContext mock。"""
-        from src.got.schemas import CapitalContext, CapitalEvidence
-        ev = CapitalEvidence(
-            sector_flow={
-                "score": 0.1,
-                "sector_flow_all": sector_flow_all,
-                "sector_flow_all_3d": sector_flow_all_3d or {},
-                "top_concepts": [],
-                "top_industries": [],
-                "mainline_bonus": False,
-                "timestamp": "mock",
-            }
-        )
-        return CapitalContext(
-            status="normal",
-            institutional_attitude="neutral",
-            institutional_score=0.0,
-            evidence=ev,
-        )
-
-    def test_weak_today_positive_only(self):
-        """当日正流入但无 3d 数据 → weak。"""
-        from src.got.nodes.aggregator import AggregatorNode
-        capital = self._make_capital({"半导体": 10.0})
-        with patch("src.got.persistence.load_capital_flow_series", return_value=({}, [])):
-            passed, detail, strength, _evidence = self.node._check_accumulation_gate("半导体", capital)
-        self.assertTrue(passed)
-        self.assertEqual(strength, "weak")
-
-    def test_medium_3d_positive(self):
-        """3d 日均正流入 → medium。"""
-        from src.got.nodes.aggregator import AggregatorNode
-        capital = self._make_capital(
-            {"半导体": 10.0},
-            sector_flow_all_3d={"半导体": 5.0},
-        )
-        # Mock archive to return no consecutive data (so falls to medium)
-        mock_series = {"半导体": [("20260825", -3.0), ("20260826", 8.0), ("20260827", 10.0)]}
-        with patch("src.got.persistence.load_capital_flow_series", return_value=(mock_series, [])):
-            passed, detail, strength, _evidence = self.node._check_accumulation_gate("半导体", capital)
-        self.assertTrue(passed)
-        self.assertEqual(strength, "medium")
-
-    def test_strong_consecutive_3_days(self):
-        """连续 3 日正流入 → strong。"""
-        from src.got.nodes.aggregator import AggregatorNode
-        capital = self._make_capital(
-            {"半导体": 10.0},
-            sector_flow_all_3d={"半导体": 5.0},
-        )
-        mock_series = {"半导体": [("20260825", 3.0), ("20260826", 8.0), ("20260827", 10.0)]}
-        with patch("src.got.persistence.load_capital_flow_series", return_value=(mock_series, [])):
-            passed, detail, strength, _evidence = self.node._check_accumulation_gate("半导体", capital)
-        self.assertTrue(passed)
-        self.assertEqual(strength, "strong")
-        self.assertIn("3", detail)  # 应含连续天数
-
-    def test_negative_today_fails(self):
-        """当日负流入 → 闸门失败。"""
-        from src.got.nodes.aggregator import AggregatorNode
-        capital = self._make_capital({"半导体": -10.0})
-        passed, detail, strength, _evidence = self.node._check_accumulation_gate("半导体", capital)
-        self.assertFalse(passed)
-
-    def test_missing_sector_flow_fails(self):
-        """资金面数据缺失 → 闸门失败 + missing 三态（区分无信号与坏信号，调用方应转观察而非否决）。"""
-        from src.got.nodes.aggregator import AggregatorNode
-        from src.got.schemas import CapitalContext, CapitalEvidence
-        capital = CapitalContext(
-            status="failed",
-            institutional_attitude="neutral",
-            institutional_score=0.0,
-            evidence=CapitalEvidence(),
-        )
-        passed, detail, strength, _evidence = self.node._check_accumulation_gate("半导体", capital)
-        self.assertFalse(passed)
-        self.assertEqual(strength, "missing")
-
-    def test_unknown_sector_returns_missing(self):
-        """板块不在资金流覆盖且无别名映射 → missing 而非 legacy。"""
-        capital = self._make_capital({"半导体": -10.0})
-        passed, detail, strength, _evidence = self.node._check_accumulation_gate("量子面料", capital)
-        self.assertFalse(passed)
-        self.assertEqual(strength, "missing")
 
 
 class TestAmbushCandidateBackwardCompat(unittest.TestCase):

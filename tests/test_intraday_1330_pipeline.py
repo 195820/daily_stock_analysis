@@ -166,13 +166,18 @@ def test_defensive_supply_loads_without_got_package_import():
     assert hasattr(supply, "load_board_members")
 
 
-def test_got_env_sets_explicit_shadow_and_semantic_flags():
-    env = module._got_env("2026-12-08", semantic_verify=True)
-    assert env["GOT_NODE6_CORE"] == "v5_defensive"
-    assert env["GOT_NODE6_SHADOW"] == "1"
+def test_got_env_sets_only_supply_date(monkeypatch):
+    retired = (
+        "GOT_NODE6_CORE",
+        "GOT_NODE6_SHADOW",
+        "GOT_NODE6_SEMANTIC_VERIFY_SHADOW",
+    )
+    for key in retired:
+        monkeypatch.delenv(key, raising=False)
+    env = module._got_env("2026-12-08")
     assert env["GOT_DEFENSIVE_SUPPLY_DATE"] == "2026-12-08"
-    assert env["GOT_NODE6_SEMANTIC_VERIFY_SHADOW"] == "1"
-    assert "GOT_NODE6_SEMANTIC_VERIFY_SHADOW" not in module._got_env("2026-12-08")
+    for key in retired:
+        assert key not in env
 
 
 def test_run_got_refuses_bootstrap_only_window(tmp_path: Path):

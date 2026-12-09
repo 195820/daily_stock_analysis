@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+# HISTORICAL READ-ONLY (2026-12-09 Node 6 v2.0): 依赖已退役的 Node 6 v2/v3/A6/埋伏/K30 接口，仅保留供历史审计阅读，不可直接运行；现行核心见 src/got/node6/regime.py + v5_defensive.py。
 """家族簇（K 线聚类 → 家族 identity）历史回测：链式重放归档日，比对规则层产线差异。
 
 口径

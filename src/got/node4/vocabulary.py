@@ -6,8 +6,9 @@ leaf industry 108 + concept 206 = 314。父级 ``raw_hierarchy``（21）与
 风格 ``excluded_meta``（4）一律不得进入 Node 4 词表，防止下游把父级/风格板
 当成可归属的 314 白名单。
 
-``split_universe`` 的入参口径（``load_board_members_raw`` / ``load_leaf_industry_codes``）
-由 Node 2 单一权威源提供，本模块只做只读投影，不新增、不改写任何板块身份。
+``split_universe`` 的入参口径（``load_tier_metadata`` 返回的 ``members`` /
+``leaf_codes``）由 Node 2 单一权威源提供，本模块只做只读投影，不新增、
+不改写任何板块身份。
 """
 
 from __future__ import annotations
@@ -18,8 +19,7 @@ from typing import Any, Optional
 
 from src.got.family_keywords import FAMILY_KEYWORDS
 from src.got.node2.sector_tiers import (
-    load_board_members_raw,
-    load_leaf_industry_codes,
+    load_tier_metadata,
     split_universe,
 )
 
@@ -154,16 +154,13 @@ def load_board_vocabulary(
 ) -> BoardVocabulary:
     """加载 Node 2 定稿 314 板块词表；任何异常 fail-open 返回空词表。"""
     try:
-        members = (
-            load_board_members_raw(members_path)
-            if members_path is not None
-            else load_board_members_raw()
+        metadata = load_tier_metadata(
+            as_of=as_of,
+            members_path=members_path,
+            tdxhy_path=tdxhy_path,
         )
-        leaf_codes = (
-            load_leaf_industry_codes(tdxhy_path)
-            if tdxhy_path is not None
-            else load_leaf_industry_codes()
-        )
+        members = metadata.members
+        leaf_codes = metadata.leaf_codes
         universe = split_universe(members, leaf_codes)
     except Exception as exc:
         logger.warning("[Node 4] 314 词表加载失败（fail-open 空词表）: %s", exc)
@@ -248,9 +245,9 @@ def load_board_vocabulary(
         "industry": industry_count,
         "concept": concept_count,
         "members_loaded": bool(members),
-        "as_of": str(as_of) if as_of else None,
+        "as_of": metadata.as_of or (str(as_of) if as_of else None),
         "error": None,
-        "source": "node2:sector_tiers",
+        "source": metadata.source,
         "partition": universe.get("partition") or {},
     }
     if not entries:

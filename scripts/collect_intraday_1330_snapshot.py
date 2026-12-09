@@ -12,8 +12,7 @@ Stage 3 must run on fresh 13:30 data, not on the stale `v7_panel.parquet`
 3. writes one atomic `<date>.parquet` snapshot under `data/intraday_1330/`;
 4. optionally builds a 75-trading-day window (fresh + bootstrap warm-up),
    writes `data/defensive_supply/<date>.json`;
-5. optionally runs `main.py --got` with
-   `GOT_NODE6_CORE=v5_defensive GOT_NODE6_SHADOW=1`.
+5. optionally runs `main.py --got` on the v5-defensive default core.
 
 The bootstrap panel is only a warm-up source for the first 60 days of rolling
 features. Fresh rows always win on duplicate dates; metadata records exactly
@@ -28,7 +27,7 @@ Usage
     # after the collector already wrote today's parquet
     python scripts/collect_intraday_1330_snapshot.py --skip-fetch --build-supply
 
-    # full shadow run after close
+    # full GOT run after close
     python scripts/collect_intraday_1330_snapshot.py --skip-fetch --build-supply --run-got
 
     # smoke check without writing
@@ -653,13 +652,9 @@ def build_supply(
     }
 
 
-def _got_env(as_of: str, *, semantic_verify: bool = False) -> dict[str, str]:
+def _got_env(as_of: str) -> dict[str, str]:
     env = os.environ.copy()
-    env["GOT_NODE6_CORE"] = "v5_defensive"
-    env["GOT_NODE6_SHADOW"] = "1"
     env["GOT_DEFENSIVE_SUPPLY_DATE"] = str(as_of)[:10]
-    if semantic_verify:
-        env["GOT_NODE6_SEMANTIC_VERIFY_SHADOW"] = "1"
     return env
 
 
@@ -667,10 +662,8 @@ def _run_got(
     as_of: str,
     got_args: Sequence[str],
     timeout: int,
-    *,
-    semantic_verify: bool = False,
 ) -> None:
-    env = _got_env(as_of, semantic_verify=semantic_verify)
+    env = _got_env(as_of)
     command = [sys.executable, str(ROOT / "main.py"), "--got", *got_args]
     result = subprocess.run(
         command,
@@ -679,7 +672,7 @@ def _run_got(
         timeout=timeout,
     )
     if result.returncode != 0:
-        raise SystemExit(f"GOT shadow run failed with code {result.returncode}")
+        raise SystemExit(f"GOT run failed with code {result.returncode}")
 
 
 def _verify_flow(as_of: str) -> dict[str, Any]:
@@ -741,12 +734,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="explicitly allow the mutable static table when today's PIT snapshot is absent",
     )
     parser.add_argument("--require-fresh", action="store_true", help="require a fresh snapshot for --date")
-    parser.add_argument("--run-got", action="store_true", help="run main.py --got with v5 shadow env")
-    parser.add_argument(
-        "--semantic-verify",
-        action="store_true",
-        help="with --run-got, set GOT_NODE6_SEMANTIC_VERIFY_SHADOW=1",
-    )
+    parser.add_argument("--run-got", action="store_true", help="run main.py --got (v5-defensive default core)")
     parser.add_argument("--got-args", default="", help="extra args for main.py --got")
     parser.add_argument("--got-timeout", type=int, default=5400)
     parser.add_argument("--verify-flow", action="store_true", help="check Node 3 sector_flow_metrics")
@@ -818,7 +806,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"fresh={len(window_meta['fresh_dates'])} "
         f"bootstrap={len(window_meta['bootstrap_dates'])}"
     )
-    # A GOT shadow run must never be backed by the bootstrap warm-up alone.
+    # A GOT run must never be backed by the bootstrap warm-up alone.
     # Without this check, a stale panel could masquerade as a fresh snapshot.
     if args.require_fresh or args.run_got:
         if as_of not in set(window_meta["fresh_dates"]):
@@ -856,9 +844,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             as_of,
             shlex.split(args.got_args),
             int(args.got_timeout),
-            semantic_verify=bool(args.semantic_verify),
         )
-        print(f"[1330] GOT shadow finished for {as_of}")
+        print(f"[1330] GOT finished for {as_of}")
 
     if args.verify_flow:
         result = _verify_flow(as_of)

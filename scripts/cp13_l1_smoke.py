@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+# HISTORICAL READ-ONLY (2026-12-09 Node 6 v2.0): 依赖已退役的 Node 6 v2/v3/A6/埋伏/K30 接口，仅保留供历史审计阅读，不可直接运行；现行核心见 src/got/node6/regime.py + v5_defensive.py。
 """C-P13 阶段1 冒烟验证：L1 检索接地的已知病例核对（矩阵跑批的前置闸门）。
 
 背景（docs/got/archive/cp13_grounding_pipeline_research_20260926.md §1/§5.3）：

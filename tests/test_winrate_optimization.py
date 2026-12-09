@@ -2,7 +2,7 @@
 """GOT 选股胜率优化 4 步（win_rate_optimization_plan.md）回归测试。
 
 覆盖：
-- Step 1: Node 6 `_compute_market_regime` 消费 attack_power 双档熔断
+- Step 1: Node 6 `compute_market_regime` 消费 attack_power 双档熔断
 - Step 2: `_lifecycle_priority_score` acceleration 按 day 衰减
 - Step 3: `_score_candidates` 资金确认硬闸门（capital < 35 不得 buy_trend）
 - Step 4: `_score_candidates` 过热降权半幅传导到 composite
@@ -31,7 +31,7 @@ def _regime_inputs(
     sentiment_stage="neutral",
     sentiment_momentum=0.0,
 ):
-    """构造 _compute_market_regime 的 5 个 context（MagicMock，仅设被读字段）。
+    """构造 compute_market_regime 的 5 个 context（MagicMock，仅设被读字段）。
 
     默认参数下（attack_power 除外）regime_score 计算为：
       无趋势(adx<=25): tech_score*0.2 = -0.08
@@ -69,11 +69,11 @@ def _regime_inputs(
 
 
 class TestStep1AttackPowerCircuitBreaker(unittest.TestCase):
-    """Step 1：attack_power 双档熔断（`_compute_market_regime`）。"""
+    """Step 1：attack_power 双档熔断（`compute_market_regime`）。"""
 
     def setUp(self):
-        from src.got.nodes.aggregator import AggregatorNode
-        self.compute = AggregatorNode._compute_market_regime
+        from src.got.node6.regime import compute_market_regime
+        self.compute = compute_market_regime
 
     def test_band2_breaks_bull_to_transition(self):
         """(a) attack_power=0.17 → 档 2 把 bull 压回 transition。"""

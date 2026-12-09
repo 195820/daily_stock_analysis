@@ -134,6 +134,48 @@ def _to_float(value: Any, default: float = 0.0) -> float:
         return default
 
 
+def _norm_member_code(value: Any) -> str:
+    """成分代码归一化（`_norm_code` 同口径：纯数字补足 6 位）。"""
+    text = str(value).strip()
+    if text.isdigit():
+        return text.zfill(6)
+    return text
+
+
+def _board_code_index(as_of: Optional[date]) -> dict[str, list[str]]:
+    """当日 PIT 成分表反查：``{stock_code: [board_code, ...]}``（确定性，不经名称模糊匹配）。
+
+    读取 `src.got.node2.sector_tiers.load_tier_metadata`（PIT 优先、缺失回退缓存），
+    反转 ``meta.members = {board_code: {"codes": [...]}}``。任何异常（模块缺失、
+    磁盘快照缺失、结构不符）一律 warning + 空索引，不阻断 Phase 1。
+    """
+    try:
+        from src.got.node2.sector_tiers import load_tier_metadata
+
+        meta = load_tier_metadata(as_of=(as_of or date.today()))
+        members = getattr(meta, "members", None) or {}
+        if not isinstance(members, dict):
+            logger.warning("[Holdings] PIT 成分表结构异常（members 非 dict），board_codes 留空")
+            return {}
+
+        inverted: dict[str, set[str]] = {}
+        for board_code, payload in members.items():
+            board = str(board_code).strip()
+            if not board:
+                continue
+            codes = payload.get("codes") if isinstance(payload, dict) else getattr(payload, "codes", None)
+            if not codes:
+                continue
+            for code in codes:
+                stock = _norm_member_code(code)
+                if stock:
+                    inverted.setdefault(stock, set()).add(board)
+        return {symbol: sorted(boards) for symbol, boards in inverted.items()}
+    except Exception as exc:  # noqa: BLE001 — 供数失败降级为空索引，绝不阻断
+        logger.warning("[Holdings] PIT 成分表反查失败（board_codes 留空）: %s", exc)
+        return {}
+
+
 def build_holdings_context(
     as_of: Optional[date] = None,
     portfolio: Optional[dict[str, Any]] = None,
@@ -167,6 +209,7 @@ def build_holdings_context(
         return HoldingsContext(status="empty", generated_at=datetime.now())
 
     symbols = [str(p.get("symbol") or "") for p in raw_positions if p.get("symbol")]
+    board_index = _board_code_index(as_of)
     theses = _load_theses(symbols, session=session)
     ambush_symbols = _load_ambush_symbols(symbols, session=session)
 
@@ -206,8 +249,14 @@ def build_holdings_context(
             sector_name=sector_name,
             catalyst_event_id=catalyst_id,
             entry_source=entry_source,
+            board_codes=board_index.get(symbol, []),
         ))
 
+    zero_board = sum(1 for p in positions if not p.board_codes)
+    logger.info(
+        "[Holdings] PIT 成分反查: %d/%d 只持仓命中 board_code（%d 只留空）",
+        len(positions) - zero_board, len(positions), zero_board,
+    )
     logger.info(
         "[Holdings] 持仓上下文: %d 只持仓, %d 个板块诉求, %d 个催化剂锚（入口锚 %s）",
         len(positions), len(sector_wishes), len(catalyst_ids), source_counts,

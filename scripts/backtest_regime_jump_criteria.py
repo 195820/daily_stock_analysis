@@ -11,8 +11,8 @@
 - 不可替代：判据④零决策红线（GOT_REGIME_JUMP_SHADOW 关闭日输出逐字节一致）+
   clock_start=2026-10-16 的 5 交易日生产读数。
 
-模型：s_t = argmin_s [ |raw_t − θ_s| + λ·1{s_t ≠ s_{t-1}} ]（aggregator.py:857
-_jump_argmin/_raw_threshold_state 直读复用，θ=±0.3、λ=0.25 与生产同参）。
+模型：s_t = argmin_s [ |raw_t − θ_s| + λ·1{s_t ≠ s_{t-1}} ]（src/got/node6/regime.py
+jump_argmin/raw_threshold_state 直读复用，θ=±0.3、λ=0.25 与生产同参）。
 
 输入：55 日归档 unified.json → market_regime（raw: raw_regime_score 优先，
 macro_overlay 正则回退 2 位小数）+ confirmed regime。
@@ -35,7 +35,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.got.nodes.aggregator import AggregatorNode  # noqa: E402  纯函数直读复用
+from src.got.node6.regime import jump_argmin, raw_threshold_state  # noqa: E402  纯函数直读复用
 from src.got.catalyst_config import REGIME_JUMP_LAMBDA  # noqa: E402
 
 OUT_DIR = PROJECT_ROOT / ".review_tmp"
@@ -77,10 +77,10 @@ def replay_jump(rows: list[dict]) -> list[str]:
     prev: str | None = None
     for r in rows:
         if prev is None:
-            prev = AggregatorNode._raw_threshold_state(r["raw"])
+            prev = raw_threshold_state(r["raw"])
             states.append(prev)
             continue
-        s, _ = AggregatorNode._jump_argmin(r["raw"], prev, REGIME_JUMP_LAMBDA)
+        s, _ = jump_argmin(r["raw"], prev, REGIME_JUMP_LAMBDA)
         states.append(s)
         prev = s
     return states
@@ -100,7 +100,7 @@ def main() -> int:
     sigma_diff = statistics.stdev(raws[i] - raws[i - 1] for i in range(1, len(raws)))
 
     jump = replay_jump(rows)
-    base = [AggregatorNode._raw_threshold_state(r) for r in raws]  # 无记忆基线（λ=0 极限）
+    base = [raw_threshold_state(r) for r in raws]  # 无记忆基线（λ=0 极限）
     confirmed = [r["confirmed"] for r in rows]
 
     # 钉死期检测（confirmed 连续 transition ≥10 归档日）
@@ -182,7 +182,7 @@ def main() -> int:
         "# #14 ④ regime jump — 判据①②③④离线回测台账",
         "",
         f"- 生成：{date.today().isoformat()}｜模型：s_t=argmin[|raw−θ|+λ·1{{s≠s_prev}}]，"
-        f"θ=±0.3 λ={REGIME_JUMP_LAMBDA}（与生产同参，_jump_argmin 直读复用）",
+        f"θ=±0.3 λ={REGIME_JUMP_LAMBDA}（与生产同参，jump_argmin 直读复用）",
         f"- 序列：{len(rows)} 归档日（{days[0]}–{days[-1]}）；σ(daily-diff)={sigma_diff:.3f}；"
         f"raw 精度：macro_overlay 正则 2 位小数",
         f"- 数据覆盖：0805–1015 归档窗共 48 日，其中 0911/0912/1010 无 `unified.json` → **{len(rows)} 日可得**"

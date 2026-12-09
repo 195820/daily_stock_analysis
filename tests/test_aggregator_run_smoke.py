@@ -1,138 +1,165 @@
 # -*- coding: utf-8 -*-
-"""Node 6 run() 级冒烟测试（批次 5 审查修复 #2）。
+"""Node 6 v5-defensive 薄壳 run() 冒烟。
 
-背景：批次 5 审查发现 aggregator.run() 内裸 `os.getenv` 因缺模块级 `import os`
-而 NameError 崩溃，但 25 个新测试全为静态方法级，全仓库无 run() 级测试，
-导致该缺陷在生产合入且域回归 86 passed 未捕获。本文件补上该盲区：
-以最小合法 context 走完 `AggregatorNode.run(replay_mode=True)`，
-断言产出 UnifiedContext 且批次 5 影子字段非空。
-
-replay_mode=True：跳过状态机/持久化/EMA/监控/glue 落盘副作用，零外部 IO。
+覆盖：replay 路径不产生持久化/防御产物、v5 结果拆分（confirmed vs holdings）、
+退役字段安全空默认、A6 语义关系为空、mock 输出仍可用。
 """
 
-from src.got.schemas import (
-    CapitalContext,
-    KeyLevels,
-    MarketContext,
-    NewsContext,
-    RegimeMetadata,
-    SentimentContext,
-    SectorContext,
-    Signal,
-    StyleSignal,
-    TechGrowthSignal,
-    TimeframeGOTResult,
-    TimeframeSignals,
-)
+from __future__ import annotations
+
+import asyncio
+from datetime import date
+from types import SimpleNamespace
+
+import src.got.nodes.aggregator as agg
+from src.got.node6.v5_defensive import V5Result
+from src.got.schemas import MarketRegime, SectorIntel
 
 
-def _market_ctx() -> MarketContext:
-    sig = Signal(trend="bullish", score=0.5)
-    signals = TimeframeSignals(short_term=sig, medium_term=sig, long_term=sig)
-    style = StyleSignal(trend="bullish", score=0.5, signals=signals)
-    tech = TechGrowthSignal(
-        trend="bullish",
-        score=0.6,
-        signals=signals,
-        timeframe_got=TimeframeGOTResult(unified_trend="bullish", unified_score=0.6),
-        regime_metadata=RegimeMetadata(
-            adx_value=25.0, regime="trending", volatility_regime="normal",
-        ),
+D0 = date(2026, 12, 4)
+
+REGIME = MarketRegime(regime="bull", risk_budget=0.6, macro_overlay="smoke")
+
+
+def _intel(
+    name: str,
+    code: str,
+    *,
+    role: str,
+    classification: str,
+    confidence: float,
+) -> SectorIntel:
+    return SectorIntel(
+        sector_name=name,
+        sector_code=code,
+        sector_role=role,
+        classification=classification,
+        confidence=confidence,
+        composite_score=70.0 if classification == "actionable" else 40.0,
+        frame_group="测试家族",
+        policy_version="v5_defensive",
     )
-    return MarketContext(
-        tech_growth=tech,
-        mid_small_cap=style,
-        large_cap=style,
+
+
+def _v5_result() -> V5Result:
+    # 一条 actionable（主线）+ 一条 watch（持仓角色）→ 验证 holdings 拆分。
+    return V5Result(
+        intels=[
+            _intel("板块甲", "880001", role="mainline", classification="actionable", confidence=0.8),
+            _intel("板块乙", "880002", role="holding", classification="watch", confidence=0.4),
+        ],
+        watch_alerts=[
+            {
+                "code": "000001",
+                "name": "持仓股",
+                "level": "alert",
+                "reasons": ["stock_veto_red"],
+            },
+        ],
+        meta={
+            "status": "ok",
+            "counts": {"actionable": 1, "caution": 0, "watch": 1, "exclude": 0},
+            "capital_state_mode": "confirming",
+            "capital_coverage": 0.75,
+            "capital_degraded": False,
+            "verify": {"status": "resonance_confirm", "llm_status": "ok"},
+            "woken_dormant": ["板块乙"],
+            "soft_downgrade": [],
+            "aperture_size": 2,
+            "features_size": 2,
+            "holdings_size": 1,
+            "excluded": {},
+        },
         position_limit=0.6,
-        confidence=0.7,
-        key_levels=KeyLevels(),
     )
 
 
-def _capital_ctx() -> CapitalContext:
-    return CapitalContext(
-        status="normal",
-        institutional_attitude="neutral",
-        institutional_score=0.1,
+def _contexts():
+    market = SimpleNamespace(position_limit=0.6)
+    sector = SimpleNamespace(
+        defensive_supply={"stocks": {}}, features=[], sector_tiers={},
+    )
+    capital = SimpleNamespace(
+        status="normal", evidence=None, board_capital_state=None,
+    )
+    news = SimpleNamespace(
+        status="normal", key_risks=["风险A"], macro_events=[], concept_suggestions=[],
+    )
+    sentiment = SimpleNamespace(status="normal")
+    holdings = SimpleNamespace(positions=[SimpleNamespace(symbol="000001", name="持仓股")])
+    return market, sector, capital, news, sentiment, holdings
+
+
+def test_run_replay_builds_v5_unified_context(monkeypatch):
+    calls = {"write": [], "payload": []}
+
+    def _fake_build(**kwargs):
+        return _v5_result()
+
+    monkeypatch.setattr(agg, "build_v5_defensive", _fake_build)
+    monkeypatch.setattr(agg, "compute_market_regime", lambda *args: REGIME)
+    monkeypatch.setattr(
+        agg, "write_defensive_artifact",
+        lambda *args, **kwargs: calls["write"].append((args, kwargs)),
+    )
+    monkeypatch.setattr(
+        agg, "build_artifact_payload",
+        lambda *args, **kwargs: calls["payload"].append((args, kwargs)) or {},
     )
 
-
-def _news_ctx() -> NewsContext:
-    return NewsContext(overall_impact="neutral", impact_score=0.0)
-
-
-def _sentiment_ctx() -> SentimentContext:
-    return SentimentContext(
-        overall_sentiment="neutral",
-        sentiment_score=0.0,
-        sentiment_stage="recovery",
-        signal_confidence=0.5,
-    )
-
-
-def test_run_smoke_produces_unified_context_with_batch5_shadow():
-    """run() 冒烟：批次 5 审查修复 #2 的回归锚点。
-
-    修复前：run() 在 L326/L397 裸 os.getenv 因缺模块级 import os 抛 NameError，
-    本测试是仓库首个覆盖 run() 主路径的测试，修复前必失败（NameError），
-    修复后必须产出含 3b/4b 影子字段的 UnifiedContext。
-    """
-    import asyncio
-
-    from src.got.nodes.aggregator import AggregatorNode
-
-    # use_mock=False：默认 True 会在 run() 入口短路返回 _mock_output()，走不到批次 5 段
-    node = AggregatorNode(use_mock=False)
+    market, sector, capital, news, sentiment, holdings = _contexts()
+    node = agg.AggregatorNode(use_mock=False)
     unified = asyncio.run(node.run(
-        _market_ctx(),
-        SectorContext(),
-        _capital_ctx(),
-        _news_ctx(),
-        _sentiment_ctx(),
-        replay_mode=True,
+        market, sector, capital, news, sentiment,
+        replay_mode=True, run_date=D0, holdings=holdings,
     ))
 
-    # 主产物健全性
-    assert unified.status in ("normal", "manual_review_required")
-    assert 0.0 <= unified.overall_confidence <= 1.0
+    # 主产物
+    assert unified.node6_policy_version == "v5_defensive"
+    assert unified.node6_v3_meta is None
+    assert unified.glue_status == "a6_retired"
+    assert unified.glue_consumed is False
+    assert unified.unified_signal == "bullish"
+    assert unified.final_position_limit == 0.6
+    assert unified.overall_confidence == 0.8  # 仅 actionable 参与
+    assert [i.sector_name for i in unified.confirmed_sectors] == ["板块甲"]
+    assert [i.sector_name for i in unified.holdings_intel] == ["板块乙"]
+    assert unified.node6_v5_meta["status"] == "ok"
+    assert unified.node6_v5_meta["watch_alerts"][0]["level"] == "alert"
+    assert {row["code"] for row in unified.board_identity} == {"880001", "880002"}
+    assert any("持仓alert" in risk or "stock_veto_red" in risk for risk in unified.key_risks)
+
+    # 退役字段安全空默认
+    assert unified.contradictions == []
+    assert unified.common_root_cause is None
+    assert unified.temporal_inconsistencies == []
+    assert unified.ambush_pool == []
+    assert unified.ambush_reservoir == []
+    assert unified.ambush_veto_log == []
+    assert unified.ambush_lane_validation is None
+    assert unified.ambush_gate_funnel is None
+    assert unified.ambush_reservoir_overflow is None
+    assert unified.crowded_families == []
+    assert unified.mainline_endurance == []
+    assert unified.family_suppression == []
+    assert unified.family_cluster_shadow is None
+    assert unified.cross_node_signals == []
+    assert unified.capital_divergence is None
+    assert unified.market_theme_shadow is None
+    assert unified.market_theme is None
+    assert unified.conflict_summary_shadow is None
+
+    # A6 已退役，语义关系保持空。
+    assert node._semantic_relations == {}
+    # replay 不落防御产物、不构造 payload。
+    assert calls == {"write": [], "payload": []}
+
+
+def test_mock_output_still_valid():
+    node = agg.AggregatorNode(use_mock=True)
+    unified = node._mock_output()
+    assert unified.node6_policy_version == "v5_defensive"
+    assert unified.glue_status == "a6_retired"
+    assert len(unified.confirmed_sectors) == 2
+    assert unified.confirmed_sectors[0].policy_version == "v5_defensive"
     assert 0.0 <= unified.final_position_limit <= 1.0
-
-    # 批次 5 影子观测（默认 GOT_DISAGREEMENT_SHADOW=1 / GOT_MARKET_THEME_SHADOW=1）
-    assert unified.conflict_summary_shadow is not None, "3b 分歧摘要影子字段不应为空"
-    assert "conflict_type" in unified.conflict_summary_shadow
-    assert unified.market_theme_shadow is not None, "4b 市场结构影子字段不应为空"
-    assert "status" in unified.market_theme_shadow
-
-
-def test_run_rejects_a6_disabled():
-    """run() 级语义锁：`GOT_A6_ENABLED=false` 是 **fail-fast，不是回滚**（2026-10-12）。
-
-    背景：`catalyst_config.py` 与【backlog】§4.3 曾四处声称“设 false 即可回到影子期
-    『归档不消费』”。逐行核代码不成立：`aggregator.run()` 入口对 `not GOT_A6_ENABLED`
-    直接 raise RuntimeError；`AGENT_SEMANTIC_GLUE_ENABLED=false` 同一句式 raise；
-    `AGENT_SEMANTIC_GLUE_SHADOW=true` 只改日志与 `[SHADOW]` 标记、不拦 Pass 1.5 消费。
-    且规则侧三件套已随 A6 阶段 2（2026-09-26）退役 ⇒ 已无“影子期行为”可回。
-
-    另 `test_a6_wiring.py::TestC3` 直接调 `_build_sector_intel` 而绕开了本守卫，所以它绿
-    并不能证明可回滚——本用例负责把“真实入口行为”钉住：若日后有人静默去掉 raise 或反向
-    开放热回退，本用例先响，强制他回去同步 §4.3 / §8 #15 与回滚叙述。
-    """
-    import asyncio
-
-    import pytest
-
-    from src.got.nodes.aggregator import AggregatorNode
-
-    node = AggregatorNode(use_mock=False)
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr("src.got.nodes.aggregator.GOT_A6_ENABLED", False)
-        with pytest.raises(RuntimeError, match="GOT_A6_ENABLED"):
-            asyncio.run(node.run(
-                _market_ctx(),
-                SectorContext(),
-                _capital_ctx(),
-                _news_ctx(),
-                _sentiment_ctx(),
-                replay_mode=True,
-            ))
-

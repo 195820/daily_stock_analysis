@@ -14,6 +14,10 @@
 成分表 + ``tdxhy.cfg``；缺失任一项时调用方应保持旧 v2 行为，不得静默把
 整个候选池清空。
 
+词表元数据（Node 2/3/4/6 共用单一入口）：``load_tier_metadata`` 优先读
+``data/pit/tdx/<as_of>``，缺失时显式回退 ``data/_replay`` 并打标
+``replay_fallback:<as_of>``；未传 ``as_of`` 时保持旧 replay 口径。
+
 环境开关（由 ``SectorAnalysisNode`` 读取）：
 - ``GOT_NODE2_TIER_SCHEME``：缺省 ``ind1_cona2``；``v2`` / ``off`` 回退旧候选池。
 - ``GOT_NODE2_BOARD_MEMBERS`` / ``GOT_NODE2_TDXHY``：覆盖本地元数据路径。
@@ -23,8 +27,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
@@ -50,6 +56,21 @@ CON_A2_WIDE_RATIO = 0.30
 ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_BOARD_MEMBERS = ROOT / "data" / "_replay" / "tdx_board_constituents.json"
 DEFAULT_TDXHY = ROOT / "data" / "_replay" / "_v5_tdx_parts" / "tdxhy.cfg"
+DEFAULT_PIT_ROOT = ROOT / "data" / "pit" / "tdx"
+PIT_BOARD_MEMBERS_NAME = "tdx_board_constituents.json"
+PIT_TDXHY_NAME = "tdxhy.cfg"
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class TierMetadata:
+    """某一交易日的板块词表元数据（成分表 + 叶级行业键 + 来源标记）。"""
+
+    members: dict[str, dict]
+    leaf_codes: set[str]
+    source: str
+    as_of: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -64,6 +85,41 @@ class SectorTierReport:
     active_codes: frozenset[str]
     downgraded_codes: tuple[str, ...]
     restored_dormant_count: int
+    metadata_source: str = "unknown"
+    as_of: Optional[str] = None
+
+
+def _as_of_str(value: Any) -> Optional[str]:
+    """把 date/datetime/str 归一为 ``YYYY-MM-DD``；无法解析返回 None。"""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    text = str(value).strip()
+    if not text:
+        return None
+    digits = "".join(ch for ch in text[:10] if ch.isdigit())
+    if len(digits) >= 8:
+        return f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}"
+    return None
+
+
+def pit_tier_paths(
+    as_of: Any,
+    pit_root: Optional[str | Path] = None,
+) -> tuple[Path, Path]:
+    """返回交易日 PIT 元数据路径 ``(成分表, tdxhy.cfg)``。
+
+    ``pit_root`` 为日期目录的父目录，缺省 ``ROOT/data/pit/tdx``。
+    """
+    day = _as_of_str(as_of)
+    if day is None:
+        raise ValueError(f"invalid as_of for PIT tier paths: {as_of!r}")
+    root = Path(pit_root) if pit_root is not None else DEFAULT_PIT_ROOT
+    base = root / day
+    return base / PIT_BOARD_MEMBERS_NAME, base / PIT_TDXHY_NAME
 
 
 def _finite(value: Any) -> Optional[float]:
@@ -84,9 +140,17 @@ def _norm_code(value: Any) -> str:
 
 
 def load_board_members_raw(
-    path: str | Path = DEFAULT_BOARD_MEMBERS,
+    path: Optional[str | Path] = None,
+    *,
+    as_of: Any = None,
 ) -> dict[str, dict]:
-    """读取 TDX 成分表，保留 ``join`` 元数据供叶级行业折叠。"""
+    """读取 TDX 成分表，保留 ``join`` 元数据供叶级行业折叠。
+
+    ``path=None`` 时经 ``load_tier_metadata(as_of=...)`` 统一裁决（PIT 优先、
+    replay 回退打标）；显式 ``path`` 保持旧语义。
+    """
+    if path is None:
+        return dict(load_tier_metadata(as_of=as_of).members)
     source = Path(path)
     if not source.exists():
         return {}
@@ -108,8 +172,18 @@ def load_board_members_raw(
     return out
 
 
-def load_leaf_industry_codes(path: str | Path = DEFAULT_TDXHY) -> set[str]:
-    """读取 ``tdxhy.cfg`` 的非空行业代码集合。"""
+def load_leaf_industry_codes(
+    path: Optional[str | Path] = None,
+    *,
+    as_of: Any = None,
+) -> set[str]:
+    """读取 ``tdxhy.cfg`` 的非空行业代码集合。
+
+    ``path=None`` 时经 ``load_tier_metadata(as_of=...)`` 统一裁决；
+    显式 ``path`` 保持旧语义。
+    """
+    if path is None:
+        return set(load_tier_metadata(as_of=as_of).leaf_codes)
     source = Path(path)
     if not source.exists():
         return set()
@@ -122,6 +196,69 @@ def load_leaf_industry_codes(path: str | Path = DEFAULT_TDXHY) -> set[str]:
         if code:
             codes.add(code)
     return codes
+
+
+def load_tier_metadata(
+    as_of: Any = None,
+    members_path: Optional[str | Path] = None,
+    tdxhy_path: Optional[str | Path] = None,
+    pit_root: Optional[str | Path] = None,
+) -> TierMetadata:
+    """加载板块词表元数据（Node 2/3/4/6 单一入口）。
+
+    裁决顺序：
+
+    1. 显式 ``members_path`` / ``tdxhy_path`` 任一给出 → 显式路径优先
+       （source=``explicit``，缺省一侧用 replay 默认路径补齐）；
+    2. 给定 ``as_of`` → 优先 ``data/pit/tdx/<YYYY-MM-DD>``，两个文件都在时
+       source=``pit:<date>``；
+    3. PIT 缺失 → 回退 replay 默认路径并 ``logger.warning``，
+       source=``replay_fallback:<date>``；
+    4. 未给 ``as_of`` → 旧 replay 口径，source=``replay``。
+
+    文件缺失时不抛异常，返回空字典/空集合，由调用方决定降级。
+    """
+    day = _as_of_str(as_of)
+    if members_path is not None or tdxhy_path is not None:
+        members = load_board_members_raw(
+            members_path if members_path is not None else DEFAULT_BOARD_MEMBERS
+        )
+        leaf_codes = load_leaf_industry_codes(
+            tdxhy_path if tdxhy_path is not None else DEFAULT_TDXHY
+        )
+        return TierMetadata(
+            members=members,
+            leaf_codes=leaf_codes,
+            source="explicit",
+            as_of=day,
+        )
+    if day is not None:
+        pit_members, pit_tdxhy = pit_tier_paths(day, pit_root=pit_root)
+        if pit_members.is_file() and pit_tdxhy.is_file():
+            return TierMetadata(
+                members=load_board_members_raw(pit_members),
+                leaf_codes=load_leaf_industry_codes(pit_tdxhy),
+                source=f"pit:{day}",
+                as_of=day,
+            )
+        logger.warning(
+            "[sector_tiers] PIT 词表缺失（%s: %s / %s），回退 replay 元数据",
+            day,
+            pit_members,
+            pit_tdxhy,
+        )
+        return TierMetadata(
+            members=load_board_members_raw(DEFAULT_BOARD_MEMBERS),
+            leaf_codes=load_leaf_industry_codes(DEFAULT_TDXHY),
+            source=f"replay_fallback:{day}",
+            as_of=day,
+        )
+    return TierMetadata(
+        members=load_board_members_raw(DEFAULT_BOARD_MEMBERS),
+        leaf_codes=load_leaf_industry_codes(DEFAULT_TDXHY),
+        source="replay",
+        as_of=None,
+    )
 
 
 def split_universe(
@@ -355,6 +492,8 @@ def build_sector_tier_report(
     leaf_codes: Iterable[str],
     *,
     scheme: str = SCHEME_IND1_CONA2,
+    metadata_source: str = "unknown",
+    as_of: Any = None,
 ) -> SectorTierReport:
     """执行 Ind-1 + Con-A2，返回可直接挂到 Node 2 的分级。"""
     if scheme not in SUPPORTED_SCHEMES:
@@ -392,6 +531,8 @@ def build_sector_tier_report(
         ),
         downgraded_codes=downgraded,
         restored_dormant_count=int(concept["restored_dormant_count"]),
+        metadata_source=metadata_source,
+        as_of=_as_of_str(as_of),
     )
 
 
@@ -400,6 +541,7 @@ __all__ = [
     "TIER_ACTIVE",
     "TIER_DORMANT",
     "TIER_VETO",
+    "TierMetadata",
     "SectorTierReport",
     "build_sector_tier_report",
     "classify_con_a2",
@@ -408,5 +550,7 @@ __all__ = [
     "concept_k_map",
     "load_board_members_raw",
     "load_leaf_industry_codes",
+    "load_tier_metadata",
+    "pit_tier_paths",
     "split_universe",
 ]

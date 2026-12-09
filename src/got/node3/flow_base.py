@@ -129,22 +129,29 @@ def _sort_rows(rows: Iterable[Any]) -> list[Any]:
 def _tier_universe_from_supply(
     sectors: Mapping[str, Any],
     stocks: Mapping[str, Any],
+    as_of: Any = None,
 ) -> Optional[set[str]]:
     """tiers 缺失时，用 Node 2 定稿分级报告恢复 314 有效板块词表。
 
     仅在供数同时具备 sectors / stocks 时尝试；本地成分表或 tdxhy 缺失、
     报告为空、依赖导入失败等任何异常都返回 None，由调用方保持旧的
     supply 类型回退，绝不因分级旁路失败清空 universe。
+
+    ``as_of`` 透传给 ``load_tier_metadata``：PIT 优先，缺失回退 replay 并打标。
     """
     if not sectors or not stocks:
         return None
     try:
         from src.got.node2 import sector_tiers as tier_mod
 
-        members = tier_mod.load_board_members_raw()
-        leaf_codes = tier_mod.load_leaf_industry_codes()
+        metadata = tier_mod.load_tier_metadata(as_of=as_of)
         report = tier_mod.build_sector_tier_report(
-            sectors, stocks, members, leaf_codes
+            sectors,
+            stocks,
+            metadata.members,
+            metadata.leaf_codes,
+            metadata_source=metadata.source,
+            as_of=metadata.as_of,
         )
         report_tiers = getattr(report, "tiers", None)
         if not isinstance(report_tiers, Mapping) or not report_tiers:
@@ -163,7 +170,8 @@ def resolve_board_universe(
     优先级：
     1. ``sector_context.sector_tiers`` 的全部 key（314 定稿分级，包括无供数板块）；
     2. tiers 为空时，优先用 Node 2 ``build_sector_tier_report`` 从 supply 重建
-       314 有效词表（排除父级/风格 meta）；
+       314 有效词表（排除父级/风格 meta；元数据经 ``load_tier_metadata``
+       按 ``supply['as_of']`` 走 PIT 优先/回退打标）；
     3. 分级不可用（导入/文件失败或空报告）时，回退到 supply ``sectors`` 中
        type ∈ {industry_t, concept} 的板块；
     4. ``sector_context.features`` 按 ``code`` 合并名称与今日涨跌幅。
@@ -184,7 +192,9 @@ def resolve_board_universe(
     if tiers:
         codes = {str(code) for code in tiers if str(code or "").strip()}
     else:
-        codes = _tier_universe_from_supply(sectors, stocks) or set()
+        codes = _tier_universe_from_supply(
+            sectors, stocks, supply_map.get("as_of")
+        ) or set()
         if not codes:
             codes = {
                 str(code)

@@ -14,8 +14,8 @@
 远端原文本仓不存在。本模块按同一 {方向多数 × degraded × risk} 维度**补全余 4 类**
 （`bullish_with_risk_caution` / `mixed_with_degraded_inputs` /
 `partial_bearish_with_degraded_inputs` / `neutral_with_degraded_inputs`），
-标 TODO 待远端原文核对。**默认影子（`GOT_DISAGREEMENT_SHADOW=1`）只落观测、不改任何决策**；
-enabled 转正归负责人 + 需影子期读数（计划 §9.3）。
+标 TODO 待远端原文核对。**Node 6 侧 3b 已于 2026-12-09 v2.0 退役**；
+本模块暂仅供 Phase 2 离线观测/历史回放复用，不再有生产 shadow/enabled 开关。
 """
 from __future__ import annotations
 

@@ -4,20 +4,10 @@
 覆盖：
 1. `_build_capital_game_view`：phase_counts / top_confirming / top_fading / 告警排序 / 迁移摘要透传
 2. 无 `board_capital_state` → None（旧归档与降级路径不产生该键）
-3. `_build_holdings_intel` 挂载 capital_phase / capital_semantic_card / capital_alert，
-   且旧字段（sector_code / tech_score / classification / selection_source）不变
-4. `capital=None` 时持仓情报行为保持原样（新增字段为 None）
 """
 
 from src.got.nodes.aggregator import AggregatorNode
-from src.got.schemas import (
-    BoardCapitalState,
-    CapitalContext,
-    HoldingsContext,
-    HoldingBrief,
-    SectorContext,
-    SectorDetail,
-)
+from src.got.schemas import BoardCapitalState, CapitalContext
 
 
 def _state(
@@ -127,84 +117,3 @@ class TestCapitalGameView:
     def test_empty_states_returns_none(self):
         assert AggregatorNode._build_capital_game_view(_capital()) is None
         assert AggregatorNode._build_capital_game_view(None) is None
-
-
-def _sector() -> SectorContext:
-    return SectorContext(
-        features=[
-            SectorDetail(code="881101", name="半导体", strength_score=77.0),
-        ],
-    )
-
-
-def _holdings() -> HoldingsContext:
-    return HoldingsContext(
-        status="normal",
-        symbols=["600000"],
-        positions=[
-            HoldingBrief(
-                symbol="600000",
-                name="浦发银行",
-                quantity=100,
-                avg_cost=10.0,
-                last_price=11.0,
-                market_value=1100.0,
-                sector_name="半导体",
-            ),
-        ],
-        sector_wishes=["半导体"],
-    )
-
-
-class TestHoldingsIntelCapitalFields:
-    def test_attaches_phase_card_alert(self):
-        node = AggregatorNode()
-        intel = node._build_holdings_intel(
-            _sector(), [], _holdings(), capital=_three_state_capital(),
-        )
-        assert len(intel) == 1
-        row = intel[0]
-        assert row.capital_phase == "confirming"
-        assert row.capital_semantic_card == "机构连买，量价确认"
-        assert row.capital_alert == "600000:margin_chasing_risk"
-        # 旧字段保持
-        assert row.sector_code == "881101"
-        assert row.sector_role == "holding"
-        assert row.tech_score == 77.0
-        assert row.classification == "watch"
-        assert row.selection_source == "holdings"
-
-    def test_alert_joined_when_match_by_board_name_only(self):
-        capital = _capital(
-            states={
-                "881101": _state(
-                    "881101", "半导体", "probing",
-                    delta3=0.03, pv=0.10, card="试探性放量",
-                ),
-            },
-            alerts=[{
-                "symbol": "600000",
-                "name": "浦发银行",
-                "board_code": "",
-                "board_name": "半导体",
-                "trigger": "margin_growth_watch",
-                "severity": "info",
-                "detail": "",
-            }],
-        )
-        node = AggregatorNode()
-        intel = node._build_holdings_intel(_sector(), [], _holdings(), capital=capital)
-        assert intel[0].capital_phase == "probing"
-        assert intel[0].capital_alert == "600000:margin_growth_watch"
-
-    def test_capital_none_keeps_legacy_shape(self):
-        node = AggregatorNode()
-        intel = node._build_holdings_intel(_sector(), [], _holdings())
-        assert len(intel) == 1
-        row = intel[0]
-        assert row.capital_phase is None
-        assert row.capital_semantic_card is None
-        assert row.capital_alert is None
-        assert row.sector_code == "881101"
-        assert row.classification == "watch"
-        assert row.selection_source == "holdings"

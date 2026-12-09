@@ -1,4 +1,5 @@
 #!/usr/bin/env python
+# HISTORICAL READ-ONLY (2026-12-09 Node 6 v2.0): 依赖已退役的 Node 6 v2/v3/A6/埋伏/K30 接口，仅保留供历史审计阅读，不可直接运行；现行核心见 src/got/node6/regime.py + v5_defensive.py。
 """Phase 4：Node 6 LLM 直判对照臂（匿名化 + 冻结 prompt + 同口径 top-k 超额 CI）。
 
 回答：因子加权 + 手工闸门栈 vs LLM 直接排序，Node 6 的复杂度值不值。
