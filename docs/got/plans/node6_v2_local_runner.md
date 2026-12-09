@@ -28,11 +28,15 @@ Node 2 挂载的是当日供数快照而不是今天。
 ## 3. 用法
 
 ```bash
-# 默认今天，联网刷新 PIT
+# 默认今天：13:15 PIT -> 两融 -> 13:30 抓取并构建供数 -> Phase 1
+# 必须在 13:30 窗口内执行；窗口外 collector 会拒绝抓取
 python scripts/run_local_daily_got.py
 
 # 指定日期；复用本地 PIT 缓存（--allow-stale：仍从本地 TDX parts 重建成分表，不是通用离线模式）
 python scripts/run_local_daily_got.py --date 2026-12-09 --reuse-local-pit
+
+# 历史回放：日期非今天时自动走 v7_panel 供数；也可显式强制
+python scripts/run_local_daily_got.py --date 2026-11-09 --panel-supply
 
 # 只跑 GOT（前置数据已就绪）
 python scripts/run_local_daily_got.py --date 2026-12-09 --skip-pit --skip-margin --skip-supply
@@ -47,6 +51,7 @@ python scripts/run_local_daily_got.py --date 2026-12-09 --reset-context
 | `--skip-pit` | 跳过 PIT 归档 |
 | `--skip-margin` | 跳过两融缓存刷新 |
 | `--skip-supply` | 跳过防御供数构建 |
+| `--panel-supply` | 强制用 `v7_panel.parquet` 构建供数（历史回放）；今天缺省走 13:30 collector |
 | `--reuse-local-pit` | PIT 步骤复用本地缓存（归档脚本 `--allow-stale`）而非 `--refresh` |
 | `--reset-context` | 运行前把 `previous_context_*.json` 与 `ema_baseline.json` 移入 `data/aggregator_contexts/_reset_<UTC 时间戳>/` |
 | `--no-phase2` | 兼容保留；本脚本始终只跑 Phase 1 |
@@ -76,12 +81,13 @@ python scripts/run_local_daily_got.py --date 2026-12-09 --reset-context
 | :--- | :--- |
 | PIT 归档 | **fail fast**：打印捕获的 stderr 后终止，不带着错日成分表继续 |
 | 两融缓存 | 仅警告，继续供数与 Phase 1 |
-| 防御供数 | **fail fast**：供数是 v5 的必要输入，不静默降级 |
+| 13:30 供数 | **fail fast**：非 13:30 窗口、无当日新鲜快照、PIT 成分表缺失或 `stocks=0` 均拒绝继续 |
+| 回放供数（`--panel-supply`） | **fail fast**：`v7_panel` 无目标日期行或 `stocks=0` 时拒绝写盘 |
 | GOT Phase 1 | 打印可读错误并返回 1（非交易日也会在此报错） |
 
-PIT 成分表缺失时，供数步骤显式回退 `data/_replay/tdx_board_constituents.json`
-（可变缓存，非 PIT），并在 stderr 打一行警告；看到该警告说明当日快照不能作为
-PIT 验收证据。
+当日 13:30 链路强制 `--require-fresh`，不会用 bootstrap 暖机面板或可变静态成分表；
+只有历史回放（非今天日期或显式 `--panel-supply`）才回退 `data/_replay/` 元数据，
+并在 stderr 打一行警告；看到该警告说明该次结果不能作为 PIT 前瞻验收证据。
 
 ## 7. 终端摘要
 

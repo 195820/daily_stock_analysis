@@ -44,7 +44,7 @@ def _pit_constituents(root: Path, as_of: str = AS_OF) -> Path:
 def test_default_command_order_and_flags(tmp_path: Path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     pit_path = _pit_constituents(tmp_path)
-    commands = _build_commands(AS_OF, repo_root=tmp_path)
+    commands = _build_commands(AS_OF, repo_root=tmp_path, fresh_supply=False)
 
     assert len(commands) == 3
     pit_cmd, margin_cmd, supply_cmd = commands
@@ -96,9 +96,28 @@ def test_supply_constituents_falls_back_to_replay(tmp_path: Path):
     assert path == replay
     assert source == "replay"
 
-    commands = _build_commands(AS_OF, repo_root=tmp_path, skip_pit=True, skip_margin=True)
+    commands = _build_commands(
+        AS_OF, repo_root=tmp_path, skip_pit=True, skip_margin=True, fresh_supply=False,
+    )
     supply_cmd = commands[0]
     assert Path(supply_cmd[supply_cmd.index("--constituents") + 1]) == replay
+
+
+def test_fresh_supply_uses_1330_collector(tmp_path: Path):
+    commands = _build_commands(
+        AS_OF, repo_root=tmp_path, skip_pit=True, skip_margin=True, fresh_supply=True,
+    )
+    supply_cmd = commands[0]
+    assert supply_cmd[1].endswith("collect_intraday_1330_snapshot.py")
+    assert "--build-supply" in supply_cmd and "--require-fresh" in supply_cmd
+    assert "--skip-fetch" not in supply_cmd
+
+    snapshot = _touch(tmp_path / "data" / "intraday_1330" / f"{AS_OF}.parquet")
+    assert snapshot.is_file()
+    commands = _build_commands(
+        AS_OF, repo_root=tmp_path, skip_pit=True, skip_margin=True, fresh_supply=True,
+    )
+    assert "--skip-fetch" in commands[0]
 
 
 def test_validate_supply_snapshot_rejects_degenerate(tmp_path: Path):

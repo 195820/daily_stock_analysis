@@ -45,6 +45,8 @@ EMA_BASELINE_NAME = "ema_baseline.json"
 PREVIOUS_CONTEXT_GLOB = "previous_context_*.json"
 ARCHIVE_SCRIPT = Path("scripts") / "archive_pit_tdx_snapshot.py"
 SUPPLY_SCRIPT = Path("scripts") / "build_defensive_supply.py"
+INTRADAY_SCRIPT = Path("scripts") / "collect_intraday_1330_snapshot.py"
+INTRADAY_DIR = Path("data") / "intraday_1330"
 DAILY_ARCHIVE_ROOT = Path("data") / "got_daily"
 V5_ARTIFACT_NAMES = (
     "node6_v5_defensive.json",
@@ -69,8 +71,14 @@ def _build_commands(
     skip_margin: bool = False,
     skip_supply: bool = False,
     reuse_local_pit: bool = False,
+    fresh_supply: bool = True,
 ) -> list[list[str]]:
-    """纯函数：按步骤生成子进程命令（顺序 pit → margin → supply）。"""
+    """纯函数：按步骤生成子进程命令（顺序 pit → margin → supply）。
+
+    `fresh_supply=True`（当日 13:30 链路）走 `collect_intraday_1330_snapshot.py`
+    --build-supply：优先复用当日已落盘快照，否则在 13:30 窗口抓取；
+    `fresh_supply=False` 走 `build_defensive_supply.py` 的 v7_panel 回放供数。
+    """
     commands: list[list[str]] = []
     if not skip_pit:
         pit_cmd = [sys.executable, str(ARCHIVE_SCRIPT), "--date", as_of]
@@ -87,15 +95,23 @@ def _build_commands(
             "3",
         ])
     if not skip_supply:
-        constituents, _source = _select_supply_constituents(repo_root, as_of)
-        commands.append([
-            sys.executable,
-            str(SUPPLY_SCRIPT),
-            "--date",
-            as_of,
-            "--constituents",
-            str(constituents),
-        ])
+        if fresh_supply:
+            snapshot = repo_root / INTRADAY_DIR / f"{as_of}.parquet"
+            supply_cmd = [sys.executable, str(INTRADAY_SCRIPT), "--date", as_of]
+            if snapshot.is_file():
+                supply_cmd.append("--skip-fetch")
+            supply_cmd.extend(["--build-supply", "--require-fresh"])
+            commands.append(supply_cmd)
+        else:
+            constituents, _source = _select_supply_constituents(repo_root, as_of)
+            commands.append([
+                sys.executable,
+                str(SUPPLY_SCRIPT),
+                "--date",
+                as_of,
+                "--constituents",
+                str(constituents),
+            ])
     return commands
 
 
@@ -348,6 +364,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skip-margin", action="store_true", help="跳过两融缓存刷新")
     parser.add_argument("--skip-supply", action="store_true", help="跳过防御供数构建")
     parser.add_argument(
+        "--panel-supply",
+        action="store_true",
+        help="回放/历史日：用 v7_panel 构建供数（非当日 13:30 链路）",
+    )
+    parser.add_argument(
         "--reuse-local-pit",
         action="store_true",
         help="PIT 归档复用本地缓存（不联网 refresh）",
@@ -369,6 +390,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     as_of: str = args.date
     repo_root = ROOT
+    fresh_supply = not args.panel_supply and as_of == date.today().isoformat()
 
     print(f"=== 本地 GOT Phase 1 串联 — {as_of} ===")
     if not args.skip_pit:
@@ -389,21 +411,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         _run_step("2/4 两融缓存", margin_cmd, repo_root=repo_root, fatal=False)
     if not args.skip_supply:
-        # PIT 归档完成后重新选择成分表，避免把“执行前尚不存在”的当日 PIT 误判为缺失。
-        _, source = _select_supply_constituents(repo_root, as_of)
-        if source == "replay":
-            print(
-                f"⚠️ 未找到 PIT 成分表 {PIT_ROOT / as_of / PIT_CONSTITUENTS_NAME}，"
-                f"回退 {REPLAY_CONSTITUENTS}（可变缓存，非 PIT）",
-                file=sys.stderr,
-            )
+        if fresh_supply:
+            pit_file = repo_root / PIT_ROOT / as_of / PIT_CONSTITUENTS_NAME
+            if not pit_file.is_file():
+                print(
+                    f"⚠️ 未找到 PIT 成分表 {pit_file}；13:30 供数将失败（禁止回退可变静态表）",
+                    file=sys.stderr,
+                )
+        else:
+            # 回放链路：PIT 归档完成后重新选择成分表，避免把“执行前尚不存在”的当日 PIT 误判为缺失。
+            _, source = _select_supply_constituents(repo_root, as_of)
+            if source == "replay":
+                print(
+                    f"⚠️ 未找到 PIT 成分表 {PIT_ROOT / as_of / PIT_CONSTITUENTS_NAME}，"
+                    f"回退 {REPLAY_CONSTITUENTS}（可变缓存，非 PIT）",
+                    file=sys.stderr,
+                )
         (supply_cmd,) = _build_commands(
             as_of,
             repo_root=repo_root,
             skip_pit=True,
             skip_margin=True,
+            fresh_supply=fresh_supply,
         )
-        _run_step("3/4 防御供数", supply_cmd, repo_root=repo_root, fatal=True)
+        label = "3/4 13:30 供数" if fresh_supply else "3/4 防御供数（panel）"
+        _run_step(label, supply_cmd, repo_root=repo_root, fatal=True)
 
     ok, detail = _validate_supply_snapshot(repo_root, as_of)
     if not ok:
