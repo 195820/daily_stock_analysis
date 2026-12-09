@@ -641,7 +641,7 @@ GLUE_VERIFY_BATCH = int(os.environ.get("GLUE_VERIFY_BATCH", "10"))   # L3 CoVe �
 GLUE_L2_CONCURRENCY = int(os.environ.get("GLUE_L2_CONCURRENCY", "4"))  # L2 逐事件调用并发上限
 
 # =============================================================================
-# §15 审查层配置（T1 候选股终审 + T1-H 持仓审查）
+# §15 审查层配置（T1 候选股终审）
 # =============================================================================
 
 # Review profile 参数
@@ -649,15 +649,6 @@ AGENT_REVIEW_MAX_STEPS = 4             # 审查专用步数上限（全量 Agent
 AGENT_REVIEW_TEMPERATURE = 0.2         # 审查专用温度（确定性输出）
 AGENT_REVIEW_TIMEOUT_S = 30            # 审查专用超时（秒）
 AGENT_REVIEW_TOOLS = ("get_realtime_quote", "get_daily_history", "search_stock_news")
-
-# T1-H 持仓审查（§15.4，Phase 2 新增）
-# 2026-11-02 P0 裁决：继续影子，不转正。有效样本仅 10-28/29/30（1-2 只持仓），
-# 且 002009 的 reduce 与 P4 卖出同向，无法区分 T1-H 独立增益；待 ≥10 个交易日
-# 且 ≥3 只持仓后再复评。展示层已明确“影子裁决不施加惩罚”。
-AGENT_HOLDING_REVIEW_ENABLED = os.environ.get("AGENT_HOLDING_REVIEW_ENABLED", "false").lower() == "true"
-AGENT_HOLDING_REVIEW_SHADOW = os.environ.get("AGENT_HOLDING_REVIEW_SHADOW", "true").lower() == "true"
-AGENT_HOLDING_REVIEW_MAX = 3           # 持仓审查最大只数（优先级：埋伏持仓 > P4 退出信号 > 浮亏）
-AGENT_HOLDING_REVIEW_MIN_CONFIDENCE = 0.6  # 低于此阈值忽略 Agent 输出（与 T3 仲裁一致）
 
 # =============================================================================
 # Agent 催化剂先行提名（0831 短剧案例修复，决策 21）
@@ -687,75 +678,19 @@ AMBUSH_G4_FREEZE = os.environ.get("GOT_AMBUSH_G4_FREEZE", "0") == "1"
 # 主循环与升格支路共用此表，禁止各写各的；查表直接用真实 accum_strength，不做映射改写。
 AMBUSH_ACCUM_MULTIPLIER = {"strong": 1.0, "medium": 0.8, "weak": 0.6, "legacy": 1.0, "missing": 0.5}
 
-# ── 工作流 C：持仓延续性管理（移动止盈 + 天数断点，2026-10-01）──
-# 缺省关闭（合入不改生产）；上线动作＝在 .env 显式置 1，回滚置 0/删变量。
-# 仅作用于非埋伏主线持仓（埋伏仓走 P4 催化剂退出，不叠加追踪，避免双重触发，§4.2 C-B1）。
-LIFECYCLE_TRAILING_STOP_ENABLED = os.environ.get("GOT_TRAILING_STOP_ENABLED", "0") == "1"
-TRAILING_ARM_PCT = float(os.environ.get("GOT_TRAILING_ARM_PCT", "0.10"))            # 曾盈利≥10% 才激活追踪
-TRAILING_DRAWDOWN_REDUCE = float(os.environ.get("GOT_TRAILING_DD_REDUCE", "0.08"))  # 自高点回撤≥8% → reduce 减半锁盈
-TRAILING_DRAWDOWN_SELL = float(os.environ.get("GOT_TRAILING_DD_SELL", "0.12"))      # 自高点回撤≥12% → sell 清仓
-
-# mature 减仓天数断点（C-B2）：绝对断点不写死为确定性规则（§1.4），只做可配参数 + 观测分箱。
-# 缺省 30＝不改生产；上线前盘点确认冲击可接受后置 14（§4.2 C-B2），并按 day 分箱积累 2–3 月回归校准。
-LIFECYCLE_MATURE_REDUCE_DAY = int(os.environ.get("GOT_MATURE_REDUCE_DAY", "30"))
-
-# =============================================================================
-# 持仓模块三原则接线（H1 供数 / H2 verdict 归位 / H3 历史回查，2026-10-27）
-# 计划：local://holdings-module-rewiring-plan.md
-# =============================================================================
-# 三态口径（H2/H3 共用）：off / shadow / enabled；非法值回落到缺省（enabled）。
-#   enabled → 生效（H2: sector_confirmed 守卫；H3: thesis 催化剂双锚）——**当前缺省**
-#   shadow  → 新逻辑只算不生效，落对拍产物（出问题时的取证态）
-#   off     → 回滚到搬迁前行为，且不产对拍产物（kill-switch）
-# 2026-10-27 用户裁决：跳过影子纪律直接转正（同 D3 分道预算先例「纯新增能力非修正」），
-# 影子判据降级为事后验证；对拍产物照旧在产（mode=enabled），供复盘归因。
-def _holdings_mode(env_name: str, default: str = "enabled") -> str:
-    raw = (os.environ.get(env_name, default) or "").strip().lower()
-    if raw in ("off", "shadow", "enabled"):
-        return raw
-    return default
-
-
-GOT_HOLDINGS_VERDICT_V2 = _holdings_mode("GOT_HOLDINGS_VERDICT_V2", "enabled")
-GOT_HOLDINGS_HISTORY_FEED = _holdings_mode("GOT_HOLDINGS_HISTORY_FEED", "enabled")
-# H3 回查窗口（交易日；自然日窗口按 2× 覆盖周末）与最小统计样本量
-HOLDINGS_HISTORY_PLAN_WINDOW_DAYS = int(os.environ.get("GOT_HOLDINGS_HISTORY_PLAN_WINDOW", "10"))
-
 # =============================================================================
 # 埋伏道拆分（ambush-lane-split-revision v2）
 # =============================================================================
-# 开关：GOT_AMBUSH_SPLIT_ENABLED=1 启用分道逻辑（默认开）；false 回滚到 A4 单道原始逻辑
-# GOT_AMBUSH_SPLIT_ACTIVE=1 启用 Node 7 豁免（拦点#1 action lift / 拦点#8 tech 折算）。
-# 已转正（2026-10-20 用户裁决跳过影子纪律），默认开；=0 回滚影子态（只留 trace 不改决策）。
-# 注：运行时真消费点在 portfolio_decision.py（call-time 直读 env），本处为登记+测试直读。
+# 开关：GOT_AMBUSH_SPLIT_ENABLED=1 启用分道逻辑（默认开）；false 回滚到 A4 单道原始逻辑。
+# 注：运行时真消费点在 stock_screener.py（call-time 直读 env），本处为登记+测试直读。
 GOT_AMBUSH_SPLIT_ENABLED = os.environ.get("GOT_AMBUSH_SPLIT_ENABLED", "1") == "1"
-GOT_AMBUSH_SPLIT_ACTIVE = os.environ.get("GOT_AMBUSH_SPLIT_ACTIVE", "1") == "1"
 
 # =============================================================================
-# Step 0 裁决资料包——四组影子观测开关（C4 / E1 / E2 / F1）
-# 全部缺省 1（影子开），零决策改动；=0 时对应观测逻辑跳过、零额外计算。
+# Step 0 裁决资料包——F1 埋伏道一致性校验影子
+# 缺省 1（影子开），零决策改动；=0 时对应观测逻辑跳过、零额外计算。
 # =============================================================================
-# C4 分道预算影子 trace（只读现状，零决策改动；=0 时 _allocate 内零额外计算）
-GOT_LANE_BUDGET_SHADOW = os.environ.get("GOT_LANE_BUDGET_SHADOW", "1") == "1"
-# E1 T3 verdict 路由影子（零数值调制，O3 纪律）
-GOT_T3_ROUTING_SHADOW = os.environ.get("GOT_T3_ROUTING_SHADOW", "1") == "1"
-# E2 cross_node_signals 四模式路由影子（bull_confirmation 带 blocked_by_regime_pin，#14 未拍板前只留痕）
-GOT_XNODE_ROUTING_SHADOW = os.environ.get("GOT_XNODE_ROUTING_SHADOW", "1") == "1"
 # F1 埋伏道一致性校验影子（三规则只产提案，埋伏池本体零改动）
 GOT_AMBUSH_VALIDATION_SHADOW = os.environ.get("GOT_AMBUSH_VALIDATION_SHADOW", "1") == "1"
-
-# 埋伏出场催化宽限影子（2026-10-16 RCA）：E14 转出时若日历有该板块 N 交易日内
-# 合格催化事件，记 grace_would_hold 观测。零决策改动——状态机/池/蓄水池不变。
-# 宽限窗口（交易日，含首尾；复用 _count_trade_days 口径）。
-# 10 = 低空案例实算 8 交易日 + 余量；N=5 会把动机案例归 false 污染转正判据（advisory 修正）。
-
-# D3 分道预算（三问裁决 Phase D；2026-10-20 用户裁决跳过影子纪律，直接生效，缺省 1）。
-# =1 时 _allocate 的 per_stock_budget 改从 LANE_BUDGET_PARAMS 读分道加权全额投放：
-#   per_stock_budget(c) = buy_budget × w(lane(c)) / Σ w(lane(top3))，Σ = buy_budget。
-# 原接线判据（D1 前向超额区分度报告 + Layer 2 积样 ≥20 交易日/≥30 票）降级为事后验证：
-# 备份归档按候选池道标签积样后重跑 scripts/backtest_lane_budget.py，区分度差即用本开关回滚。
-# =0 时逐字节走现状「等分×ROLE_MULTIPLIER」路径（独立 kill-switch）。
-GOT_LANE_BUDGET_ENABLED = os.environ.get("GOT_LANE_BUDGET_ENABLED", "1") == "1"
 
 # =============================================================================
 # #14 ④ regime jump penalty（backlog §7 #14 拍板 2026-10-15：结构性删除确认层）
@@ -773,18 +708,6 @@ REGIME_JUMP_LAMBDA = float(os.environ.get("GOT_REGIME_JUMP_LAMBDA", "0.25"))
 # raw→regime 三段阈值一致，EMA 基线标定留待影子读数后复核）
 REGIME_JUMP_THETA_BULL = 0.3
 REGIME_JUMP_THETA_BEAR = -0.3
-
-# =============================================================================
-# D2 分道预算参数登记（现状 ROLE_MULTIPLIER 数值登记化，非新参数）
-# f() 真正形态参数（regime 交互项 / 催化供给项）须 D1 前向超额标定报告出区分度后
-# 才允许写入此 dict（O3 纪律：未绑校准源的 f() 不接受落码）。
-# =============================================================================
-LANE_BUDGET_PARAMS: dict[str, float] = {
-    "mainline": 1.0,
-    "ambush": 0.55,
-    "cooling": 0.3,
-    "unknown": 0.55,
-}
 
 # G-A4: 埋伏道 TopK（同板块去重后取前 N）
 AMBUSH_LANE_TOPK = 3
@@ -823,8 +746,8 @@ IMPACT_WEIGHT = {1: 0.3, 2: 0.6, 3: 1.0}
 #   Node 6 holdings_intel）+ H2（裁决链搬至 decision_plan，新增 sector_confirmed 守卫，缺省影子）
 #   + H3（历史回查）。
 # 2026-10-27.2 bump：H2/H3 当日转正（用户裁决跳过影子纪律，缺省 enabled）。持仓动作口径变更
-#   （confirmed 板块 lifecycle 缺失 → hold 而非 40/60 降温档；埋伏持仓催化剂锚到期可退出），
-#   跨版本前向统计须按 GOT_HOLDINGS_VERDICT_V2/HISTORY_FEED 分组，不可与前序归档混池。
+#   （confirmed 板块 lifecycle 缺失 → hold 而非 40/60 降温档；埋伏持仓催化剂锚到期可退出）。
+#   2026-12-09 Node 7 v2.0 起 H2/H3 与对应开关一并退役，历史归档仍按原版本分组读取。
 SCORING_FORMULA_VERSION = os.environ.get("GOT_SCORING_FORMULA_VERSION", "2026-10-30.1-agent-runtime-v1")
 
 # =============================================================================

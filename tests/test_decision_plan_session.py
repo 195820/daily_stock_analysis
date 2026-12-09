@@ -25,7 +25,6 @@ from src.got.decision_plan import (
     reconcile_log_lines,
 )
 from src.storage import (
-    AmbushPositionSnapshotRecord,
     DatabaseManager,
     HoldingThesisRecord,
     TradePlanRecord,
@@ -119,7 +118,11 @@ def test_reconcile_records_readable_after_session_close(isolated_db) -> None:
 
 
 def test_reconcile_cancelled_buy_closes_open_anchors(isolated_db) -> None:
-    """I-4：买入计划 cancelled 后，对应 open thesis / ambush 快照必须关闭。"""
+    """I-4：买入计划 cancelled 后，对应 open thesis 必须关闭。
+
+    Node 7 v2.0 已无埋伏快照锚（ambush_position_snapshots 不再由 Phase 2 写入），
+    对账收敛为只关 thesis。
+    """
     yesterday = date(2026, 10, 26)
     session = isolated_db.get_session()
     session.add_all([
@@ -142,14 +145,6 @@ def test_reconcile_cancelled_buy_closes_open_anchors(isolated_db) -> None:
             entry_price=10.0,
             source="got_buy",
             lifecycle_state="intact",
-            is_open=True,
-        ),
-        AmbushPositionSnapshotRecord(
-            symbol="002741",
-            sector_name="机器人",
-            category_tag="drift",
-            entry_date=date(2026, 10, 25),
-            entry_price=10.0,
             is_open=True,
         ),
         # 对照：没有 cancelled buy plan 的 open thesis 不得被误关
@@ -175,8 +170,5 @@ def test_reconcile_cancelled_buy_closes_open_anchors(isolated_db) -> None:
         thesis = check.query(HoldingThesisRecord).filter_by(symbol="002741").one()
         assert thesis.is_open is False
         assert thesis.lifecycle_state == "closed"
-        snap = check.query(AmbushPositionSnapshotRecord).filter_by(symbol="002741").one()
-        assert snap.is_open is False
-        assert snap.exit_signal == "plan_cancelled"
         control = check.query(HoldingThesisRecord).filter_by(symbol="600519").one()
         assert control.is_open is True

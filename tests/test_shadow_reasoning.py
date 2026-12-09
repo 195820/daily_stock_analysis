@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """影子模式观测段（reasoning.md 末尾）与 A6 转正子块的渲染测试。
 
-覆盖五条影子线（4b 市场结构 / 3b 分歧摘要 / 4.1 超限减仓 / T1 候选股终审 /
+覆盖影子线（主题观察提醒 trace / 3b 分歧摘要 / 4.1 超限减仓 / T1 候选股终审 /
 T1-H 持仓审查）各自的：
 - 有内容时的叙述 + 明细
 - **未执行/无产物时的原因留痕**（用户要求：没有就说一句没有，且要说明为什么）
@@ -72,25 +72,52 @@ def _glue_ok() -> dict:
     }
 
 
+def _theme_watch_shadow(as_of: str = "2026-10-12") -> dict:
+    """unified.json 当前主题观察账本投影（trace，Node 6 v2.0 起）。"""
+    return {
+        "as_of": as_of,
+        "mode": "shadow",
+        "observation_count": 12,
+        "watch_count": 2,
+        "dropped_count": 3,
+        "source": "theme_ledger.json",
+        "not_a_trade_signal": True,
+        "entries": [
+            {
+                "board_name": "培育钻石",
+                "board_code": "880754",
+                "age_days": 5,
+                "strength": 0.55,
+                "status": "active",
+                "in_active_output": True,
+                "in_ambush_output": False,
+                "in_near_miss_output": False,
+                "in_top_output": True,
+            },
+            {
+                "board_name": "PCB概念",
+                "board_code": "880550",
+                "age_days": 3,
+                "strength": 0.70,
+                "status": "warm",
+                "in_active_output": False,
+                "in_ambush_output": True,
+                "in_near_miss_output": False,
+                "in_top_output": False,
+            },
+        ],
+    }
+
+
 def _unified_with_shadow() -> dict:
-    """unified.json 影子字段样本（4b market_theme_shadow + 3b conflict_summary_shadow）。"""
+    """unified.json 影子字段样本（主题观察 + 3b conflict_summary_shadow）。"""
     return {
         "confirmed_sectors": [
             {"sector_code": "880754", "sector_name": "培育钻石"},
             {"sector_code": "880550", "sector_name": "PCB概念"},
         ],
         "contradictions": [{"a": 1}, {"b": 2}],
-        "market_theme_shadow": {
-            "status": "ok",
-            "source": "mootdx_quick_change",
-            "top5_concepts": [
-                {"name": "红黄酒", "rank": 1, "change_pct": 4.03},
-                {"name": "房产服务", "rank": 2, "change_pct": 0.57},
-            ],
-            "breadth": {"accelerating_count": 11, "warming_count": 55,
-                        "cooling_count": 586, "total_count": 652},
-            "note": "active=15 leading=10",
-        },
+        "theme_watch_shadow": _theme_watch_shadow(),
         "conflict_summary_shadow": {
             "bullish_agents": [{"agent_name": "family_rank", "signal": "buy", "confidence": 1.0}],
             "bearish_agents": [{"agent_name": "capital", "signal": "sell", "confidence": 0.8}],
@@ -116,7 +143,7 @@ def _sell_source_shadow() -> dict:
 
 
 def test_all_five_shadow_lines_present() -> None:
-    """五条线都有内容时，各自成段（A5 已移出影子段，仅剩降级观测）。"""
+    """五条线都有内容时，各自成段（4b 已退役，现为「主题观察提醒」trace 线）。"""
     text = "\n".join(
         _render_shadow_section(
             glue=_glue_ok(),
@@ -133,7 +160,7 @@ def test_all_five_shadow_lines_present() -> None:
         )
     )
     assert SHADOW_SECTION_TITLE in text
-    assert "4b 市场结构" in text
+    assert "主题观察提醒" in text
     assert "3b 分歧摘要" in text
     assert "4.1 超限减仓" in text
     assert "T1 候选股终审" in text
@@ -170,14 +197,18 @@ def test_a6_formal_consumed_vs_not() -> None:
     assert "未消费" in not_consumed
 
 
-def test_market_theme_shadow_render_and_missing() -> None:
-    """4b 影子线：有 market_theme_shadow 时展开读数，无时明说开关/不可达。"""
+def test_theme_watch_shadow_render_and_missing() -> None:
+    """主题观察提醒（trace）：有 theme_watch_shadow 时展开账本读数与板块明细；
+    无快照时整线缺省（trace 不产出「无产物」噪声）。"""
     has = "\n".join(_render_shadow_section(
         glue=None, t1=None, t1h=None, code_to_name={}, unified=_unified_with_shadow()))
-    assert "4b 市场结构" in has and "红黄酒" in has and "accelerating=11" in has
+    assert "主题观察提醒" in has
+    assert "观察 12 条" in has and "展示 2 条" in has and "容量截断 3 条" in has
+    assert "培育钻石(880754)" in has
+    assert "age=5 strength=0.55" in has and "输出桶=active,top" in has
     missing = "\n".join(_render_shadow_section(
         glue=None, t1=None, t1h=None, code_to_name={}, unified={}))
-    assert "4b 市场结构" in missing and "无产物" in missing
+    assert "主题观察提醒" not in missing
 
 
 def test_disagreement_shadow_render_counts_and_diff() -> None:
@@ -302,8 +333,7 @@ def _write_artifacts(day_dir: Path) -> None:
                 {"sector_code": "880754", "sector_name": "培育钻石"},
                 {"sector_code": "880550", "sector_name": "PCB概念"},
             ],
-            "market_theme_shadow": {"status": "ok", "source": "mootdx_quick_change",
-                                   "top5_concepts": [], "breadth": {"total_count": 3}},
+            "theme_watch_shadow": _theme_watch_shadow(as_of="2026-09-14"),
             "conflict_summary_shadow": {"conflict_type": "none",
                                         "bullish_agents": [], "bearish_agents": [],
                                         "neutral_agents": []},
@@ -335,13 +365,14 @@ def test_shadow_section_appended_and_not_duplicated(tmp_path: Path) -> None:
     assert "## Node 6 聚合研判" in second
     # 末版为准：第二次的 Node 7 内容生效，第一次的消失
     assert "第二次运行。" in second and "本次不做调整。" not in second
-    # 五条影子线标题均在（4b/3b/4.1/T1/T1-H），且 A5 已移出影子段
-    for line in ("4b 市场结构", "3b 分歧摘要", "4.1 超限减仓",
+    # 五条影子线标题均在（主题观察/3b/4.1/T1/T1-H），且 A5 已移出影子段
+    for line in ("主题观察提醒", "3b 分歧摘要", "4.1 超限减仓",
                  "T1 候选股终审", "T1-H 持仓审查"):
         assert line in second
     assert "A5 语义粘合层" not in second
     # 重跑后各线也只留一份（不堆积）
-    assert second.count("4b 市场结构") == 1 and second.count("T1-H 持仓审查") == 1
+    assert second.count("主题观察提醒") == 1 and second.count("T1-H 持仓审查") == 1
+    assert "培育钻石(880754)" in second
     assert "无候选进入终审" in second
 
 
@@ -392,77 +423,6 @@ def test_write_reasoning_md_inserts_a6_formal_and_defers_theme(tmp_path: Path) -
     assert "培育钻石" in out and "消费" in out
     # 影子态 4b 不在主正文（已由 🧪 承载）；仅 market_theme 非 None 才升格
     assert "市场结构" not in out
-
-
-# ══════════════════════════════════════════════════════════════════════
-# portfolio_decision 侧的收集与落盘
-# ══════════════════════════════════════════════════════════════════════
-
-
-class _FakeStock:
-    """ScreenerStock 的最小替身（只带 T1 写的三个字段）。"""
-
-    def __init__(self, code, name, verdict="", notes=""):
-        self.code, self.name = code, name
-        self.agent_verdict, self.agent_notes = verdict, notes
-
-
-def test_collect_shadow_t1_records_rejects(monkeypatch) -> None:
-    """T1 收集：reviewed 只数被审过的，rejects 带理由。"""
-    from src.got.nodes import portfolio_decision as pd
-    import src.got.catalyst_config as cfg
-
-    monkeypatch.setattr(cfg, "AGENT_STOCK_REVIEW_ENABLED", True)
-    monkeypatch.setattr(cfg, "AGENT_STOCK_REVIEW_SHADOW", True)
-    monkeypatch.setattr(cfg, "AGENT_STOCK_REVIEW_MAX", 2)
-
-    node = pd.PortfolioDecisionNode(use_mock=True)
-    node._collect_shadow_t1([
-        _FakeStock("000520", "凤凰航运", "reject", "基本面亏损、资金面极弱"),
-        _FakeStock("688020", "方邦股份", "confirm", "逻辑通顺"),
-        _FakeStock("300999", "未审股", "", ""),          # 未进入 review_targets
-    ])
-
-    rec = node._shadow_t1
-    assert rec["executed"] is True
-    assert rec["reviewed"] == 2, "未审的候选不应计入 reviewed"
-    assert len(rec["rejects"]) == 1
-    assert rec["rejects"][0]["symbol"] == "000520"
-    assert "基本面亏损" in rec["rejects"][0]["reason"]
-
-
-def test_collect_shadow_t1_disabled_states_reason(monkeypatch) -> None:
-    """T1 开关关闭时，记录须写明原因而非静默为空。"""
-    from src.got.nodes import portfolio_decision as pd
-    import src.got.catalyst_config as cfg
-
-    monkeypatch.setattr(cfg, "AGENT_STOCK_REVIEW_ENABLED", False)
-    node = pd.PortfolioDecisionNode(use_mock=True)
-    node._collect_shadow_t1([_FakeStock("000520", "凤凰航运", "reject", "x")])
-
-    assert node._shadow_t1["executed"] is False
-    assert "关闭" in node._shadow_t1["reason"]
-
-
-def test_save_shadow_records_writes_both_files(tmp_path: Path, monkeypatch) -> None:
-    """落盘：两份产物写入当日目录，且不含未执行的线时不写空文件。"""
-    import src.got.nodes.portfolio_decision as pd
-
-    monkeypatch.chdir(tmp_path)
-    node = pd.PortfolioDecisionNode(use_mock=True)
-    node._shadow_t1 = {"line": "t1", "executed": False, "reason": "无候选进入终审"}
-    node._shadow_t1h = {"line": "t1h", "executed": True, "reviewed": 1,
-                        "budget": 3, "verdicts": []}
-    node._save_shadow_records()
-
-    import json
-    from datetime import date
-
-    day_dir = tmp_path / "data" / "got_daily" / date.today().strftime("%Y%m%d")
-    t1 = json.loads((day_dir / "shadow_t1.json").read_text(encoding="utf-8"))
-    t1h = json.loads((day_dir / "shadow_t1h.json").read_text(encoding="utf-8"))
-    assert t1["executed"] is False and "无候选进入终审" in t1["reason"]
-    assert t1h["executed"] is True and t1h["reviewed"] == 1
 
 
 def test_shadow_progress_lines_emitted_and_clock_filtered(tmp_path: Path) -> None:

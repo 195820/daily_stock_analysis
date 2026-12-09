@@ -6,14 +6,14 @@ GOT 编排器在 Phase 1 头部构建一次 `HoldingsContext`，供 Node 2/3/6 �
 
 范围纪律（刻意收窄，避免把 Phase 2 的职责搬进来）：
 - 只读两处真相源：`PortfolioService.get_portfolio_snapshot()`（账户/持仓）+ SQLite
-  `holding_thesis_snapshots` / `ambush_position_snapshots`（入口锚）。
+  `holding_thesis_snapshots`（入口锚）。
 - 零 LLM、零新增爬虫、零决策：不判断买卖，只把「持仓是什么、入口锚在哪」供给下游。
 - 失败一律 fail-open：返回 `status="degraded"` 的空壳（下游按无持仓处理），
   绝不阻断 GOT 主流程（与影子/旁挂产物同一纪律）。
 
-入口锚口径（W3 未拍板前维持现状）：thesis 仍是唯一入场锚源（B2-c），
-`ambush_position_snapshots` 只用于 `entry_source=ambush` 的标注；
-若后续拍板换源，替换本模块的读侧即可，节点侧无需改动。
+入口锚口径：thesis 是唯一入场锚源（B2-c）。Node 7 v2.0 已删除埋伏快照，
+`entry_source` 只会是 `thesis` / `none`；`entry_source_counts` 保留 `ambush: 0`
+仅为 HoldingsContext schema 兼容（历史归档字段）。
 """
 
 from __future__ import annotations
@@ -77,36 +77,6 @@ def _load_theses(symbols: list[str], session=None) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 — 供数失败降级，绝不阻断 Phase 1
         logger.debug("[Holdings] thesis 读取失败（降级 entry_source=none）: %s", exc)
         return {}
-    finally:
-        if own_session and session is not None:
-            try:
-                session.close()
-            except Exception:
-                pass
-
-
-def _load_ambush_symbols(symbols: list[str], session=None) -> set[str]:
-    """当前仍 open 的埋伏仓位快照 symbol 集合（仅用于 entry_source 标注）。"""
-    if not symbols:
-        return set()
-    own_session = session is None
-    try:
-        from src.storage import AmbushPositionSnapshotRecord, DatabaseManager
-
-        if own_session:
-            session = DatabaseManager().get_session()
-        rows = (
-            session.query(AmbushPositionSnapshotRecord.symbol)
-            .filter(
-                AmbushPositionSnapshotRecord.is_open == True,  # noqa: E712
-                AmbushPositionSnapshotRecord.symbol.in_(symbols),
-            )
-            .all()
-        )
-        return {str(r[0]) for r in rows if r and r[0]}
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("[Holdings] 埋伏快照读取失败（降级为空集）: %s", exc)
-        return set()
     finally:
         if own_session and session is not None:
             try:
@@ -211,7 +181,6 @@ def build_holdings_context(
     symbols = [str(p.get("symbol") or "") for p in raw_positions if p.get("symbol")]
     board_index = _board_code_index(as_of)
     theses = _load_theses(symbols, session=session)
-    ambush_symbols = _load_ambush_symbols(symbols, session=session)
 
     positions: list[HoldingBrief] = []
     sector_wishes: list[str] = []
@@ -223,12 +192,7 @@ def build_holdings_context(
         if not symbol:
             continue
         thesis = theses.get(symbol)
-        if thesis is not None:
-            entry_source = "thesis"
-        elif symbol in ambush_symbols:
-            entry_source = "ambush"
-        else:
-            entry_source = "none"
+        entry_source = "thesis" if thesis is not None else "none"
         source_counts[entry_source] = source_counts.get(entry_source, 0) + 1
 
         sector_name = str(getattr(thesis, "sector_name", "") or "") if thesis else ""

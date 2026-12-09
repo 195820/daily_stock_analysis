@@ -98,12 +98,30 @@ def main():
         logger.error(f"缺少上下文，已加载 {len(contexts)}/5")
         return 1
 
+    # 归档回放：把 defensive_supply.json 挂到 SectorContext 供 Phase 2 选股使用。
+    # 缺失时只告警（选股产出 0 买入），不阻断历史日复核。
+    sector_ctx = contexts.get("sector_context")
+    supply_path = got_dir / "defensive_supply.json"
+    if sector_ctx is not None:
+        if supply_path.is_file():
+            from src.got.archive import _attach_defensive_supply
+
+            _attach_defensive_supply(sector_ctx, got_dir)
+            logger.info(f"[Phase 2] 已挂载防御供数: {supply_path}")
+        else:
+            logger.warning(
+                f"[Phase 2] defensive_supply.json 缺失: {supply_path}"
+                "（选股将产出 0 买入，仅做持仓复核）"
+            )
+
     # 运行 Phase 2
     logger.info("[Phase 2] 开始统一决策")
     from src.got.nodes.portfolio_decision import PortfolioDecisionNode
 
     node = PortfolioDecisionNode(use_mock=False)
-    decision = asyncio.run(node.run(unified_context=unified, **contexts))
+    decision = asyncio.run(
+        node.run(unified_context=unified, as_of=target_date, **contexts)
+    )
 
     # 输出结果
     print("\n" + "=" * 60)

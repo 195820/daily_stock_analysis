@@ -1,23 +1,24 @@
-"""B3 四态状态机单测（2026-10-15 拍板落地第一版）
+"""B3 四态状态机单测（Node 7 v2.0 落点：``node7.holdings_review.apply_thesis_states``）
 
 holding_thesis_snapshots.lifecycle_state: intact / drift_watch / thesis_broken / closed
 覆盖：
-1. 迁移回填（旧库三行证据 → closed/drift_watch/intact）+ 幂等重跑
-2. 新库 create_all 直建含列
-3. 四转换路径：买入=intact（_write_thesis_snapshots 逻辑字段级验证 → 用 ORM 直写模拟）、
-   drift_watch（_apply_drift_watch）、thesis_broken（_mark_thesis_broken）、closed（_close_thesis_snapshots 判定）
+1. 迁移回填（旧库三行证据 → closed/drift_watch/intact）+ 幂等重跑 + 新库直建列
+2. 四转换路径：intact / drift_watch / thesis_broken / closed
+3. 买入锚 UPSERT（同日重跑、同批重复条目、缺 symbol）
 4. is_open 派生一致性：closed ↔ is_open=False
+5. _all_positions 全账户合并（薄壳兼容层）
 
-DB 策略：临时 sqlite 文件 + DatabaseManager._instance = None 单例重置
-（参照迁移验证脚本 /tmp/mig_test5.db 模式）。
+DB 策略：临时 sqlite 文件 + DatabaseManager 单例重置。
 """
 import os
 import sqlite3
 import tempfile
-from datetime import date, datetime
+from datetime import date
+from types import SimpleNamespace
 
 import pytest
 
+from src.got.node7.holdings_review import apply_thesis_states
 from src.storage import DatabaseManager, HoldingThesisRecord
 
 
@@ -51,6 +52,54 @@ def _rows(path: str):
         ).fetchall()
     finally:
         conn.close()
+
+
+def _insert_open(db, symbol="688598", **kw):
+    record = HoldingThesisRecord(
+        symbol=symbol,
+        sector_name=kw.get("sector_name", "半导体"),
+        family_name=kw.get("family_name", "AI 硬件"),
+        entry_date=kw.get("entry_date", date(2026, 10, 9)),
+        entry_price=kw.get("entry_price", 100.0),
+        composite_at_entry=kw.get("composite_at_entry", 75.0),
+        source=kw.get("source", "got_buy"),
+        lifecycle_state=kw.get("lifecycle_state", "intact"),
+        drift_watch_since=kw.get("drift_watch_since"),
+        catalyst_event_id=kw.get("catalyst_event_id"),
+        is_open=kw.get("is_open", True),
+    )
+    with db.get_session() as session:
+        session.add(record)
+        session.commit()
+        return record.id
+
+
+def _fetch(db, symbol):
+    with db.get_session() as session:
+        rec = (
+            session.query(HoldingThesisRecord)
+            .filter_by(symbol=symbol)
+            .order_by(HoldingThesisRecord.id.desc())
+            .first()
+        )
+        if rec is None:
+            return None
+        return {
+            "lifecycle_state": rec.lifecycle_state,
+            "is_open": rec.is_open,
+            "drift_watch_since": rec.drift_watch_since,
+            "drift_family": rec.drift_family,
+            "entry_date": rec.entry_date,
+            "entry_price": rec.entry_price,
+            "sector_name": rec.sector_name,
+            "family_name": rec.family_name,
+            "source": rec.source,
+            "catalyst_event_id": rec.catalyst_event_id,
+        }
+
+
+def _decision(symbol, state):
+    return SimpleNamespace(symbol=symbol, thesis_state=state)
 
 
 class TestMigrationBackfill:
@@ -121,186 +170,188 @@ class TestMigrationBackfill:
         assert db is not None
 
 
-class TestStateTransitions:
-    """四转换路径：intact → drift_watch → thesis_broken → closed + 买入复位。"""
+class TestApplyThesisStates:
+    """四转换路径 + 买入锚 UPSERT（真实 apply_thesis_states）。"""
 
-    def _insert_open(self, db, symbol="688598", **kw):
-        with db.get_session() as session:
-            record = HoldingThesisRecord(
-                symbol=symbol,
-                sector_name=kw.get("sector_name", "半导体"),
-                family_name=kw.get("family_name", "AI 硬件"),
-                entry_date=kw.get("entry_date", date(2026, 10, 9)),
-                entry_price=100.0,
-                composite_at_entry=75.0,
-                source="got_buy",
-                lifecycle_state="intact",
-                is_open=True,
-            )
-            session.add(record)
-            session.commit()
-            return record.id
-
-    def test_buy_writes_intact(self, fresh_db):
-        db, path = fresh_db
-        rid = self._insert_open(db)
-        with db.get_session() as session:
-            rec = session.get(HoldingThesisRecord, rid)
-            assert rec.lifecycle_state == "intact"
-            assert rec.is_open is True
-
-    def test_drift_watch_transition(self, fresh_db):
-        """_apply_drift_watch 的 UPDATE 分支字段级验证。"""
-        db, path = fresh_db
-        rid = self._insert_open(db)
-        today = date.today()
-        # 复刻 _apply_drift_watch UPDATE 分支
-        with db.get_session() as session:
-            record = (
-                session.query(HoldingThesisRecord)
-                .filter(HoldingThesisRecord.symbol == "688598",
-                        HoldingThesisRecord.is_open == True)  # noqa: E712
-                .first()
-            )
-            record.drift_watch_since = today
-            record.drift_family = "AI 硬件"
-            record.lifecycle_state = "drift_watch"
-            session.commit()
-        rows = _rows(path)
-        assert rows[0][2] == today.isoformat()
-        assert rows[0][3] == "drift_watch"
-
-    def test_thesis_broken_via_mark_helper(self, fresh_db):
-        """_mark_thesis_broken：open 行 → thesis_broken；无 open 行零写入。"""
-        db, path = fresh_db
-        self._insert_open(db)
-        node = _make_node()
-        node._mark_thesis_broken("688598")
-        assert _rows(path)[0][3] == "thesis_broken"
-        # closed 行不被触碰
-        with db.get_session() as session:
-            session.get(HoldingThesisRecord, 1).is_open = False
-            session.get(HoldingThesisRecord, 1).lifecycle_state = "closed"
-            session.commit()
-        node._mark_thesis_broken("688598")
-        assert _rows(path)[0][3] == "closed"
-
-    def test_thesis_broken_missing_symbol_noop(self, fresh_db):
+    def test_intact_clears_drift_evidence(self, fresh_db):
         db, _ = fresh_db
-        node = _make_node()
-        node._mark_thesis_broken("999999")  # 不存在 → 不抛异常
+        _insert_open(
+            db, lifecycle_state="drift_watch", drift_watch_since=date(2026, 10, 14),
+        )
+        result = apply_thesis_states(
+            [_decision("688598", "intact")], [], date(2026, 10, 27),
+        )
 
-    def test_intact_rewrite_clears_drift_watch_since(self, fresh_db):
-        """B3 不变式：intact ⟹ drift_watch_since NULL。
+        assert result["updated"] == 1 and result["closed"] == 0
+        row = _fetch(db, "688598")
+        assert row["lifecycle_state"] == "intact"
+        assert row["is_open"] is True
+        assert row["drift_watch_since"] is None
 
-        迁移回填谓词「lifecycle_state='intact' AND drift_watch_since IS NOT NULL → drift_watch」
-        随每次 init 重跑：同日重写重置 intact 若不清 since，下次重启会把行翻回 drift_watch。
-        """
-        db, path = fresh_db
-        self._insert_open(db)
+    def test_drift_watch_sets_since_first_time_only(self, fresh_db):
+        db, _ = fresh_db
+        _insert_open(db)
+
+        first = apply_thesis_states(
+            [_decision("688598", "drift_watch")], [], date(2026, 10, 27),
+        )
+        assert first["updated"] == 1
+        assert _fetch(db, "688598")["drift_watch_since"] == date(2026, 10, 27)
+
+        # 已在 drift_watch：再次写入不得覆盖首次观察日
+        second = apply_thesis_states(
+            [_decision("688598", "drift_watch")], [], date(2026, 10, 28),
+        )
+        assert second["updated"] == 1
+        assert _fetch(db, "688598")["drift_watch_since"] == date(2026, 10, 27)
+
+    def test_thesis_broken_keeps_position_open(self, fresh_db):
+        db, _ = fresh_db
+        _insert_open(db)
+
+        result = apply_thesis_states(
+            [_decision("688598", "thesis_broken")], [], date(2026, 10, 27),
+        )
+
+        assert result["updated"] == 1 and result["closed"] == 0
+        row = _fetch(db, "688598")
+        assert row["lifecycle_state"] == "thesis_broken"
+        assert row["is_open"] is True
+
+    def test_closed_sets_is_open_false(self, fresh_db):
+        db, _ = fresh_db
+        _insert_open(db)
+
+        result = apply_thesis_states(
+            [_decision("688598", "closed")], [], date(2026, 10, 27),
+        )
+
+        assert result["updated"] == 1 and result["closed"] == 1
+        row = _fetch(db, "688598")
+        assert row["lifecycle_state"] == "closed"
+        assert row["is_open"] is False
+
+    def test_missing_thesis_is_not_created(self, fresh_db):
+        db, _ = fresh_db
+        _insert_open(db, symbol="600519")
+
+        result = apply_thesis_states(
+            [_decision("999999", "closed")], [], date(2026, 10, 27),
+        )
+
+        assert result["updated"] == 0
+        assert _fetch(db, "999999") is None
+
+    def test_invalid_state_reports_error_and_leaves_row(self, fresh_db):
+        db, _ = fresh_db
+        _insert_open(db)
+
+        result = apply_thesis_states(
+            [_decision("688598", "bogus")], [], date(2026, 10, 27),
+        )
+
+        assert result["updated"] == 0
+        assert result["errors"] and "bogus" in result["errors"][0]
+        assert _fetch(db, "688598")["lifecycle_state"] == "intact"
+
+    def test_buy_entry_creates_intact_anchor(self, fresh_db):
+        db, _ = fresh_db
+
+        result = apply_thesis_states(
+            [],
+            [{
+                "symbol": "300750",
+                "sector_name": "锂电",
+                "family_name": "新能源车",
+                "entry_price": 200.0,
+                "composite_at_entry": 71.5,
+                "catalyst_event_id": "evt-1",
+            }],
+            date(2026, 10, 27),
+        )
+
+        assert result["created"] == 1 and not result["errors"]
+        row = _fetch(db, "300750")
+        assert row["entry_date"] == date(2026, 10, 27)
+        assert row["entry_price"] == 200.0
+        assert row["sector_name"] == "锂电"
+        assert row["family_name"] == "新能源车"
+        assert row["source"] == "got_buy"
+        assert row["lifecycle_state"] == "intact"
+        assert row["is_open"] is True
+        assert row["catalyst_event_id"] == "evt-1"
+
+    def test_buy_entry_same_day_upsert_updates_existing(self, fresh_db):
+        db, _ = fresh_db
+        as_of = date(2026, 10, 27)
+
+        first = apply_thesis_states(
+            [], [{"symbol": "300750", "sector_name": "锂电", "entry_price": 200.0}], as_of,
+        )
+        second = apply_thesis_states(
+            [], [{"symbol": "300750", "sector_name": "动力电池",
+                  "family_name": "新能源车", "entry_price": 205.0}], as_of,
+        )
+
+        assert first["created"] == 1
+        assert second["created"] == 0
         with db.get_session() as session:
-            rec = session.query(HoldingThesisRecord).filter_by(symbol="688598").first()
-            rec.drift_watch_since = date.today()  # 先置 drift_watch 态证据
-            rec.lifecycle_state = "drift_watch"
-            session.commit()
-        # 复刻 _write_thesis_snapshots 同日重写分支：重置 intact 必须同步清 since
+            assert session.query(HoldingThesisRecord).filter_by(symbol="300750").count() == 1
+        row = _fetch(db, "300750")
+        assert row["entry_price"] == 205.0
+        assert row["sector_name"] == "动力电池"
+        assert row["family_name"] == "新能源车"
+        assert row["lifecycle_state"] == "intact"
+
+    def test_duplicate_buy_entries_in_one_call_upsert(self, fresh_db):
+        """同日同批重复条目：autoflush=False 也必须只落一行，后者覆盖前者。"""
+        db, _ = fresh_db
+
+        result = apply_thesis_states(
+            [],
+            [
+                {"symbol": "300750", "sector_name": "锂电", "entry_price": 200.0},
+                {"symbol": "300750", "sector_name": "动力电池", "entry_price": 208.0},
+            ],
+            date(2026, 10, 27),
+        )
+
+        assert result["created"] == 1
         with db.get_session() as session:
-            rec = session.query(HoldingThesisRecord).filter_by(symbol="688598").first()
-            rec.lifecycle_state = "intact"
-            rec.drift_watch_since = None
-            rec.drift_family = None
-            session.commit()
-        # 回填谓词重放：不得命中（幂等、不翻回）
-        import sqlite3
-        conn = sqlite3.connect(path)
-        conn.execute(
-            "UPDATE holding_thesis_snapshots "
-            "SET lifecycle_state = CASE WHEN is_open = 0 THEN 'closed' ELSE 'drift_watch' END "
-            "WHERE lifecycle_state = 'intact' "
-            "AND (is_open = 0 OR drift_watch_since IS NOT NULL)"
-        )
-        conn.commit()
-        assert conn.execute(
-            "SELECT lifecycle_state FROM holding_thesis_snapshots WHERE symbol='688598'"
-        ).fetchone()[0] == "intact"
-        conn.close()
+            assert session.query(HoldingThesisRecord).filter_by(symbol="300750").count() == 1
+        row = _fetch(db, "300750")
+        assert row["entry_price"] == 208.0
+        assert row["sector_name"] == "动力电池"
 
-    def test_drift_watch_transition_real_method(self, fresh_db):
-        """直调真实 _apply_drift_watch（非复刻 SQL）：UPDATE 分支落 drift_watch。"""
-        db, path = fresh_db
-        self._insert_open(db)
-        node = _make_node()
-        node._apply_drift_watch(
-            symbol="688598", family="AI 硬件", today=date.today(),
-            anchor_composite=70.0, thesis=None, sector_name="半导体",
-        )
-        rows = _rows(path)
-        assert rows[0][2] == date.today().isoformat()
-        assert rows[0][3] == "drift_watch"
+    def test_buy_entry_without_symbol_reports_error(self, fresh_db):
+        db, _ = fresh_db
 
-    def test_closed_transition_real_method(self, fresh_db):
-        """直调真实 _close_thesis_snapshots（非复刻 SQL）：清仓 → closed、部分减仓保持。"""
-        db, path = fresh_db
-        self._insert_open(db)
-        node = _make_node()
-        portfolio = {"accounts": [{"positions": [{"symbol": "688598", "quantity": 100}]}]}
-        # 部分减仓：卖 40，剩 60 → 保持 open
-        node._close_thesis_snapshots(
-            [_FakeAlloc(symbol="688598", quantity_delta=-40)], portfolio
-        )
-        assert _rows(path)[0][1] == 1
-        assert _rows(path)[0][3] == "intact"
-        # 清仓：卖 100，剩 0 → closed
-        node._close_thesis_snapshots(
-            [_FakeAlloc(symbol="688598", quantity_delta=-100)], portfolio
-        )
-        rows = _rows(path)
-        assert rows[0][1] == 0
-        assert rows[0][3] == "closed"
+        result = apply_thesis_states([], [{"entry_price": 10.0}], date(2026, 10, 27))
 
-    def test_closed_transition(self, fresh_db):
-        """_close_thesis_snapshots 清仓判定：UPDATE is_open=False + lifecycle_state=closed。"""
-        db, path = fresh_db
-        self._insert_open(db)
-        with db.get_session() as session:
-            session.query(HoldingThesisRecord).filter(
-                HoldingThesisRecord.symbol == "688598",
-                HoldingThesisRecord.is_open == True,  # noqa: E712
-            ).update({"is_open": False, "lifecycle_state": "closed"})
-            session.commit()
-        rows = _rows(path)
-        assert rows[0][1] == 0  # is_open False（派生一致性）
-        assert rows[0][3] == "closed"
+        assert result["created"] == 0
+        assert result["errors"] and "symbol" in result["errors"][0]
 
     def test_full_lifecycle_chain(self, fresh_db):
         """完整链：intact → drift_watch → thesis_broken → closed。"""
         db, path = fresh_db
-        self._insert_open(db)
-        node = _make_node()
+        _insert_open(db)
+        as_of = date(2026, 10, 27)
         states = []
 
         def snap():
             states.append(_rows(path)[0][3])
 
         snap()  # intact
-        with db.get_session() as session:
-            rec = session.query(HoldingThesisRecord).filter_by(symbol="688598").first()
-            rec.drift_watch_since = date.today()
-            rec.lifecycle_state = "drift_watch"
-            session.commit()
-        snap()  # drift_watch
-        node._mark_thesis_broken("688598")
-        snap()  # thesis_broken
-        with db.get_session() as session:
-            session.query(HoldingThesisRecord).filter_by(symbol="688598").update(
-                {"is_open": False, "lifecycle_state": "closed"})
-            session.commit()
-        snap()  # closed
+        for state in ("drift_watch", "thesis_broken", "closed"):
+            apply_thesis_states([_decision("688598", state)], [], as_of)
+            snap()
+
         assert states == ["intact", "drift_watch", "thesis_broken", "closed"]
+        assert _rows(path)[0][1] == 0  # is_open 派生：closed
 
 
 class TestAllPositions:
-    """B1-b：_all_positions 多账户合并视图。"""
+    """B1-b：_all_positions 多账户合并视图（薄壳兼容层）。"""
 
     def test_merge_multi_account_dedup(self):
         from src.got.nodes.portfolio_decision import PortfolioDecisionNode
@@ -329,18 +380,3 @@ class TestAllPositions:
         node = PortfolioDecisionNode.__new__(PortfolioDecisionNode)
         assert node._all_positions({}) == []
         assert node._all_positions({"accounts": []}) == []
-
-
-def _make_node():
-    """构造最小 PortfolioDecisionNode 实例（只跑 _mark_thesis_broken）。"""
-    from src.got.nodes.portfolio_decision import PortfolioDecisionNode
-    return PortfolioDecisionNode.__new__(PortfolioDecisionNode)
-
-
-class _FakeAlloc:
-    """最小 TradeAllocation 替身（_close_thesis_snapshots 只读 symbol/quantity_delta/action）。"""
-
-    def __init__(self, symbol: str, quantity_delta: float, action: str = "sell"):
-        self.symbol = symbol
-        self.quantity_delta = quantity_delta
-        self.action = action

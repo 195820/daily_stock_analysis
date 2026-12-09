@@ -134,13 +134,61 @@ def _set_future(future: asyncio.Future, value: Any) -> None:
         future.set_result(value)
 
 
+_CONSTITUENT_LANES = frozenset({"mainline", "launch", "ambush"})
+
+
+def _build_constituent_memberships(
+    sector_ctx: Any, as_of: Optional[date] = None,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """从 PIT 板块成分表构建 stock → 板块成员关系（确定性，无网络/无 LLM）。
+
+    只取 ``lane_hint ∈ {mainline, launch, ambush}`` 的特征行，按 board_code 查
+    ``load_tier_metadata(as_of=...)``（回放/补跑跟随业务日，缺省取今日），每只股票
+    保留一条 ``{sector_name, sector_type}`` 成员关系；同一股票重复命中同一板块名时去重。
+    """
+    from src.got.node2.sector_tiers import load_tier_metadata
+
+    targets: Dict[str, tuple[str, str]] = {}
+    for detail in getattr(sector_ctx, "features", None) or []:
+        lane = getattr(detail, "lane_hint", None)
+        board_code = str(getattr(detail, "code", "") or "").strip()
+        if lane not in _CONSTITUENT_LANES or not board_code:
+            continue
+        if board_code not in targets:
+            targets[board_code] = (str(getattr(detail, "name", "") or ""), lane)
+
+    memberships: Dict[str, List[Dict[str, Any]]] = {}
+    if not targets:
+        return memberships
+    meta = load_tier_metadata(as_of=(as_of or date.today()))
+    members = getattr(meta, "members", None) or {}
+    if not isinstance(members, dict):
+        return memberships
+    for board_code, (sector_name, lane) in targets.items():
+        payload = members.get(board_code)
+        codes = payload.get("codes") if isinstance(payload, dict) else getattr(payload, "codes", None)
+        if not codes:
+            continue
+        for code in codes:
+            symbol = str(code or "").strip()
+            if not symbol:
+                continue
+            if symbol.isdigit():
+                symbol = symbol.zfill(6)
+            rows = memberships.setdefault(symbol, [])
+            if any(row.get("sector_name") == sector_name for row in rows):
+                continue
+            rows.append({"sector_name": sector_name, "sector_type": lane})
+    return memberships
+
+
 async def _collect_identity_symbols(
-    holdings: Any, sector_ctx: Any, max_symbols: int,
+    holdings: Any, sector_ctx: Any, max_symbols: int, as_of: Optional[date] = None,
 ) -> tuple[List[Dict[str, Any]], str]:
     """Holdings + mainline/ambush constituents, deduped by symbol.
 
-    Constituent lookup is best-effort and time-boxed: a slow THS query must not
-    block the GOT decision chain.
+    Constituent lookup is best-effort and time-boxed: a slow PIT file read must
+    not block the GOT decision chain.
     """
     from src.got.catalyst_config import (
         GOT_NARRATIVE_CONSTITUENTS_ENABLED,
@@ -151,17 +199,13 @@ async def _collect_identity_symbols(
     note = ""
     if sector_ctx is not None and GOT_NARRATIVE_CONSTITUENTS_ENABLED:
         try:
-            from src.got.nodes.portfolio_decision import PortfolioDecisionNode
-
-            helper = PortfolioDecisionNode(use_mock=True)
-            helper._stock_sector_map = {}
             loop = asyncio.get_running_loop()
             future: asyncio.Future = loop.create_future()
 
             def _lookup() -> None:
                 try:
-                    helper._build_stock_sector_map(sector_ctx)
-                    loop.call_soon_threadsafe(_set_future, future, True)
+                    result = _build_constituent_memberships(sector_ctx, as_of)
+                    loop.call_soon_threadsafe(_set_future, future, result)
                 except Exception as exc:  # noqa: BLE001
                     loop.call_soon_threadsafe(_set_future, future, exc)
 
@@ -169,7 +213,7 @@ async def _collect_identity_symbols(
             outcome = await asyncio.wait_for(future, timeout=GOT_NARRATIVE_CONSTITUENTS_TIMEOUT_S)
             if isinstance(outcome, Exception):
                 raise outcome
-            for symbol, memberships in (helper._stock_sector_map or {}).items():
+            for symbol, memberships in (outcome or {}).items():
                 if not symbol:
                     continue
                 sectors = [m.get("sector_name", "") for m in memberships if m.get("sector_name")]
@@ -244,7 +288,9 @@ async def run_identity_agent(
     if runtime is None:
         return NarrativeContext(status="degraded", as_of=as_of.isoformat())
 
-    symbols, note = await _collect_identity_symbols(holdings, sector_ctx, GOT_NARRATIVE_MAX_SYMBOLS)
+    symbols, note = await _collect_identity_symbols(
+        holdings, sector_ctx, GOT_NARRATIVE_MAX_SYMBOLS, as_of,
+    )
     if not symbols:
         return NarrativeContext(status="empty", as_of=as_of.isoformat())
 

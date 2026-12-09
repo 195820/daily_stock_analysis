@@ -13,8 +13,8 @@
 任何新增 ``*_SHADOW`` / ``MODE=shadow`` / ``REVIEW=shadow`` 都必须在此登记；
 ``tests/test_shadow_registry.py`` 会扫描 ``src/``、``main.py`` 与 ``.env.example``，未登记即失败。
 扫描器覆盖：``os.getenv`` / ``os.environ.get`` 字面量键、默认值为 ``shadow`` 的读取、
-``_holdings_mode`` 字面量键、``.env.example`` 中键名含 SHADOW / 属于 ``MODE_KEYS`` / 值为 ``shadow`` 的项。
-变量键与自定义 mode helper 无法静态识别，仍须人工登记。
+``.env.example`` 中键名含 SHADOW / 属于 ``MODE_KEYS`` / 值为 ``shadow`` 的项。
+变量键无法静态识别，仍须人工登记。
 
 字段口径：
 - ``kind``：``gate``（会改决策）/ ``trace``（永久观测）/ ``frozen``（被上游设计卡住）/
@@ -25,7 +25,7 @@
 - ``status``：``shadow`` / ``enabled`` / ``off`` / ``frozen`` / ``trace`` /
   ``retire_pending`` / ``needs_artifact`` / ``converted``。
 - ``default`` 是代码缺省值；``status`` 是治理状态（生产 ``.env`` 可覆盖；
-  例如 ``GOT_TRADABILITY_GATE`` default=off，但生产可设 shadow）。
+  例如 ``GOT_THEME_LEDGER`` default=off，但生产可设 shadow）。
 - ``expiry``：gate 的 shadow / retire_pending / needs_artifact 必须是 ``YYYY-MM-DD``；
   frozen 条目可填 blocker ID（如 ``WI-P-7``），不参与日期检查；
   enabled / off 条目的 expiry 仅作复查提醒，不触发 ``--fail-on-expired``。
@@ -43,17 +43,9 @@ from typing import Mapping
 
 # 读取 shadow 语义的 mode 型开关（布尔型 ``*_SHADOW`` 由名称自动发现）。
 MODE_KEYS = {
-    "GOT_MOM_EXHAUST_MODE",
-    "GOT_FAMILY_TOPPING_MODE",
-    "GOT_FAMILY_TOPPING_EXCLUDE_MODE",
     "GOT_FAMILY_CLUSTER_REVIEW",
     "GOT_FAMILY_EMBED_FALLBACK",
-    "GOT_TRADABILITY_GATE",
-    "GOT_EXPOSURE_ENFORCE",
-    "GOT_SIGNAL_SIZE",
     "GOT_AUDIT_ENABLED",
-    "GOT_HOLDINGS_VERDICT_V2",
-    "GOT_HOLDINGS_HISTORY_FEED",
     "GOT_NEWS_SHORTLIST_QUOTA",
     "GOT_THEME_LEDGER",
 }
@@ -116,90 +108,6 @@ SHADOW_REGISTRY: dict[str, ShadowRecord] = {
             "保留 shadow 仅日志；候选 retire，生产 AGENT_STOCK_REVIEW_SHADOW 未改。"
         ),
     ),
-    "AGENT_HOLDING_REVIEW_SHADOW": ShadowRecord(
-        env="AGENT_HOLDING_REVIEW_SHADOW",
-        default="true",
-        kind="gate",
-        data_basis="replayable",
-        status="shadow",
-        artifact="shadow_t1h.json",
-        metric="reduce/exit 的 T+3 前向精度",
-        min_samples=30,
-        max_days=40,
-        expiry="2026-12-31",
-        waiver="legacy：26 天仅 1 次 reduce，触发条件过窄；先改触发/历史持仓回放",
-        note="继续按天挂影子攒不到样本。",
-    ),
-    "GOT_MOM_EXHAUST_MODE": ShadowRecord(
-        env="GOT_MOM_EXHAUST_MODE",
-        default="shadow",
-        kind="gate",
-        data_basis="backtestable",
-        status="shadow",
-        artifact="shadow_meg.json",
-        metric="命中率 + 假阳性（T+5 超额）",
-        min_samples=30,
-        max_days=30,
-        expiry="2026-12-15",
-        waiver=(
-            "legacy：回测 T+5 -2.54% 是**被拦标的**的前向收益（支持门的方向）；"
-            "生产 16 日 62 只评估层2 命中 0，问题是触发过窄"
-        ),
-        note=(
-            "2026-11-04 口径更正：不是「门亏钱」，是「门不触发」；负责人裁决保持 shadow，"
-            "排期修触发路径/阈值后重跑，12-15 未修则 retire。"
-        ),
-    ),
-    "GOT_FAMILY_TOPPING_MODE": ShadowRecord(
-        env="GOT_FAMILY_TOPPING_MODE",
-        default="shadow",
-        kind="gate",
-        data_basis="backtestable",
-        status="shadow",
-        artifact="shadow_fts.json",
-        metric="T+10 超额 + 假阳性",
-        min_samples=30,
-        max_days=30,
-        expiry="2026-12-15",
-        waiver=(
-            "legacy：回测 T+10 -7.38%（口径待复核：若为绝对收益则受弱市影响；"
-            "被压制家族方向性支持）；生产 15 日 57 只评估仅 2 次 flagged，问题是触发过窄"
-        ),
-        note=(
-            "2026-11-04 口径更正：方向有支持，但生产几乎不触发；负责人裁决保持 shadow，"
-            "排期修触发/阈值后重跑，12-15 未修则 retire。"
-        ),
-    ),
-    "GOT_FAMILY_TOPPING_EXCLUDE_MODE": ShadowRecord(
-        env="GOT_FAMILY_TOPPING_EXCLUDE_MODE",
-        default="shadow",
-        kind="gate",
-        data_basis="backtestable",
-        status="enabled",
-        artifact="shadow_fts.json.fxg",
-        metric="veto vs 基线补位净收益",
-        min_samples=20,
-        max_days=20,
-        expiry="2026-12-31",
-        note="已切 veto；本项只登记语义，不再按 shadow 计时。",
-    ),
-    "GOT_FAMILY_TOPPING_EXCLUDE_BASELINE_SHADOW": ShadowRecord(
-        env="GOT_FAMILY_TOPPING_EXCLUDE_BASELINE_SHADOW",
-        default="0",
-        kind="gate",
-        data_basis="backtestable",
-        status="off",
-        artifact="fxg_baseline_scoring.json",
-        metric="veto/基线族差",
-        min_samples=20,
-        max_days=20,
-        expiry="2026-11-15",
-        waiver="legacy：15 个交易日对照全为「—」，双跑未产可用差值",
-        note=(
-            "2026-11-04 负责人裁决停止双跑；ECS .env=0；下个 --got 核对不再产 "
-            "fxg_baseline_scoring.json。FXG veto 本身保持，不随本项回滚。"
-        ),
-    ),
     "INTRADAY_GATE_SHADOW": ShadowRecord(
         env="INTRADAY_GATE_SHADOW",
         default="true",
@@ -214,22 +122,6 @@ SHADOW_REGISTRY: dict[str, ShadowRecord] = {
         note=(
             "父开关 INTRADAY_GATE_ENABLED=false（I-6 未注册调度/未补 F5）；"
             "父开关与调度就绪后再开 shadow，当前不计影子时钟。"
-        ),
-    ),
-    "GOT_TRADABILITY_GATE": ShadowRecord(
-        env="GOT_TRADABILITY_GATE",
-        default="off",
-        kind="gate",
-        data_basis="forward_only",
-        status="shadow",
-        artifact="tradability_shadow",
-        metric="checked sell 数 + blocked 精度 + quote_unavailable 率",
-        min_samples=30,
-        max_days=60,
-        expiry="2027-01-31",
-        note=(
-            "依赖盘中五档/涨跌停/真实卖单；2026-11-04 补 checked_exits 分母，"
-            "pending_exits 空≠无样本；仍需真实 blocked 事件才能算精度。"
         ),
     ),
     "GOT_REGIME_JUMP_SHADOW": ShadowRecord(
@@ -249,75 +141,24 @@ SHADOW_REGISTRY: dict[str, ShadowRecord] = {
             "下个 --got 核对不再产 shadow_regime_jump.json。离线重调 λ/θ 或放弃。"
         ),
     ),
-
-    # ── frozen：被上游设计卡住，不累计影子天数 ──
-    # 注：mature_reduce_shadow 无独立 env 开关（仅随 Phase 2 计算），同归 WI-P-7；
-    # 不在下方登记（扫描器只认真实 env key），避免制造假开关。
-    "GOT_SELL_SOURCE_SHADOW": ShadowRecord(
-        env="GOT_SELL_SOURCE_SHADOW",
+    "GOT_HOLDINGS_LLM_REVIEW_SHADOW": ShadowRecord(
+        env="GOT_HOLDINGS_LLM_REVIEW_SHADOW",
         default="1",
-        kind="frozen",
-        data_basis="backtestable",
-        status="frozen",
-        artifact="sell_source_shadow",
-        metric="超限减仓精度",
-        expiry="WI-P-7",
-        note="W3 多账户口径/真相源未决；WI-P-7 逐条判留/改/删，裁决前不得开 enabled。",
-    ),
-    "GOT_EXPOSURE_ENFORCE": ShadowRecord(
-        env="GOT_EXPOSURE_ENFORCE",
-        default="shadow",
-        kind="frozen",
-        data_basis="backtestable",
-        status="frozen",
-        artifact="exposure_enforce_shadow",
-        metric="截断影响",
-        expiry="WI-P-7",
-        note="归 WI-P-7；不按影子天数计时。",
-    ),
-    "GOT_SIGNAL_SIZE": ShadowRecord(
-        env="GOT_SIGNAL_SIZE",
-        default="shadow",
-        kind="frozen",
-        data_basis="backtestable",
-        status="frozen",
-        artifact="signal_size_shadow",
-        metric="等分 vs score^γ 仓位差",
-        expiry="WI-P-7",
-        note="conf_w/ECE 未校准；归 WI-P-7。",
+        kind="gate",
+        data_basis="forward_only",
+        status="shadow",
+        artifact="portfolio_decision.json#holdings_llm_review_shadow",
+        metric="shadow_vs_rule_5d_drawdown_avoidance",
+        min_samples=15,
+        max_days=20,
+        expiry="2027-01-31",
+        note=(
+            "四问：①验证 LLM 结合成本与红灯证据能否区分假警报/真破坏；②确定性 reduce 一刀切；"
+            "③15–20 新鲜日对比触发后 5 日回撤规避率与误杀率；④=0 零侵入关闭，决策由确定性表兜底。"
+        ),
     ),
 
     # ── trace：永久观测，不设转正时钟 ──
-    "GOT_LANE_BUDGET_SHADOW": ShadowRecord(
-        env="GOT_LANE_BUDGET_SHADOW",
-        default="1",
-        kind="trace",
-        data_basis="backtestable",
-        status="trace",
-        artifact="lane_budget_split_shadow",
-        metric="regime×lane 前向超额",
-        note="D3 已 enabled；本字段是 trace，不是待转正影子。",
-    ),
-    "GOT_T3_ROUTING_SHADOW": ShadowRecord(
-        env="GOT_T3_ROUTING_SHADOW",
-        default="1",
-        kind="trace",
-        data_basis="backtestable",
-        status="trace",
-        artifact="t3_routing_shadow",
-        metric="rule↔T3 不一致率",
-        note="action_taken 恒 shadow_none；路由落地是另一实施项。",
-    ),
-    "GOT_XNODE_ROUTING_SHADOW": ShadowRecord(
-        env="GOT_XNODE_ROUTING_SHADOW",
-        default="1",
-        kind="trace",
-        data_basis="backtestable",
-        status="trace",
-        artifact="cross_node_signals_shadow",
-        metric="routing_mode 语义一致率",
-        note="零决策改动；不是 gate。",
-    ),
     "GOT_AMBUSH_VALIDATION_SHADOW": ShadowRecord(
         env="GOT_AMBUSH_VALIDATION_SHADOW",
         default="1",
@@ -357,28 +198,6 @@ SHADOW_REGISTRY: dict[str, ShadowRecord] = {
         artifact="data/got_audit/YYYYMMDD/",
         metric="audit status / findings",
         note="只读审计工具，不是决策 gate；建议按需跑，不每日跑。",
-    ),
-    "GOT_HOLDINGS_VERDICT_V2": ShadowRecord(
-        env="GOT_HOLDINGS_VERDICT_V2",
-        default="enabled",
-        kind="gate",
-        data_basis="backtestable",
-        status="enabled",
-        artifact="holdings_verdict_shadow",
-        metric="changed 行归因",
-        expiry="2026-12-31",
-        note="H2 已 enabled；shadow 是取证态，不是转正路径；对拍字段是 trace。",
-    ),
-    "GOT_HOLDINGS_HISTORY_FEED": ShadowRecord(
-        env="GOT_HOLDINGS_HISTORY_FEED",
-        default="enabled",
-        kind="gate",
-        data_basis="backtestable",
-        status="enabled",
-        artifact="holdings_history_shadow",
-        metric="catalyst_status 一致率",
-        expiry="2026-12-31",
-        note="H3 已 enabled；shadow 是取证态；对拍字段是 trace。",
     ),
     "GOT_FAMILY_CLUSTER_REVIEW": ShadowRecord(
         env="GOT_FAMILY_CLUSTER_REVIEW",
@@ -447,7 +266,6 @@ def discover_shadow_keys(root: Path | None = None) -> set[str]:
     keys: set[str] = set()
 
     read_re = re.compile(r"os\.(?:environ\.get|getenv)\(\s*[\"']([A-Z0-9_]+)[\"']")
-    helper_re = re.compile(r"_holdings_mode\(\s*[\"']([A-Z0-9_]+)[\"']")
     shadow_default_re = re.compile(
         r"os\.(?:environ\.get|getenv)\(\s*[\"']([A-Z0-9_]+)[\"']\s*,\s*[\"']shadow[\"']"
     )
@@ -458,7 +276,6 @@ def discover_shadow_keys(root: Path | None = None) -> set[str]:
             text = path.read_text(encoding="utf-8", errors="ignore")
             matches = (
                 list(read_re.finditer(text))
-                + list(helper_re.finditer(text))
                 + list(shadow_default_re.finditer(text))
             )
             for match in matches:

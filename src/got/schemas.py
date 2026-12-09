@@ -1951,9 +1951,16 @@ class PortfolioDecision(BaseModel):
     )
     holdings_history_shadow: Optional[dict] = Field(
         default=None,
-        description="（H3）历史决策回查喂入留痕: {mode, symbols, rows:[{symbol, thesis_present, "
-                    "catalyst_status, plans_sampled, executed_ratio, ambush_snap}], notes}。"
-                    "GOT_HOLDINGS_HISTORY_FEED=off 时不产（None）。影子期只作证据不改 action。"
+        description="历史字段（H3 已随 Node 7 v2.0 退役）：旧历史回查喂入留痕。"
+                    "保留空默认仅为归档反序列化兼容。",
+    )
+    # ── Node 7 v2.0：局部 LLM 持仓复核影子（2026-12-09）──
+    holdings_llm_review_shadow: Optional[dict] = Field(
+        default=None,
+        description="局部 LLM 持仓复核影子: {mode:'shadow', enabled, reviewed, skipped_reason, "
+                    "items:[{symbol, name, alert_level, deterministic_action, shadow_action, "
+                    "shadow_reason, error}], note}。只对 watch_alerts level!=hold 且未触发硬止损的"
+                    "持仓调用；GOT_HOLDINGS_LLM_REVIEW_SHADOW=0 或异常/超时/不可解析时不改变 allocation。"
                     "【按 #5a 先例：不进 R-B8/幂等不变组，按设计 SKIP】",
     )
 

@@ -20,11 +20,6 @@ from src.got.narrative_agents import (
 
 @pytest.fixture(autouse=True)
 def _no_network(monkeypatch):
-    from src.got.nodes.portfolio_decision import PortfolioDecisionNode
-
-    monkeypatch.setattr(
-        PortfolioDecisionNode, "_build_stock_sector_map", lambda self, ctx: None,
-    )
     monkeypatch.setattr("src.got.narrative_agents._daily_return_pct", lambda symbol: None)
 
 
@@ -142,28 +137,38 @@ async def test_attribution_without_evidence_or_return_is_unexplained():
     assert item.return_pct is None
 
 
-def test_t1h_prompt_contains_same_attribution():
-    from src.got.nodes.portfolio_decision import PortfolioDecisionNode
+def test_build_constituent_memberships_uses_pit_members_and_forwards_as_of(monkeypatch):
+    """成分股成员关系读 PIT 表、透传业务日，且只取 mainline/launch/ambush 道。"""
+    from src.got import narrative_agents
+    from src.got.node2 import sector_tiers
 
-    node = PortfolioDecisionNode()
-    node._move_attributions = {
-        "600000": AttributionItem(
-            symbol="600000", date="2026-10-29", return_pct=1.2,
-            bucket="sector_beta", theme="银行", confidence=0.7,
-            evidence_ids=["ev_1"], residual=0.1,
-        )
-    }
-    holding = SimpleNamespace(
-        symbol="600000", name="浦发银行", sector_name="银行",
-        composite_score=66.0, lifecycle_phase="mature", lifecycle_day=3,
-        ambush_position_type=None, ambush_exit_signal=None, ambush_exit_reason=None,
-    )
-    prompt = node._build_holding_review_prompt(
-        holding, "bull", SimpleNamespace(major_events=[]), {"positions": []},
-    )
-    assert "sector_beta" in prompt and "ev_1" in prompt
-    # 归因只读：不改评分/止损/分配
-    assert holding.composite_score == 66.0
+    seen: dict = {}
+
+    class _Meta:
+        members = {
+            "880001": {"codes": ["2009", "600000"]},
+            "880002": {"codes": ["600519"]},
+        }
+
+    def fake_load_tier_metadata(*, as_of=None):
+        seen["as_of"] = as_of
+        return _Meta()
+
+    monkeypatch.setattr(sector_tiers, "load_tier_metadata", fake_load_tier_metadata)
+
+    sector_ctx = SimpleNamespace(features=[
+        SimpleNamespace(name="汽车零部件", code="880001", lane_hint="mainline"),
+        SimpleNamespace(name="银行", code="880002", lane_hint="decline"),  # 非候选道
+        SimpleNamespace(name="无代码板块", code="", lane_hint="ambush"),
+    ])
+    as_of = date(2026, 10, 29)
+    memberships = narrative_agents._build_constituent_memberships(sector_ctx, as_of)
+
+    assert seen["as_of"] == as_of
+    expected = [{"sector_name": "汽车零部件", "sector_type": "mainline"}]
+    assert memberships["002009"] == expected   # 纯数字补足 6 位
+    assert memberships["600000"] == expected
+    assert "600519" not in memberships         # decline 道不取
 
 
 def test_replay_memory_writes_zero(tmp_path, monkeypatch):

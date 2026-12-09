@@ -1,19 +1,21 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""本地每日 GOT Phase 1 串联运行器（PIT → 供数 → 聚合）。
+"""本地每日 GOT 串联运行器（PIT → 供数 → 聚合，默认仅 Phase 1）。
 
 顺序：
 1. `archive_pit_tdx_snapshot.py --refresh` 归档当日 TDX PIT 成分（可 `--allow-stale`）；
 2. `src.got.node3.margin_cache` 刷新近 3 个交易日两融缓存（失败只告警）；
 3. `build_defensive_supply.py` 构建 Node 2 v5-defensive 供数快照；
-4. `GOTOrchestrator.run(..., phase1_only=True)` 只跑 Phase 1，不触发 Phase 2/P6。
+4. `GOTOrchestrator.run(..., phase1_only=True)` 默认只跑 Phase 1，不触发 Phase 2/P6；
+   传 `--include-phase2` 时执行完整 Phase 1 + Phase 2（决策/计划装配/归档）。
 
-纪律：Phase 1 之外零决策；脚本自身不发 HTTP 请求，网络仅由 `--refresh`（TDX 源）
-与 `margin_cache` 刷新（SSE 两融源）产生。
+纪律：脚本自身不发 HTTP 请求，网络仅由 `--refresh`（TDX 源）
+与 `margin_cache` 刷新（SSE 两融源）产生。不传 `--include-phase2` 时 Phase 1 之外零决策。
 归档与供数均使用 `--date` 指定日，跨日上下文默认续跑（`--reset-context` 才归档旧基线）。
 
 用法：
     python scripts/run_local_daily_got.py --date 2026-12-09
+    python scripts/run_local_daily_got.py --date 2026-12-09 --include-phase2
     python scripts/run_local_daily_got.py --date 2026-12-09 --reuse-local-pit
     python scripts/run_local_daily_got.py --date 2026-12-09 --reset-context
 """
@@ -232,15 +234,20 @@ def _run_step(label: str, command: Sequence[str], *, repo_root: Path, fatal: boo
     return False
 
 
-def _run_phase1(as_of: str, repo_root: Path = ROOT) -> Any:
-    """只跑 GOT Phase 1；`phase1_only=True` 由编排器跳过 Phase 2/P6。"""
+def _run_phase1(
+    as_of: str,
+    repo_root: Path = ROOT,
+    *,
+    phase1_only: bool = True,
+) -> Any:
+    """跑 GOT；`phase1_only=True` 由编排器跳过 Phase 2/P6（默认仅 Phase 1）。"""
     from src.got.orchestrator import GOTOrchestrator
 
     check_date = date.fromisoformat(as_of)
     with _working_directory(repo_root), _phase1_environment(as_of):
         orchestrator = GOTOrchestrator(use_mock=False)
         return asyncio.run(
-            orchestrator.run(check_date=check_date, phase1_only=True)
+            orchestrator.run(check_date=check_date, phase1_only=phase1_only)
         )
 
 
@@ -352,7 +359,7 @@ def _render_summary(unified: Any, as_of: str, repo_root: Path = ROOT) -> list[st
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="本地每日 GOT Phase 1 串联运行器（PIT → 供数 → 聚合）",
+        description="本地每日 GOT 串联运行器（PIT → 供数 → 聚合，默认仅 Phase 1）",
     )
     parser.add_argument(
         "--date",
@@ -379,9 +386,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="运行前把跨日上下文与 EMA 基线移入 _reset_<UTC>/（只移不删）",
     )
     parser.add_argument(
+        "--include-phase2",
+        action="store_true",
+        help="Phase 1 完成后继续执行 Phase 2（决策/计划装配/归档）",
+    )
+    parser.add_argument(
         "--no-phase2",
         action="store_true",
-        help="兼容保留；本脚本始终只跑 Phase 1",
+        help="兼容保留的无效开关；默认即只跑 Phase 1",
     )
     return parser
 
@@ -392,7 +404,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     repo_root = ROOT
     fresh_supply = not args.panel_supply and as_of == date.today().isoformat()
 
-    print(f"=== 本地 GOT Phase 1 串联 — {as_of} ===")
+    print(f"=== 本地 GOT 串联 — {as_of} ===")
     if not args.skip_pit:
         (pit_cmd,) = _build_commands(
             as_of,
@@ -450,16 +462,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             print(f"\n↺ 跨日上下文已归档（未删除）：{archived}")
 
-    print("\n▶ 4/4 GOT Phase 1（不跑 Phase 2）", flush=True)
+    if args.include_phase2:
+        print("\n▶ 4/4 GOT Phase 1 + Phase 2（含决策与归档）", flush=True)
+    else:
+        print("\n▶ 4/4 GOT Phase 1（不跑 Phase 2）", flush=True)
     try:
-        unified = _run_phase1(as_of, repo_root)
+        unified = _run_phase1(
+            as_of, repo_root, phase1_only=not args.include_phase2
+        )
     except Exception as exc:  # noqa: BLE001 — CLI 边界，打印可读错误
-        print(f"✗ GOT Phase 1 失败：{exc}", file=sys.stderr)
+        print(f"✗ GOT 运行失败：{exc}", file=sys.stderr)
         return 1
 
     print("")
     for line in _render_summary(unified, as_of, repo_root):
         print(line)
+    if args.include_phase2:
+        day_dir = repo_root / DAILY_ARCHIVE_ROOT / as_of.replace("-", "")
+        print(f"- Phase 2 产物：{day_dir / 'portfolio_decision.json'}（摘要渲染仍为 Phase 1）")
     return 0
 
 
