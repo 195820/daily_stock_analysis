@@ -349,6 +349,7 @@ def _process_day(
         "biz_date": biz_date.isoformat(),
         "input_rows": len(day_input.raw_rows),
         "hk_filtered": day_input.hk_filtered,
+        "hk_filtered_post": 0,
         "duplicates_removed": day_input.duplicates_removed,
         "kept": len(day_input.kept),
         "selected": len(day_input.selected),
@@ -377,6 +378,17 @@ def _process_day(
     )
     _board_events, _macro_events, normalized = merge_bucket_events(list(results or []))
     normalized = list(normalized or [])
+    # 抽后港股过滤：LLM 可能从非港股候选行/重复行复述港股例行披露；
+    # 必须在 mount_events 之前丢弃，否则会以 bucket_event 落账。
+    before_hk = len(normalized)
+    normalized = [
+        event
+        for event in normalized
+        if not is_hk_routine_disclosure(
+            event.get("title"), event.get("url") or event.get("source_url")
+        )
+    ]
+    payload["hk_filtered_post"] = before_hk - len(normalized)
     payload["extracted"] = len(normalized)
 
     if normalized:
@@ -505,6 +517,7 @@ def run_backfill(
                     "biz_date": day_input.biz_date.isoformat(),
                     "input_rows": len(day_input.raw_rows),
                     "hk_filtered": day_input.hk_filtered,
+                    "hk_filtered_post": 0,
                     "duplicates_removed": day_input.duplicates_removed,
                     "kept": len(day_input.kept),
                     "selected": len(day_input.selected),
@@ -539,6 +552,7 @@ def run_backfill(
                     "biz_date": day_input.biz_date.isoformat(),
                     "input_rows": len(day_input.raw_rows),
                     "hk_filtered": day_input.hk_filtered,
+                    "hk_filtered_post": 0,
                     "duplicates_removed": day_input.duplicates_removed,
                     "kept": len(day_input.kept),
                     "selected": len(day_input.selected),
@@ -565,6 +579,9 @@ def run_backfill(
             "extracted": sum(int(day.get("extracted", 0) or 0) for day in days_payload),
             "suppressed": sum(int(day.get("suppressed", 0) or 0) for day in days_payload),
             "hk_filtered": sum(int(day.get("hk_filtered", 0) or 0) for day in days_payload),
+            "hk_filtered_post": sum(
+                int(day.get("hk_filtered_post", 0) or 0) for day in days_payload
+            ),
             "duplicates_removed": sum(
                 int(day.get("duplicates_removed", 0) or 0) for day in days_payload
             ),
@@ -583,10 +600,11 @@ def run_backfill(
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "source_db": str(Path(source_db)),
         "as_of": as_of_date.isoformat(),
-        "days": int(days),
+        "window_days": int(days),
         "limit_per_day": limit_per_day,
         "counters": counters,
         "totals": summary["totals"],
+        "biz_days": len(days_payload),
         "days": days_payload,
         "warnings": warnings,
         "notes": [

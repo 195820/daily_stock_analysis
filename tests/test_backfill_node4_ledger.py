@@ -396,3 +396,67 @@ def test_hk_fallback_matches_pipeline_rule(backfill_module):
     assert rule("每股作价 2.1 港元", "https://x/stock/hkstock/y") is True
     assert rule("港股公司回购", HK_URL) is False
     assert rule(HK_TITLE, "https://example.com/a") is False
+
+
+def test_extracted_hk_event_is_filtered_before_mount(
+    backfill_module, ledger_db, tmp_path, monkeypatch
+):
+    """LLM 复述的港股例行披露不得以 bucket_event 落账（抽后过滤）。"""
+    from src.got.node4.buckets import BucketExtractionResult
+
+    source_db = tmp_path / "ecs_raw_news.db"
+    _create_source_db(source_db)
+    calls = []
+    _install_fakes(monkeypatch, backfill_module, calls)
+
+    def fake_extract(rows, vocab, llm_call, *, cap=60, max_tokens=1600, as_of=None):
+        events = []
+        for idx, row in enumerate(rows):
+            events.append({
+                "title": HK_TITLE,
+                "summary": HK_TITLE,
+                "url": HK_URL,
+                "source": row["source"],
+                "board_code": "880001",
+                "direction": "negative",
+                "event_bucket": "negative_risk",
+                "confidence": 0.9,
+                "impact_scope": "company",
+            })
+            events.append({
+                "title": f"正常事件{idx}",
+                "summary": f"正常事件{idx}",
+                "url": "https://example.com/ok",
+                "source": row["source"],
+                "board_code": "880001",
+                "direction": "positive",
+                "event_bucket": "macro_policy",
+                "confidence": 0.8,
+                "impact_scope": "company",
+            })
+        return [BucketExtractionResult(bucket="macro_policy", events=events, stats={})]
+
+    monkeypatch.setattr(backfill_module, "extract_buckets", fake_extract)
+
+    summary = backfill_module.run_backfill(
+        source_db=source_db,
+        days=1,
+        as_of="2026-12-08",
+        db=ledger_db,
+        meta_dir=tmp_path / "meta",
+        llm_call=_no_llm,
+        allow_llm=True,
+    )
+
+    assert summary["totals"]["hk_filtered_post"] >= 1
+    rows = _ledger_rows(ledger_db)
+    assert rows
+    assert all(row[2] == "bucket_event" for row in rows)
+    from src.storage import Node4BoardLedgerRecord
+
+    with ledger_db.session_scope() as session:
+        titles = [row.title for row in session.query(Node4BoardLedgerRecord).all()]
+    assert HK_TITLE not in titles
+    payload = json.loads(Path(summary["meta_path"]).read_text(encoding="utf-8"))
+    assert payload["totals"]["hk_filtered_post"] >= 1
+    assert payload["days"][-1]["hk_filtered_post"] >= 1

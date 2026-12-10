@@ -51,6 +51,35 @@ smoke 缺陷分析 `docs/got/reviews/node6_v2_smoke_20261209.md`（本地证据�
 - **边界**：本次无 LLM Step 5、无真实回填、无账本写入；读数仍属工程验证，不构成收益或
   13:30 口径证据。
 
+**2026-12-10 满账本 Step 5 重放（隔离，真实 LLM）**：输入同上归档，输出
+`data/_replay/replay_20261210/`，无生产归档写入；按新 D3 重建相位，880472 旧告警/证据按
+修复后 producer 形状替换。空账本 vs 12-10 回填满账本对照：
+
+- **准入不变**：空账本（ledger 为空）与满账本 pre-verify 均为 `18 actionable / 7 caution /
+  0 watch / 325 exclude`；账本只影响 Pull 证据，不改 D4 候选。
+- **Pull 覆盖**：`boards=10`、`evidence_rows=18`、`deduped=0`；18 行落在 6 个 actionable
+  板块（880308 2、880328 5、880361 5、880387 3、880391 1、880431 2）→ 覆盖
+  `6/18` actionable 板（**33.3%**），空账本臂为 0。10 板拉取上限与 14 日回看是主约束：
+  8 个 actionable 板未被拉取，4 个被拉取板无行。
+- **Full verify**：18 条 verdict；`resonance_confirm` 1（880491 半导体，evidence
+  news+cap，理由“涨价国产替代叠加蓄水P88份额增3.4%”）、`logic_divergence_downgrade` 4
+  （880729 CXO、880387 家电、880308 新型电力、880361 种植业）、
+  `insufficient_evidence_watch` 13；最终 `actionable 1 / caution 11 / watch 13 /
+  exclude 325`。计数器：`evidence_dropped=0`、`cross_board_dropped=0`、
+  `capital_only_downgrade=0`、`empty_index_downgrade=0`、
+  `evidence_closure_failures=0`；prompt 37,858 字符 / 20 个 `cap:` 提及，响应 2,580 字符；
+  证据索引含真实标题/来源，cap 标题为 `较 2026-11-09份额`。
+- **弱 probing**：9 个 cap-only probing 板均落 `insufficient_evidence_watch`（未
+  actionable）；唯一 resonance 是 news+cap 的唤醒/confirming 板。解析器 cap-only 降级
+  计数为 0 是因为 LLM 未对 cap-only 板声明 resonance，规则仍是后备闸。
+- **残差（非阻断）**：证据索引中 880387 同一账本标题出现两次、cluster ID 不同
+  （`ledger:news:llm_extracted:b8cf...` 与 `ledger:6a45...`）；字面
+  `(board_code, cluster_id, title)` 去重键因 ID 不同未合并，`pull_pool.deduped=0`。
+  LLM 引用了干净的 `ledger:6a45...`，无证据丢弃。
+- **D1/D7**：880472 不在 `excluded`，最终为 `insufficient_evidence_watch`；历史仍仅
+  11-09 一行（ECS 12-08/12-09 `capital.json` 的 `board_capital_state` 为 0），卡片继续写
+  `较 2026-11-09`，首个真实 13:30 快照复核仍待执行。
+
 **登记边界（必须遵守）**：
 
 - 上述阈值（`0.25` / `0.50` / `0.70` / `cap=12` 等）是工程预设，**不是回测结果**；本轮不据此
@@ -59,18 +88,31 @@ smoke 缺陷分析 `docs/got/reviews/node6_v2_smoke_20261209.md`（本地证据�
   覆盖、D4 候选分层与 cap 生效、D5 卡片 tier 一致性、D6 `cap:` ID 的 Step 5 行为与空索引
   Fail-Closed。复核读数回填本节；未复核前不得把 12-09 smoke 读数当作 13:30 基线，
   **也不得据此阈值调整仓位/资金分配**。
-- **ECS 只读暂存与回填 dry-run（2026-12-09，真实回填未运行）**：ECS `data/stock_analysis.db`
+- **ECS 只读暂存 → 2026-12-10 授权真实回填（`--allow-llm`）**：ECS `data/stock_analysis.db`
   只读复制到 `data/_staging/ecs_stock_analysis.db`，原始新闻抽取为 `data/_staging/ecs_raw_news.db`
   （均在 `data/_staging/`，不入库）。窗口 `2026-11-10..2026-12-09` 实测 20,034 条源记录、
   12 个有数据的 `biz_date`（11-10..11-16、12-02 1 条、12-04 1 条、12-07、12-08、12-09），
-  11-17..12-01 无原始新闻。`scripts/backfill_node4_ledger.py --source-db
-  data/_staging/ecs_raw_news.db --days 30 --as-of 2026-12-09 --dry-run`：窗口内 17,874 行，
-  港股例行披露过滤 13 条（12-08 8 条、12-09 5 条），重复 0、LLM 调用 0、账本写入 0。
-  **真实 LLM 回填未运行**——工具除非 `--allow-llm` 或 `GOT_AUDIT_ALLOW_LLM=1` 否则拒绝
-  LLM 执行；回填只补历史潜伏记忆，`origin="ecs_raw_backfill"`，**不得用于无前视偏差的回测**。
+  11-17..12-01 无原始新闻。12-09 dry-run 为窗口内 17,874 行、港股例行披露过滤 13 条
+  （12-08 8、12-09 5）、重复 0、LLM 调用 0、账本写入 0。
+- **工具加固与真实回填结果（2026-12-10，用户显式授权 `--allow-llm`）**：
+  `scripts/backfill_node4_ledger.py` 在 `mount_events` 前对已抽取的桶事件再跑
+  `is_hk_routine_disclosure(title,url)` 后置过滤，按日/汇总新增 `hk_filtered_post`；
+  sidecar 增 `window_days` / `biz_days` / `days`。新增后置港股回归，
+  `tests/test_backfill_node4_ledger.py` **7 passed**。真实运行处理 12 个 `biz_date`，
+  保留 17,874 行、抽取 173 条、抑制 79 条；港股前置过滤 13 条（12-08 8、12-09 5），
+  本次后置过滤 0 条；12-04 仅 1 条原始行 / 0 抽取。账本总 710 行，`first_seen` 去重
+  12 日（11-09..12-09）；`(board_code,item_id)` 重复 0；`(board_code,title)` 的
+  116 组 raw_news/bucket_event 双层对（event_kind 不同，非账本键重复）。删除 4 条既有
+  港股账本行（3 raw_news + 1 bucket_event）后，`node4_board_ledger` 港股例行披露行
+  为 **0**。sidecar `data/_staging/backfill_meta_2026-12-09.json`，修复前副本
+  `_pre_hkfix.json`。回填仅写本地台账、不触发生产归档，仍只补历史潜伏记忆，
+  `origin="ecs_raw_backfill"`，**不得用于无前视偏差的回测**。
 - **D7 基座未缓解**：ECS `got_daily/20261208/capital.json` 与 `20261209/capital.json` 的
   `board_capital_state` 均为 0 项，ECS `data/intraday_1330/` 为空（无真实 13:30 快照）；
   D7 历史行缺口与首个真实 13:30 复核仍待补。
+- **ECS 零上传留痕（2026-12-10）**：提交 `7a8c79d` + `294c747` 期间
+  `.git/dsa_sync_state.json` 仍为 `348d51e8`（mtime 2026-11-12），sync 日志尾部为
+  `[sync][skip] DSA_DISABLE_ECS_SYNC=1`；无 ECS 上传。
 
 ## 2026-12-08 Node 4 v2.0 事实催化与潜伏事件供数引擎：代码落地，10 归档日 / 5 新鲜日验收待执行
 
