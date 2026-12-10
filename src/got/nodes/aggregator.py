@@ -351,44 +351,205 @@ class AggregatorNode:
 
     @staticmethod
     def _build_reasoning(regime: MarketRegime, result: V5Result) -> str:
-        """紧凑中文多行摘要：regime/资金相位/分类计数/唤醒/核验/持仓告警。"""
+        """详细中文推理：输入/门控、排除原因、候选判定链与持仓告警。
+
+        该文本同时进入 `UnifiedContext.reasoning` 与 `reasoning.md` 的
+        「Node 6 聚合研判」段。v5-defensive 的“内部逻辑”必须可复盘：
+        孔径/资金门控、Step5/家族裁剪、排除原因、每个候选的判定链都要出现，
+        不能只留分类计数。
+        """
+        from collections import Counter
+
         meta = result.meta or {}
         counts = meta.get("counts") or {}
         verify = meta.get("verify") or {}
+        intels = list(result.intels or [])
+        alerts = list(result.watch_alerts or [])
+        excluded = meta.get("excluded") or {}
         woken = list(meta.get("woken_dormant") or [])
         soft = list(meta.get("soft_downgrade") or [])
+        policy = meta.get("policy_snapshot") or {}
+        timeline = meta.get("event_timeline") or {}
+        ledger_pull = meta.get("ledger_pull") or {}
+
+        def _pct(value: object) -> str:
+            try:
+                return f"{float(value):.0%}"
+            except (TypeError, ValueError):
+                return "—"
+
+        def _fmt(value: object) -> str:
+            text = str(value or "").strip()
+            return text or "—"
+
         level_counts: dict[str, int] = {"alert": 0, "reduce": 0, "hold": 0}
-        for alert in result.watch_alerts or []:
+        for alert in alerts:
             level = str(alert.get("level") or "").lower()
             if level in level_counts:
                 level_counts[level] += 1
+
+        exclude_reasons = Counter(str(v) for v in excluded.values())
+        verify_labels = Counter(
+            str(getattr(intel, "verify_label", "") or "none") for intel in intels
+        )
+        name_by_code = {
+            str(getattr(intel, "sector_code", "") or ""): str(
+                getattr(intel, "sector_name", "") or ""
+            )
+            for intel in intels
+            if getattr(intel, "sector_code", None)
+        }
+
         lines = [
-            f"[Node 6 v5-defensive] regime={regime.regime}，risk_budget={regime.risk_budget:.2f}",
-            (
-                f"- 资金相位: {meta.get('capital_state_mode', 'unknown')}"
-                f"（覆盖 {float(meta.get('capital_coverage') or 0.0):.0%}）"
-            ),
+            f"[Node 6 v5-defensive] regime={regime.regime}，"
+            f"risk_budget={regime.risk_budget:.2f}，"
+            f"position_limit={float(result.position_limit):.0%}",
+            "",
+            "### 输入与门控",
             (
                 f"- 孔径: {meta.get('aperture_size', 0)} 板块"
-                f"（features {meta.get('features_size', 0)}，持仓 {meta.get('holdings_size', 0)}）"
+                f" = features {meta.get('features_size', 0)}"
+                f" + 供数独有 {meta.get('supply_only_size', 0)}"
+                f" + 持仓 {meta.get('holdings_size', 0)}"
+                f"（持仓板 {meta.get('holdings_board_size', 0)}）"
             ),
             (
                 f"- 分类: actionable {counts.get('actionable', 0)} / "
                 f"caution {counts.get('caution', 0)} / watch {counts.get('watch', 0)} / "
-                f"exclude {counts.get('exclude', 0)}"
-            ),
-            f"- 唤醒 dormant {len(woken)} 个；软降级 {len(soft)} 个",
-            (
-                f"- 语义核验: {verify.get('status', 'n/a')}"
-                f"（llm={verify.get('llm_status', 'n/a')}）"
+                f"exclude {counts.get('exclude', len(excluded))}"
             ),
             (
-                f"- 持仓告警: alert {level_counts['alert']} / "
-                f"reduce {level_counts['reduce']} / hold {level_counts['hold']}"
+                f"- 资金: {meta.get('capital_state_mode', 'unknown')}"
+                f"（覆盖 {_pct(meta.get('capital_coverage'))}，"
+                f"状态 {meta.get('capital_state_size', '—')}，"
+                f"capital_missing {len(meta.get('capital_missing') or [])}；"
+                f"degraded={bool(meta.get('capital_degraded'))}）"
+            ),
+            (
+                f"- 冰点: {bool(meta.get('ice_point'))}；"
+                f"证据门槛 {meta.get('evidence_floor', 0)}；"
+                f"Step5 {meta.get('step5_rule', '—')}"
+                f"（probing cap {meta.get('step5_probing_cap', '—')}，"
+                f"trimmed {meta.get('step5_probing_trimmed', 0)}）；"
+                f"家族 cap {meta.get('family_cap', '—')}，"
+                f"trimmed {meta.get('family_cap_trimmed', 0)}"
+            ),
+            (
+                f"- 供数: status={meta.get('supply_status', '—')}；"
+                f"flow_metrics_missing={bool(meta.get('flow_metrics_missing'))}；"
+                f"as_of={meta.get('as_of', '—')}"
             ),
         ]
-        if woken:
-            lines.append(f"- 唤醒板块: {', '.join(str(name) for name in woken[:8])}")
+        if policy:
+            lines.append(
+                "- 策略: "
+                f"distribution_risk_limit={policy.get('distribution_risk_limit', '—')}，"
+                f"crowded_turnover_pct={policy.get('crowded_turnover_pct', '—')}，"
+                f"min_healthy_members={policy.get('min_healthy_members', '—')}"
+            )
+
+        lines.extend(["", f"### 排除原因（{len(excluded)}）"])
+        if exclude_reasons:
+            for reason, count in exclude_reasons.most_common():
+                samples = [
+                    str(code)
+                    for code, value in excluded.items()
+                    if str(value) == reason
+                ][:4]
+                suffix = f"（示例 {', '.join(samples)}）" if samples else ""
+                lines.append(f"- `{reason}`: {count}{suffix}")
+        else:
+            lines.append("- 无排除记录")
+
+        lines.extend(["", "### 唤醒 / 软降级 / 核验"])
+        lines.append(f"- 唤醒 dormant: {', '.join(str(x) for x in woken) or '无'}")
+        lines.append(f"- 软降级: {', '.join(str(x) for x in soft) or '无'}")
+        lines.append(
+            f"- 语义核验: {verify.get('status', 'n/a')}"
+            f"（llm={verify.get('llm_status', 'n/a')}）；"
+            f"标签 {dict(verify_labels.most_common())}"
+        )
+        lines.append(
+            f"- 持仓告警: alert {level_counts['alert']} / "
+            f"reduce {level_counts['reduce']} / hold {level_counts['hold']}"
+        )
+        for alert in alerts:
+            lines.append(
+                f"  · {alert.get('name', '')}({alert.get('code', '')}) "
+                f"{alert.get('level', '')}: "
+                f"{'；'.join(str(x) for x in (alert.get('reasons') or []))}"
+            )
+
+        if timeline:
+            lines.extend(["", f"### 事件时间线（{len(timeline)} 板）"])
+            for code, events in list(timeline.items())[:10]:
+                first = events[0] if isinstance(events, list) and events else "—"
+                lines.append(
+                    f"- {name_by_code.get(str(code), '') or '—'}（{code}）: {first}"
+                )
+        if ledger_pull:
+            lines.extend(["", "### 台账回拉"])
+            lines.append(
+                f"- boards={ledger_pull.get('boards', '—')}，"
+                f"evidence_rows={ledger_pull.get('evidence_rows', '—')}，"
+                f"status={ledger_pull.get('status', '—')}"
+            )
+
+        lines.extend(["", f"### 候选明细（{len(intels)}）"])
+        if not intels:
+            lines.append("- 无入孔径候选")
+        for intel in intels:
+            name = _fmt(getattr(intel, "sector_name", ""))
+            code = _fmt(getattr(intel, "sector_code", ""))
+            classification = _fmt(getattr(intel, "classification", ""))
+            score = getattr(intel, "composite_score", 0.0)
+            confidence = getattr(intel, "confidence", 0.0)
+            role = _fmt(getattr(intel, "sector_role", ""))
+            phase = _fmt(getattr(intel, "phase", ""))
+            verify_label = _fmt(getattr(intel, "verify_label", ""))
+            lines.append(
+                f"- **[{classification}] {name}（{code}）** "
+                f"score={float(score):.0f} conf={_pct(confidence)} "
+                f"role={role} phase={phase} verify={verify_label}"
+            )
+            checks = []
+            for label, attr in (
+                ("tech", "tech_score"),
+                ("capital", "capital_check"),
+                ("news", "news_check"),
+                ("sentiment", "sentiment_check"),
+            ):
+                value = getattr(intel, attr, None)
+                if value not in (None, "", 0.0):
+                    checks.append(f"{label}={value}")
+            if checks:
+                lines.append(f"  - 四维: {'; '.join(checks)}")
+            for label, attr in (
+                ("选源", "selection_source"),
+                ("短名单", "shortlist_rank"),
+                ("技术卡", "tech_supply_card"),
+                ("资金卡", "capital_game_card"),
+                ("拥挤", "crowding_tag"),
+            ):
+                value = getattr(intel, attr, None)
+                if value not in (None, "", 0):
+                    lines.append(f"  - {label}: {value}")
+            chain = _fmt(getattr(intel, "reasoning", ""))
+            if chain != "—":
+                lines.append(f"  - 判定链: {chain}")
+
+        lines.extend(["", "### 排除样本"])
+        for reason, _count in exclude_reasons.most_common(6):
+            samples = [
+                str(code)
+                for code, value in excluded.items()
+                if str(value) == reason
+            ][:8]
+            if samples:
+                lines.append(f"- `{reason}`: {', '.join(samples)}")
+        if not exclude_reasons:
+            lines.append("- 无")
+
         return "\n".join(lines)
 
     @staticmethod

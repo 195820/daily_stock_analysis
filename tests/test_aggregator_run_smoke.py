@@ -38,6 +38,7 @@ def _intel(
         composite_score=70.0 if classification == "actionable" else 40.0,
         frame_group="测试家族",
         policy_version="v5_defensive",
+        reasoning=f"{name}: 测试判定链",
     )
 
 
@@ -153,6 +154,17 @@ def test_run_replay_builds_v5_unified_context(monkeypatch):
     assert node._semantic_relations == {}
     # replay 不落防御产物、不构造 payload。
     assert calls == {"write": [], "payload": []}
+
+
+def test_node6_reasoning_renders_internal_logic():
+    text = agg.AggregatorNode._build_reasoning(REGIME, _v5_result())
+
+    assert "输入与门控" in text
+    assert "排除原因" in text
+    assert "候选明细（2）" in text
+    assert "板块甲" in text and "测试判定链" in text
+    assert "持仓告警" in text
+    assert "alert 1" in text
 
 
 def test_mock_output_still_valid():
