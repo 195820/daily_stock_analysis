@@ -38,6 +38,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional
 
+from src.got.catalyst_config import GOT_NODE4_COMMODITY_HARD_EXCLUDE_PCT
 from src.got.indicators import clip
 from src.got.node6.evidence import BoardEvidence
 from src.got.node6.identity import IdentityIndex
@@ -429,6 +430,31 @@ def _ai_rows_for(
     return _rows_for_board(_get(news, "board_news_evidence") or {}, sector_code, identity)
 
 
+_COMMODITY_EVIDENCE_PREFIX = "commodity:"
+
+
+def _is_commodity_evidence(row: Any) -> bool:
+    """商品期货事件识别：新行带 source_channel/event_type，旧行靠 evidence_ids。"""
+    source = str(_get(row, "source_channel") or "").strip().lower()
+    event_type = str(_get(row, "event_type") or "").strip().lower()
+    if source == "commodity_rule" or event_type in {"commodity_move", "commodity"}:
+        return True
+    evidence_ids = _get(row, "evidence_ids") or ()
+    if isinstance(evidence_ids, str):
+        evidence_ids = (evidence_ids,)
+    return any(
+        str(item).startswith(_COMMODITY_EVIDENCE_PREFIX) for item in evidence_ids
+    )
+
+
+def _commodity_hard_exclude(row: Any) -> bool:
+    """商品负向硬删仅用于极端回撤；常规 3%–8% 只落证据/账本。"""
+    change = _num(_get(row, "change_pct"))
+    if change is None:
+        return False
+    return abs(change) >= float(GOT_NODE4_COMMODITY_HARD_EXCLUDE_PCT)
+
+
 def _event_names(event: Any) -> list[str]:
     names = [_get(event, "sector")]
     names.extend(list(_get(event, "affected_sectors") or ()))
@@ -463,6 +489,8 @@ def _negative_reasons(
         confidence = _num(_get(event, "confidence", 0.0)) or 0.0
         if direction != "negative" or confidence < threshold:
             continue
+        if _is_commodity_evidence(event) and not _commodity_hard_exclude(event):
+            continue
         if _names_match_board(_event_names(event), sector_code, identity):
             title = str(_get(event, "title", "") or "").strip()
             reasons.append(f"negative_catalyst:{title or sector_code}")
@@ -470,6 +498,8 @@ def _negative_reasons(
         direction = str(row.get("direction") or "").lower()
         confidence = _num(row.get("confidence")) or 0.0
         if direction != "negative" or confidence < threshold:
+            continue
+        if _is_commodity_evidence(row) and not _commodity_hard_exclude(row):
             continue
         # v2.0 纵深防御：带作用域的 row 必须是板块级（sector_wide / leader_spillover
         # 且 impact_scope=sector）；个股级作用域不进板块硬删理由；无作用域字段的
@@ -493,6 +523,8 @@ def _negative_reasons(
             continue
         confidence = _num(alert.get("confidence")) or 0.0
         if confidence < threshold:
+            continue
+        if _is_commodity_evidence(alert) and not _commodity_hard_exclude(alert):
             continue
         codes = [str(alert.get("board_code") or "")]
         codes.extend(str(code or "") for code in (alert.get("board_codes") or ()))
@@ -569,6 +601,82 @@ def _fermenting_wake(
         mentions = cluster.get("mentions")
         return f"fermenting_cluster:{mentions if mentions is not None else '?'}提及"
     return None
+
+
+def _fermenting_rows_for(
+    news: Any,
+    sector_code: str,
+    identity: Optional[IdentityIndex],
+) -> list[dict]:
+    """发酵簇 → 证据行；真实样本标题必须进 `title`（prompt 只渲染 title）。"""
+    rows: list[dict] = []
+    for cluster in _get(news, "fermenting_clusters") or []:
+        if not isinstance(cluster, Mapping):
+            continue
+        code = str(cluster.get("board_code") or "").strip()
+        matched = code == sector_code
+        if not matched and identity is not None:
+            names = [str(cluster.get("board_name") or "")]
+            matched = _names_match_board(
+                [name for name in names if name], sector_code, identity,
+            )
+        if not matched:
+            continue
+        raw_titles = cluster.get("titles") or []
+        if isinstance(raw_titles, str):
+            raw_titles = [raw_titles]
+        titles = [str(title).strip() for title in raw_titles if str(title).strip()]
+        mentions = cluster.get("mentions")
+        days = cluster.get("ferment_days")
+        head = (
+            f"发酵簇({mentions if mentions is not None else '?'}提及/"
+            f"{days if days is not None else '?'}日)"
+        )
+        sample = " / ".join(titles[:3])
+        title = f"{head}: {sample}" if sample else head
+        rows.append({
+            "event_id": f"fermenting:{sector_code}",
+            "title": title,
+            "summary": " | ".join(titles) if titles else title,
+            "source": "fermenting_cluster",
+            "date": str(cluster.get("last_seen") or "")[:10],
+            "direction": str(cluster.get("direction") or "neutral"),
+        })
+    return rows
+
+
+def _calendar_rows_for(
+    news: Any,
+    sector_code: str,
+    identity: Optional[IdentityIndex],
+) -> list[dict]:
+    """催化剂日历 → 证据行；日历事件是唤醒/促升的直接触发源。
+
+    日历事件可同时命中多个 `affected_sectors`，因此证据 token 必须带
+    `sector_code` 后缀；否则富索引按全局 `setdefault` 只保留首个板块，
+    第二个板块引用会被 `cross_board_dropped`。
+    """
+    rows: list[dict] = []
+    for event in _calendar_events(news):
+        if not _names_match_board(_event_names(event), sector_code, identity):
+            continue
+        title = str(_get(event, "title") or "").strip()
+        summary = str(_get(event, "summary") or title).strip()
+        raw_event_id = str(_get(event, "event_id") or "").strip()
+        token = raw_event_id or _title_token(title or summary)
+        row = {
+            "title": title,
+            "summary": summary,
+            "source": str(_get(event, "source") or "catalyst_calendar"),
+            "date": str(
+                _get(event, "event_date") or _get(event, "created_at") or ""
+            )[:10],
+            "direction": str(_get(event, "direction") or ""),
+        }
+        if token:
+            row["event_id"] = f"{token}:{sector_code}"
+        rows.append(row)
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -778,8 +886,16 @@ def _event_timeline(
     sector_code: str,
     identity: Optional[IdentityIndex],
 ) -> list[str]:
-    """推送事件 + AI 负面 + 台账历史 → 紧凑时间线（最多 8 行）。"""
+    """唤醒触发 + 推送事件 + AI 负面 + 台账历史 → 紧凑时间线（最多 8 行）。"""
     lines: list[str] = []
+    for row in _calendar_rows_for(news, sector_code, identity):
+        title = _short(row.get("title") or "")
+        if title:
+            lines.append(f"cal:{row.get('direction') or 'neutral'}:{title}")
+    for row in _fermenting_rows_for(news, sector_code, identity):
+        title = _short(row.get("title") or "")
+        if title:
+            lines.append(f"ferment:{row.get('direction') or 'neutral'}:{title}")
     for row in _rows_for_board(_get(news, "board_events") or {}, sector_code, identity):
         direction = str(row.get("direction") or "neutral").lower()
         title = _short(row.get("title") or row.get("summary") or "")
@@ -907,6 +1023,8 @@ def _board_evidence_index(
                 (_EVIDENCE_KIND_PRIORITY[kind], f"{kind}:{token}", entry)
             )
 
+    _collect("news", _calendar_rows_for(news, sector_code, identity))
+    _collect("news", _fermenting_rows_for(news, sector_code, identity))
     _collect("news", _ai_rows_for(news, sector_code, identity))
     _collect(
         "ledger",
@@ -1580,18 +1698,23 @@ def _build_core(
     if holding_extra_boards:
         identity = IdentityIndex(sector_rows + extra_boards + holding_extra_boards)
 
-    pool_codes = {row.code for row in admitted if row.source != "holdings"}
+    pool_rows = [row for row in admitted if row.source != "holdings"]
+    step5_codes = [row.code for row in actionable]
+    step5_set = set(step5_codes)
+    pull_codes = step5_codes + [
+        row.code for row in pool_rows if row.code not in step5_set
+    ]
     ledger_pull: Optional[dict] = None
-    if pull_ledger and pool_codes:
+    if pull_ledger and pull_codes:
         try:
             from src.got.node4.pull import pull_for_boards  # noqa: PLC0415
 
             ledger_pull = pull_for_boards(
-                news, sorted(pool_codes), as_of_date,
+                news, pull_codes, as_of_date,
             )
         except Exception as exc:  # noqa: BLE001 — 账本旁路失败静默降级为仅 Push 证据
             logger.warning("[Node6/v5] 小池台账回拉失败（fail-open）: %s", exc)
-            ledger_pull = {"boards": len(pool_codes), "evidence_rows": 0, "status": "failed"}
+            ledger_pull = {"boards": len(pull_codes), "evidence_rows": 0, "status": "failed"}
 
     hot_rows = _ths_hot_rows(sector_tiers, supply, market)
     hot_lookup = _hot_lookup(hot_rows)

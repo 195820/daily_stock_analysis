@@ -351,7 +351,14 @@ def test_bucket_events_filtered_by_confidence(monkeypatch, tmp_path):
 def test_board_news_evidence_projects_v2_events_and_alerts(monkeypatch, tmp_path):
     node = _fake_node([{"title": "raw"}], [{"title": "raw"}])
     positive = _event(
-        "白酒提价", direction="neutral", confidence=0.85, board="880001"
+        "白酒提价",
+        direction="neutral",
+        confidence=0.85,
+        board="880001",
+        event_type="commodity_move",
+        source_channel="commodity_rule",
+        change_pct=-4.43,
+        window_days=4,
     )
     alert = {
         "alert_id": "neg:20261208:abc",
@@ -393,6 +400,10 @@ def test_board_news_evidence_projects_v2_events_and_alerts(monkeypatch, tmp_path
     assert positive_row["relevance_source"] == "node4_v2"
     assert positive_row["reviewed"] is False
     assert positive_row["cluster_id"].startswith("node4_v2:")
+    assert positive_row["event_type"] == "commodity_move"
+    assert positive_row["source_channel"] == "commodity_rule"
+    assert positive_row["change_pct"] == -4.43
+    assert positive_row["window_days"] == 4
     assert positive_row["evidence_ids"] == ["news:白酒提价"]
 
     negative_row = evidence["880002"][0]
@@ -403,6 +414,7 @@ def test_board_news_evidence_projects_v2_events_and_alerts(monkeypatch, tmp_path
     assert negative_row["alert_scope"] == "sector_wide"
     assert negative_row["impact_scope"] == "company"
     assert negative_row["event_type"] == "investigation"
+    assert negative_row["source_channel"] == "structured_announcement"
     assert negative_row["relevance_source"] == "node4_v2_negative"
     assert negative_row["match_method"] == "node4_v2"
     assert negative_row["reviewed"] is False

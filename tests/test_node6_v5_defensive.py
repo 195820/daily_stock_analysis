@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from src.got.node6 import policy as policy_mod
+from src.got.node6 import semantic_verify
 from src.got.node6 import v5_defensive as v5
 from src.got.node6.policy import (
     DEFAULT_STEP5_PROBING_CAP,
@@ -794,6 +795,30 @@ def test_pool_ledger_pull_feeds_evidence_closure(monkeypatch):
     assert "台账" in by_code["B1"].reasoning
 
 
+def test_pool_ledger_pull_orders_step5_before_caution(monkeypatch):
+    supply, features, news, holdings, capital = _basic_actionable_supply()
+    supply.sectors["B3"] = _sector("B3", "丙")
+    features.append(_feature("B3", "丙"))
+    calls: dict = {}
+
+    def _fake_pull(news_ctx, boards, as_of, max_boards=None):
+        calls["boards"] = list(boards)
+        news_ctx.board_ledger_evidence = {}
+        return {"boards": len(boards), "evidence_rows": 0, "status": "empty", "ledger_empty": True}
+
+    monkeypatch.setattr("src.got.node4.pull.pull_for_boards", _fake_pull)
+
+    result = v5.build_v5_defensive(
+        supply=supply, features=features, holdings=holdings, news=news,
+        capital=capital, as_of=D0, verify_fn=_verify_resonance, enforce_verify=True,
+        pull_ledger=True,
+    )
+
+    assert calls["boards"] == ["B1", "B2", "B3"]
+    by_code = {intel.sector_code: intel for intel in result.intels}
+    assert by_code["B3"].classification == "caution"
+
+
 def test_resonance_is_actionable_and_cards_are_filled(monkeypatch):
     supply, features, news, holdings, capital = _basic_actionable_supply()
 
@@ -1182,6 +1207,100 @@ def test_board_evidence_index_uses_history_basis_in_cap_title():
     cap = index["cap:B1"]
     assert "较 2026-11-09份额:+1.20%" in cap["title"]
     assert "3日份额" not in cap["title"]
+
+
+def test_board_evidence_index_includes_fermenting_cluster_titles():
+    news = _news(fermenting_clusters=[{
+        "board_code": "B5",
+        "board_name": "港口",
+        "direction": "neutral",
+        "mentions": 5,
+        "ferment_days": 3,
+        "last_seen": "2026-12-10",
+        "titles": [
+            "小摩：招商局港口维持“增持”评级 目标价24港元",
+            "渤海海峡东部水域船舶定线制发布",
+        ],
+    }])
+
+    index = v5._board_evidence_index(news, "B5", None, None, D0)
+
+    assert "news:fermenting:B5" in index
+    entry = index["news:fermenting:B5"]
+    assert "小摩" in entry["title"]
+    assert entry["source"] == "fermenting_cluster"
+    assert entry["date"] == "2026-12-10"
+    timeline = v5._event_timeline(news, "B5", None)
+    assert timeline and timeline[0].startswith("ferment:")
+    assert "小摩" in timeline[0]
+    prompt_text = semantic_verify._evidence_index_text(index)
+    assert "news:fermenting:B5" in prompt_text
+    assert "小摩" in prompt_text
+
+
+def test_board_evidence_index_includes_calendar_event_title():
+    news = _news([
+        _calendar_event(
+            "B1", direction="positive", confidence=0.80, title="B1 政策落地",
+        ),
+    ])
+    identity = v5.IdentityIndex([{"code": "B1", "name": "B1"}])
+
+    index = v5._board_evidence_index(news, "B1", identity, None, D0)
+
+    matches = [
+        entry for evidence_id, entry in index.items()
+        if evidence_id.startswith("news:") and entry.get("title") == "B1 政策落地"
+    ]
+    assert matches
+    timeline = v5._event_timeline(news, "B1", identity)
+    assert timeline and timeline[0].startswith("cal:positive:")
+
+
+def test_calendar_evidence_ids_are_board_specific():
+    event = _calendar_event(
+        "B1", direction="positive", confidence=0.80, title="扇出事件",
+    )
+    event.affected_sectors = ["B1", "B2"]
+    news = _news([event])
+    identity = v5.IdentityIndex([
+        {"code": "B1", "name": "B1"},
+        {"code": "B2", "name": "B2"},
+    ])
+
+    combined: dict = {}
+    for code in ("B1", "B2"):
+        index = v5._board_evidence_index(news, code, identity, None, D0)
+        for evidence_id, meta in index.items():
+            combined.setdefault(evidence_id, meta)
+
+    news_ids = [key for key in combined if key.startswith("news:")]
+    assert len(news_ids) == 2
+    assert all(combined[key]["title"] == "扇出事件" for key in news_ids)
+    assert any(key.endswith(":B1") for key in news_ids)
+    assert any(key.endswith(":B2") for key in news_ids)
+
+
+def test_commodity_negative_is_soft_unless_extreme():
+    def _row(change: float) -> dict:
+        return {
+            "title": f"甲醇2701 4日累计{change:+.2f}%",
+            "direction": "negative",
+            "confidence": 0.70,
+            "evidence_ids": ["commodity:MA2701:2026-12-10"],
+            "source_channel": "commodity_rule",
+            "event_type": "commodity_move",
+            "change_pct": change,
+            "window_days": 4,
+        }
+
+    policy = Node6V5Policy()
+    soft_news = _news(board_evidence={"B1": [_row(-4.43)]})
+    assert v5._negative_reasons(soft_news, "B1", None, policy) == []
+
+    hard_news = _news(board_evidence={"B1": [_row(-9.00)]})
+    reasons = v5._negative_reasons(hard_news, "B1", None, policy)
+    assert reasons and reasons[0].startswith("negative_catalyst:")
 
 
 def test_verify_prompt_carries_rich_titles_sources_and_cap_ids(monkeypatch):

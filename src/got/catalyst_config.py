@@ -502,12 +502,18 @@ GOT_NODE4_COMMODITY_THRESHOLD_PCT = _bounded_float(
 GOT_NODE4_COMMODITY_HISTORY_PATH = os.environ.get(
     "GOT_NODE4_COMMODITY_HISTORY_PATH", "data/got_node4/commodity_history.json",
 )
+# 商品负向硬删升格阈值（%）：4–5 日累计 |change| ≥ 阈值才按板块级硬删；
+# 3%–8% 的常规回撤只落证据/账本，透传 Step 5 做逻辑背离参考。
+GOT_NODE4_COMMODITY_HARD_EXCLUDE_PCT = _bounded_float(
+    "GOT_NODE4_COMMODITY_HARD_EXCLUDE_PCT",
+    float(os.environ.get("GOT_NODE4_COMMODITY_HARD_EXCLUDE_PCT", "8.0")), 5.0, 20.0,
+)
 # 主动拉取（资金异动板块 → 台账历史证据）回看窗口与板块数上限。
 GOT_NODE4_PULL_LOOKBACK_DAYS = _bounded_int(
     "GOT_NODE4_PULL_LOOKBACK_DAYS", int(os.environ.get("GOT_NODE4_PULL_LOOKBACK_DAYS", "14")), 7, 30,
 )
 GOT_NODE4_PULL_MAX_BOARDS = _bounded_int(
-    "GOT_NODE4_PULL_MAX_BOARDS", int(os.environ.get("GOT_NODE4_PULL_MAX_BOARDS", "10")), 1, 30,
+    "GOT_NODE4_PULL_MAX_BOARDS", int(os.environ.get("GOT_NODE4_PULL_MAX_BOARDS", "40")), 1, 80,
 )
 
 # =============================================================================

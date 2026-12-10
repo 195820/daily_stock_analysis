@@ -33,6 +33,7 @@ NODE4_V2_CONFIG_NAMES = (
     "GOT_NODE4_ANNOUNCEMENTS_ENABLED",
     "GOT_NODE4_COMMODITY_ENABLED",
     "GOT_NODE4_COMMODITY_THRESHOLD_PCT",
+    "GOT_NODE4_COMMODITY_HARD_EXCLUDE_PCT",
     "GOT_NODE4_COMMODITY_HISTORY_PATH",
     "GOT_NODE4_PULL_LOOKBACK_DAYS",
     "GOT_NODE4_PULL_MAX_BOARDS",
@@ -217,12 +218,13 @@ class TestNode4V2Config(unittest.TestCase):
             self.assertTrue(mod.GOT_NODE4_ANNOUNCEMENTS_ENABLED)
             self.assertTrue(mod.GOT_NODE4_COMMODITY_ENABLED)
             self.assertAlmostEqual(mod.GOT_NODE4_COMMODITY_THRESHOLD_PCT, 3.0)
+            self.assertAlmostEqual(mod.GOT_NODE4_COMMODITY_HARD_EXCLUDE_PCT, 8.0)
             self.assertEqual(
                 mod.GOT_NODE4_COMMODITY_HISTORY_PATH.replace("\\", "/"),
                 "data/got_node4/commodity_history.json",
             )
             self.assertEqual(mod.GOT_NODE4_PULL_LOOKBACK_DAYS, 14)
-            self.assertEqual(mod.GOT_NODE4_PULL_MAX_BOARDS, 10)
+            self.assertEqual(mod.GOT_NODE4_PULL_MAX_BOARDS, 40)
         finally:
             os.environ.update(cleared)
             importlib.reload(catalyst_config)

@@ -3,6 +3,75 @@
 
 ---
 
+## 2026-12-10 首个真实 13:30 快照：Node 6 防御闭环基线 + 三个接缝修复（12-11 待回填）
+
+**性质**：真实 13:30 快照（efinance 5,934 股 / 339 板 / 75 日面板）+ 本地 Node 6 v5；
+不是收益/胜率证据。归档：`data/got_daily/20261210/`。
+
+| 项 | 读数 |
+|---|---|
+| 孔径 / 分类 | 62；**0 actionable** / 42 caution / 20 watch / 287 exclude |
+| 相位 | probing 25 / climax 22 / fading 11 / silent 4 |
+| Step 5 | 32（0 resonance / 12 logic / 20 watch）；30 pre-caution = 20 climax soft + 10 probing `step5_cap` |
+| 唤醒 / 技术卡 | woken 880361 种植业、880468 港口；dormant 卡 2 张、假 dormant 0 |
+| 负向硬删 | 880336 甲醇 -4.43%、880936 生猪 -3.40%（本轮修复后应转软负面，12-11 复核） |
+| Pull | 10 板 / 18 行 / deduped 3；Step 5 覆盖 4/32；880387、880423 为 pre-caution |
+| 证据闭包 | 81 allowed = 42 ledger + **32 cap** + 7 news；32 verdict 全 kept；`evidence_dropped/cross_board/capital_only/empty_index/closure` 全 0 |
+
+**口径更正**：此前“81 allowed 含 20 个 cap”是报告口径错误；归档实际 32 个 `cap:`，
+与 32 个 Step 5 候选一一对应，不存在 12 个 cap 未入索引。
+
+**代码接缝修复（本轮已落地）**：
+
+1. **Tier-1 唤醒/促升事件未透传**：`_board_evidence_index` 只收 `board_news_evidence` /
+   ledger / push，漏了 `fermenting_clusters` 与 `catalyst_calendar`；10 个 fermenting 唤醒板
+   （含 880468 港口、880672 存储芯片）在 Step 5 只剩 `cap:`，LLM 只能写“无事件”。修复：
+   `_fermenting_rows_for` / `_calendar_rows_for` 进富索引；真实样本标题必须进 `title`
+   （`semantic_verify._evidence_index_text` 只渲染 title/source/board/kind/phase/date，不渲染
+   summary）；`_event_timeline` 的 `ferment:` / `cal:` 行前置（8 行上限，intel 只取前 4 行）。
+   880468 归档复现：`news:fermenting:880468` 标题含“小摩：招商局港口维持增持评级…”。
+2. **Pull 配额被 pre-caution 吃掉**：`GOT_NODE4_PULL_MAX_BOARDS` 默认 10→40（上限 80）；
+   Node 6 小池按 **Step 5 候选优先**排序，32 个 Step 5 全进 Pull，再补 pre-caution。
+3. **商品期货常规回撤硬删过重**：新增 `GOT_NODE4_COMMODITY_HARD_EXCLUDE_PCT=8.0`；
+   `board_news_evidence` 透传 `event_type/source_channel/change_pct/window_days`；仅
+   `|change| >= 8%` 升格硬删，3%–8% 落证据/账本供 Step 5 做逻辑背离参考。4.43%/3.40%
+   不再硬删。
+4. 定向回归：`test_node6_v5_defensive` + `test_node4_v2_pipeline` + `test_node4_v2_schema`
+   **66 passed**；`test_node4_v2_wiring` **25 passed**；880468 归档复现通过。
+
+**THS 248 复核（不调门禁）**：实时 `ak.stock_fund_flow_concept(symbol='即时')` 返回 **387**
+行；11-09 gate 也是 387。248 是当次分页丢页，`_THS_CONCEPT_MIN_ROWS=300` 拦得对，禁止下调。
+`audit_node3_game_engine.py --days 5` 为 `clean_days=1`（11-09）；12-10 不 clean 叠加
+concept 248 与 `zscore_blocked`（`history_rows_max=1`、`history_basis=single_point`）。
+
+**D2 派发风险：不能结项（两处独立阻塞）**：`data/defensive_supply/2026-12-10.json` 的
+`distribution_risk` 非空 **0/339**、`distribution_risk_basis` 全 `missing`。个股输入非空率：
+`float_mv` 5579/5934、`pct_abn_turn` 5212/5934、**`pct_neg_surge` 0/5934**；
+`vol_surge_ret_15d` / `neg_vol_surge_ret_15d` 也 0/5934。**distribution_risk 不依赖 Node 3
+`capital.json`**，真正缺口是 13:30 新鲜行没有算出 `vol_surge_ret_15d`，导致 `pct_neg_surge`
+全空、basis 全 missing。另：13:34 supply 早于 13:40 Node 3 是独立的永久时序倒挂，影响
+`crowded_divergence` / `zscore_20d`，不影响 distribution_risk；`crowded_divergence` 建议后移
+Node 6 内存拼装（待定）。NA 渲染正确（`派发占比:NA(缺失)`，软规则按无信号），但 observed
+路径未验；D2 维持待验证，不得以“0% 安全”结项。
+
+**Fake-IP 采集拦截（不改 SSRF）**：`www.gov.cn → 198.18.0.118`、
+`www.stats.gov.cn → 198.18.0.117`、`newsnow.busiyi.world → 198.18.0.116`；
+`PROXY_HOST=127.0.0.1:10809`、`USE_PROXY=false`；本机 DNS 被代理 Fake-IP 接管，
+`intelligence_service._is_safe_url` 拒绝内网 IP 是正确行为。修复在代理 `fake-ip-filter` /
+直连规则或真实 DNS，不放宽 SSRF 白名单。
+
+**高宽度 fading 观察项**：880422 文教休闲（宽度 100%）、880651 旅游（92%）因资金退潮判
+fading；D7 仍 single_point（12-10 vs 11-09），先不改相位公式；等 12-11 第 3 行历史后复核
+“宽度≥70% + 成交份额小幅回落”是否仍一刀切 fading。
+
+**12-11 待回填**：第 3 行 `board_capital_state`；`audit_node3_game_engine.py --days 5`
+（预期 `clean_days` 1→2，`zscore_unlocked` 仍 false，需 ≥5 clean 日）；D2 先补 13:30 新鲜行
+`vol_surge_ret_15d` / `pct_neg_surge` 再验 observed（否则仍 0/339）；880468 及 10 个
+fermenting 唤醒板的 Step 5 真实标题是否出现；Step 5 32 个候选是否全部进入 Pull（证据行
+覆盖另计）；880336/880936 是否以软负面进池；probing / climax / confirming 分布。
+
+---
+
 ## 2026-12-09 Phase 1 smoke 修复：工程阈值与口径登记（待首个真实 13:30 快照复核）
 
 **性质**：工程预置登记，**不是回测结论、不是收益/胜率证据**。依据 2026-12-09 14:48 隔离
