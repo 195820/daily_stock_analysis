@@ -47,6 +47,11 @@ from src.got.schemas import (
 
 logger = logging.getLogger(__name__)
 
+# Phase 2 空账户/无资金快照的演示预算：仅在“无任何持仓且权益/现金<=0”时启用，
+# 有持仓但权益异常仍走 fail-open 告警，绝不用默认资金覆盖真实持仓。
+DEFAULT_ACCOUNT_CASH = 100_000.0
+DEFAULT_CASH_NOTE = "账户无持仓且资金<=0，使用默认资金 10 万元"
+
 
 class PortfolioDecisionNode:
     """Phase 2 统一决策节点（v2.0 薄壳）。"""
@@ -79,32 +84,58 @@ class PortfolioDecisionNode:
         os.replace(tmp, path)
 
     def _get_portfolio_snapshot(self) -> Dict[str, Any]:
-        """获取当前持仓快照"""
+        """获取当前持仓快照。
+
+        默认资金只用于“无任何持仓 + 权益/现金<=0”的空账户演示场景；
+        若存在持仓但权益异常，保持原快照交给 ``build_risk_plan`` 告警，
+        不用默认资金掩盖真实账户。
+        """
+
+        def _default(reason: str) -> Dict[str, Any]:
+            logger.info("[Phase 2] %s（%s）", DEFAULT_CASH_NOTE, reason)
+            return {
+                "total_equity": DEFAULT_ACCOUNT_CASH,
+                "total_market_value": 0.0,
+                "total_cash": DEFAULT_ACCOUNT_CASH,
+                "accounts": [],
+                "default_cash": True,
+                "default_cash_note": DEFAULT_CASH_NOTE,
+                "default_cash_reason": reason,
+            }
+
         try:
             from src.services.portfolio_service import PortfolioService
 
             service = PortfolioService()
             snapshot = service.get_portfolio_snapshot()
+            raw_accounts = snapshot.get("accounts") or []
+            accounts = (
+                raw_accounts
+                if isinstance(raw_accounts, (list, tuple))
+                else []
+            )
+            has_positions = any(
+                isinstance(account, dict) and bool(account.get("positions"))
+                for account in accounts
+            )
+            try:
+                total_equity = float(snapshot.get("total_equity") or 0.0)
+            except (TypeError, ValueError):
+                total_equity = 0.0
+            try:
+                total_cash = float(snapshot.get("total_cash") or 0.0)
+            except (TypeError, ValueError):
+                total_cash = 0.0
 
-            # 空账户时使用默认资金（确保 Phase 2 可以生成买入建议）
-            if not snapshot.get("accounts") and snapshot.get("total_equity", 0) <= 0:
-                logger.info("[Phase 2] 无持仓账户，使用默认资金 10 万元")
-                return {
-                    "total_equity": 100000.0,
-                    "total_market_value": 0.0,
-                    "total_cash": 100000.0,
-                    "accounts": [],
-                }
+            if not has_positions and (
+                not accounts or total_equity <= 0.0 or total_cash <= 0.0
+            ):
+                return _default("no_positions_nonpositive_equity_or_cash")
 
             return snapshot
         except Exception as e:
-            logger.warning(f"[Phase 2] 获取持仓失败，返回空持仓: {e}")
-            return {
-                "total_equity": 100000.0,
-                "total_market_value": 0.0,
-                "total_cash": 100000.0,
-                "accounts": [],
-            }
+            logger.warning(f"[Phase 2] 获取持仓失败，使用默认资金: {e}")
+            return _default("snapshot_error")
 
     def _get_realtime_price(self, symbol: str) -> float:
         """获取实时价格（mootdx TCP → 腾讯降级）"""

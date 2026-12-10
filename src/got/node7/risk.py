@@ -252,6 +252,13 @@ def build_risk_plan(unified: Any, portfolio: dict) -> RiskPlan:
     base_position_limit = _get_position_limit(unified)
 
     warnings: list[str] = []
+    if bool(portfolio.get("default_cash")):
+        warnings.append(
+            str(
+                portfolio.get("default_cash_note")
+                or "账户无持仓且资金<=0，使用默认资金 10 万元"
+            )
+        )
     if equity_valid:
         current_drawdown = estimate_current_drawdown(portfolio)
         effective_position_limit = apply_drawdown_scaling(
@@ -300,6 +307,13 @@ def build_risk_plan(unified: Any, portfolio: dict) -> RiskPlan:
     if buy_frozen:
         constraint_parts.append(
             f"买入冻结：当前市值 {total_market_value:,.0f} 超过上限目标 {limit_value:,.0f}"
+        )
+    if portfolio.get("default_cash"):
+        constraint_parts.append(
+            str(
+                portfolio.get("default_cash_note")
+                or "账户无持仓且资金<=0，使用默认资金 10 万元"
+            )
         )
     if not equity_valid:
         constraint_parts.append("权益快照无效：不做回撤缩放与仓位判定")
