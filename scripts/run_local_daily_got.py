@@ -5,18 +5,26 @@
 顺序：
 1. `archive_pit_tdx_snapshot.py --refresh` 归档当日 TDX PIT 成分（可 `--allow-stale`）；
 2. `src.got.node3.margin_cache` 刷新近 3 个交易日两融缓存（失败只告警）；
-3. `build_defensive_supply.py` 构建 Node 2 v5-defensive 供数快照；
-4. `GOTOrchestrator.run(..., phase1_only=True)` 默认只跑 Phase 1，不触发 Phase 2/P6；
+3. 当日链路默认直接进供数（vol_surge 用 `observed_30m_t1` 回落，省掉 30m 全市场
+   拉取）；只有显式 `--with-30m-1330` 才先跑
+   `update_intraday_30m_store.py --mode intraday-1330` 增量落 30m
+   （`--skip-30m-fetch` 强制不跑；失败只告警，供数侧 vol_surge 回落 t1/缺失）；
+4. `collect_intraday_1330_snapshot.py --build-supply`（当日链路）或
+   `build_defensive_supply.py`（`--panel-supply` 回放）构建 Node 2 v5-defensive 供数快照；
+5. `GOTOrchestrator.run(..., phase1_only=True)` 默认只跑 Phase 1，不触发 Phase 2/P6；
    传 `--include-phase2` 时执行完整 Phase 1 + Phase 2（决策/计划装配/归档）。
 
-纪律：脚本自身不发 HTTP 请求，网络仅由 `--refresh`（TDX 源）
-与 `margin_cache` 刷新（SSE 两融源）产生。不传 `--include-phase2` 时 Phase 1 之外零决策。
+纪律：脚本自身不发 HTTP 请求，网络仅由 `--refresh`（TDX 源）、
+`margin_cache` 刷新（SSE 两融源）与 30m 增量拉取产生。
+不传 `--include-phase2` 时 Phase 1 之外零决策。
 归档与供数均使用 `--date` 指定日，跨日上下文默认续跑（`--reset-context` 才归档旧基线）。
 
 用法：
     python scripts/run_local_daily_got.py --date 2026-12-09
     python scripts/run_local_daily_got.py --date 2026-12-09 --include-phase2
     python scripts/run_local_daily_got.py --date 2026-12-09 --reuse-local-pit
+    python scripts/run_local_daily_got.py --date 2026-12-09 --with-30m-1330
+    python scripts/run_local_daily_got.py --date 2026-12-09 --skip-30m-fetch
     python scripts/run_local_daily_got.py --date 2026-12-09 --reset-context
 """
 
@@ -48,6 +56,7 @@ PREVIOUS_CONTEXT_GLOB = "previous_context_*.json"
 ARCHIVE_SCRIPT = Path("scripts") / "archive_pit_tdx_snapshot.py"
 SUPPLY_SCRIPT = Path("scripts") / "build_defensive_supply.py"
 INTRADAY_SCRIPT = Path("scripts") / "collect_intraday_1330_snapshot.py"
+INTRADAY_30M_SCRIPT = Path("scripts") / "update_intraday_30m_store.py"
 INTRADAY_DIR = Path("data") / "intraday_1330"
 DAILY_ARCHIVE_ROOT = Path("data") / "got_daily"
 V5_ARTIFACT_NAMES = (
@@ -72,14 +81,19 @@ def _build_commands(
     skip_pit: bool = False,
     skip_margin: bool = False,
     skip_supply: bool = False,
+    skip_30m: bool = False,
+    with_30m_1330: bool = False,
     reuse_local_pit: bool = False,
     fresh_supply: bool = True,
 ) -> list[list[str]]:
-    """纯函数：按步骤生成子进程命令（顺序 pit → margin → supply）。
+    """纯函数：按步骤生成子进程命令（顺序 pit → margin → 30m → supply）。
 
-    `fresh_supply=True`（当日 13:30 链路）走 `collect_intraday_1330_snapshot.py`
-    --build-supply：优先复用当日已落盘快照，否则在 13:30 窗口抓取；
-    `fresh_supply=False` 走 `build_defensive_supply.py` 的 v7_panel 回放供数。
+    `fresh_supply=True`（当日 13:30 链路）默认直接走
+    `collect_intraday_1330_snapshot.py --build-supply`（vol_surge 用 `observed_30m_t1`
+    回落，省掉 30m 全市场拉取的 ~240s）；只有显式 `with_30m_1330=True` 才先跑
+    `update_intraday_30m_store.py --mode intraday-1330` 增量落 30m 数据，
+    `skip_30m=True` 即使 opt-in 也强制不跑。
+    `fresh_supply=False` 走 `build_defensive_supply.py` 的 v7_panel 回放供数（永不跑 30m）。
     """
     commands: list[list[str]] = []
     if not skip_pit:
@@ -98,6 +112,15 @@ def _build_commands(
         ])
     if not skip_supply:
         if fresh_supply:
+            if with_30m_1330 and not skip_30m:
+                commands.append([
+                    sys.executable,
+                    str(INTRADAY_30M_SCRIPT),
+                    "--mode",
+                    "intraday-1330",
+                    "--date",
+                    as_of,
+                ])
             snapshot = repo_root / INTRADAY_DIR / f"{as_of}.parquet"
             supply_cmd = [sys.executable, str(INTRADAY_SCRIPT), "--date", as_of]
             if snapshot.is_file():
@@ -371,6 +394,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skip-margin", action="store_true", help="跳过两融缓存刷新")
     parser.add_argument("--skip-supply", action="store_true", help="跳过防御供数构建")
     parser.add_argument(
+        "--with-30m-1330",
+        action="store_true",
+        help="当日 13:30 链路显式先跑 30m 增量（默认不跑，走 t1 回落；约 +240s）",
+    )
+    parser.add_argument(
+        "--skip-30m-fetch",
+        action="store_true",
+        help="强制不跑 30m 增量（即使传了 --with-30m-1330）",
+    )
+    parser.add_argument(
         "--panel-supply",
         action="store_true",
         help="回放/历史日：用 v7_panel 构建供数（非当日 13:30 链路）",
@@ -405,6 +438,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     fresh_supply = not args.panel_supply and as_of == date.today().isoformat()
 
     print(f"=== 本地 GOT 串联 — {as_of} ===")
+    with_30m = bool(args.with_30m_1330 and not args.skip_30m_fetch)
+    if args.with_30m_1330 and args.skip_30m_fetch:
+        print("⚠️ --skip-30m-fetch 覆盖 --with-30m-1330：不跑 30m 增量", file=sys.stderr)
+    step = 0
+    total = 4 + (1 if fresh_supply and with_30m else 0)
+
+    def _label(title: str) -> str:
+        nonlocal step
+        step += 1
+        return f"{step}/{total} {title}"
+
     if not args.skip_pit:
         (pit_cmd,) = _build_commands(
             as_of,
@@ -413,7 +457,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             skip_supply=True,
             reuse_local_pit=args.reuse_local_pit,
         )
-        _run_step("1/4 PIT 归档", pit_cmd, repo_root=repo_root, fatal=True)
+        _run_step(_label("PIT 归档"), pit_cmd, repo_root=repo_root, fatal=True)
     if not args.skip_margin:
         (margin_cmd,) = _build_commands(
             as_of,
@@ -421,7 +465,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             skip_pit=True,
             skip_supply=True,
         )
-        _run_step("2/4 两融缓存", margin_cmd, repo_root=repo_root, fatal=False)
+        _run_step(_label("两融缓存"), margin_cmd, repo_root=repo_root, fatal=False)
     if not args.skip_supply:
         if fresh_supply:
             pit_file = repo_root / PIT_ROOT / as_of / PIT_CONSTITUENTS_NAME
@@ -439,15 +483,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     f"回退 {REPLAY_CONSTITUENTS}（可变缓存，非 PIT）",
                     file=sys.stderr,
                 )
-        (supply_cmd,) = _build_commands(
+        commands = _build_commands(
             as_of,
             repo_root=repo_root,
             skip_pit=True,
             skip_margin=True,
+            skip_30m=args.skip_30m_fetch,
+            with_30m_1330=args.with_30m_1330,
             fresh_supply=fresh_supply,
         )
-        label = "3/4 13:30 供数" if fresh_supply else "3/4 防御供数（panel）"
-        _run_step(label, supply_cmd, repo_root=repo_root, fatal=True)
+        if fresh_supply:
+            *update_cmds, supply_cmd = commands
+            for command in update_cmds:
+                # 30m 增量非致命：失败时 collector 仍可走 t1 口径（allow_t1_fallback）。
+                _run_step(_label("30m 增量落盘"), command, repo_root=repo_root, fatal=False)
+            _run_step(_label("13:30 供数"), supply_cmd, repo_root=repo_root, fatal=True)
+        else:
+            (supply_cmd,) = commands
+            _run_step(_label("防御供数（panel）"), supply_cmd, repo_root=repo_root, fatal=True)
 
     ok, detail = _validate_supply_snapshot(repo_root, as_of)
     if not ok:
@@ -463,9 +516,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"\n↺ 跨日上下文已归档（未删除）：{archived}")
 
     if args.include_phase2:
-        print("\n▶ 4/4 GOT Phase 1 + Phase 2（含决策与归档）", flush=True)
+        print(
+            f"\n▶ {_label('GOT Phase 1 + Phase 2（含决策与归档）')}", flush=True
+        )
     else:
-        print("\n▶ 4/4 GOT Phase 1（不跑 Phase 2）", flush=True)
+        print(f"\n▶ {_label('GOT Phase 1（不跑 Phase 2）')}", flush=True)
     try:
         unified = _run_phase1(
             as_of, repo_root, phase1_only=not args.include_phase2

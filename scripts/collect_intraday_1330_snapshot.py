@@ -9,7 +9,10 @@ Stage 3 must run on fresh 13:30 data, not on the stale `v7_panel.parquet`
 
 1. fetches the full A-share spot table at/just after 13:30;
 2. normalizes it to the panel columns consumed by Node 2;
-3. writes one atomic `<date>.parquet` snapshot under `data/intraday_1330/`;
+3. measures `vol_surge_ret_15d` on the 30m store (file-loaded Node 2 factor
+   module, live qfq factor sidecar) and writes one atomic `<date>.parquet`
+   snapshot under `data/intraday_1330/`; a missing 30m fetch leaves the column
+   NaN and never fails the run;
 4. optionally builds a 75-trading-day window (fresh + bootstrap warm-up),
    writes `data/defensive_supply/<date>.json`;
 5. optionally runs `main.py --got` on the v5-defensive default core.
@@ -59,6 +62,7 @@ if str(ROOT) not in sys.path:
 DEFAULT_OUT = ROOT / "data" / "intraday_1330"
 DEFAULT_SUPPLY = ROOT / "data" / "defensive_supply"
 DEFAULT_BOOTSTRAP = ROOT / "data" / "_replay" / "v7_panel.parquet"
+DEFAULT_LIVE_FACTOR = ROOT / "data" / "_replay" / "v7_5_adj_factor_live.parquet"
 DEFAULT_CONSTITUENTS_ROOT = ROOT / "data" / "pit" / "tdx"
 DEFAULT_STATIC_CONSTITUENTS = ROOT / "data" / "_replay" / "tdx_board_constituents.json"
 DEFAULT_HISTORY_DAYS = 75
@@ -95,6 +99,9 @@ OUTPUT_COLUMNS = [
     "source",
     "captured_at",
 ]
+
+# Measured on the 30m store, merged after normalization (never a spot column).
+VOL_SURGE_COLUMN = "vol_surge_ret_15d"
 
 BOOTSTRAP_COLUMNS = [
     "code",
@@ -423,6 +430,153 @@ def read_snapshot_store(out_dir: Path, as_of: str) -> pd.DataFrame:
     return pd.concat(frames, ignore_index=True)
 
 
+def _load_intraday_factors():
+    """Load Node 2's 30m factor module without importing the GOT package.
+
+    Same file-load discipline as `_load_defensive_supply`. The factor module in
+    turn file-loads `src/got/v7/intraday_window.py`, so the fresh 13:30 pipeline
+    never executes `src/got/__init__.py` (and never drags in the orchestrator).
+    """
+    import importlib.util
+
+    path = ROOT / "src" / "got" / "node2" / "intraday_30m_factors.py"
+    spec = importlib.util.spec_from_file_location("dsa_intraday_30m_factors", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def compute_vol_surge(
+    codes: Sequence[Any],
+    *,
+    as_of: str,
+    factor_path: Optional[Path] = None,
+) -> tuple[dict[str, Optional[float]], dict[str, Any]]:
+    """Measure `vol_surge_ret_15d` per code from the 30m store.
+
+    Never fatal: a missing 30m fetch / factor sidecar leaves every value
+    ``None`` (rendered as NaN in the frame) and reports ``basis="missing"`` so
+    the supply snapshot still builds. Missing is never written as 0.
+    """
+    ordered = list(
+        dict.fromkeys(
+            text
+            for text in (str(code).strip() for code in codes if code is not None)
+            if text
+        )
+    )
+    factor = Path(factor_path) if factor_path else DEFAULT_LIVE_FACTOR
+    values: dict[str, Optional[float]] = {code: None for code in ordered}
+    meta: dict[str, Any] = {
+        "basis": "missing",
+        "coverage": 0.0,
+        "n_codes": len(ordered),
+        "resolved": 0,
+        "factor_path": str(factor),
+    }
+    if not ordered:
+        return values, meta
+    try:
+        module = _load_intraday_factors()
+        mapping, module_meta = module.compute_vol_surge_ret_15d(
+            str(as_of)[:10], ordered, factor_path=factor
+        )
+    except Exception as exc:  # noqa: BLE001 - supply must survive missing 30m data
+        meta["error"] = f"{type(exc).__name__}: {exc}"
+        return values, meta
+
+    module_meta = module_meta or {}
+    for code, value in dict(mapping or {}).items():
+        key = str(code)
+        if key not in values or value is None:
+            continue
+        number = float(value)
+        if math.isfinite(number):
+            values[key] = number
+    meta.update(
+        {
+            "basis": str(module_meta.get("basis") or "missing"),
+            "coverage": float(module_meta.get("coverage") or 0.0),
+            "n_codes": int(module_meta.get("n_codes") or len(ordered)),
+            "resolved": sum(1 for value in values.values() if value is not None),
+        }
+    )
+    return values, meta
+
+
+def attach_vol_surge(
+    frame: pd.DataFrame,
+    *,
+    as_of: str,
+    factor_path: Optional[Path] = None,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Merge `vol_surge_ret_15d` onto a freshly normalized spot frame."""
+    if frame is None or frame.empty or "code" not in frame.columns:
+        return frame, {"basis": "missing", "coverage": 0.0, "n_codes": 0, "resolved": 0}
+    values, meta = compute_vol_surge(
+        frame["code"].tolist(), as_of=as_of, factor_path=factor_path
+    )
+    frame = frame.copy()
+    frame[VOL_SURGE_COLUMN] = pd.to_numeric(frame["code"].map(values), errors="coerce")
+    return frame, meta
+
+
+def vol_surge_meta_payload(meta: Mapping[str, Any]) -> dict[str, Any]:
+    """Flatten the vol-surge meta for the snapshot sidecar."""
+    payload: dict[str, Any] = {
+        "vol_surge_basis": meta.get("basis") or "missing",
+        "vol_surge_coverage": float(meta.get("coverage") or 0.0),
+        "vol_surge_codes": int(meta.get("n_codes") or 0),
+        "vol_surge_resolved": int(meta.get("resolved") or 0),
+        "vol_surge_factor_path": meta.get("factor_path"),
+    }
+    if meta.get("error"):
+        payload["vol_surge_error"] = str(meta["error"])
+    return payload
+
+
+def _ensure_as_of_vol_surge(
+    window: pd.DataFrame,
+    *,
+    as_of: str,
+    factor_path: Optional[Path] = None,
+) -> tuple[pd.DataFrame, Optional[dict[str, Any]]]:
+    """Backfill `vol_surge_ret_15d` for `as_of` rows of a pre-existing snapshot.
+
+    Only the requested fresh date is measured; bootstrap history keeps whatever
+    values it already carries. A snapshot written by this collector already has
+    the column, so this is a no-op on the normal path.
+    """
+    if window.empty or "trade_date" not in window.columns:
+        return window, None
+    mask = window["trade_date"].astype(str).str.slice(0, 10) == str(as_of)[:10]
+    if not mask.any():
+        return window, None
+    existing = window.get(VOL_SURGE_COLUMN)
+    if existing is not None and pd.to_numeric(existing[mask], errors="coerce").notna().any():
+        return window, None
+
+    values, meta = compute_vol_surge(
+        window.loc[mask, "code"].tolist(), as_of=as_of, factor_path=factor_path
+    )
+    window = window.copy()
+    if VOL_SURGE_COLUMN in window.columns:
+        window[VOL_SURGE_COLUMN] = pd.to_numeric(
+            window[VOL_SURGE_COLUMN], errors="coerce"
+        )
+    else:
+        window[VOL_SURGE_COLUMN] = pd.Series(
+            float("nan"), index=window.index, dtype="float64"
+        )
+    window.loc[mask, VOL_SURGE_COLUMN] = pd.to_numeric(
+        window.loc[mask, "code"].map(values), errors="coerce"
+    )
+    return window, meta
+
+
 def _read_bootstrap(
     path: Path,
     *,
@@ -480,6 +634,7 @@ def build_window(
     history_days: int,
     bootstrap_panel: Optional[Path] = DEFAULT_BOOTSTRAP,
     allow_cold_start: bool = False,
+    factor_path: Optional[Path] = None,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Build the last `history_days` trading dates, fresh rows winning."""
     day = str(as_of)[:10]
@@ -523,6 +678,11 @@ def build_window(
     dates = sorted(window["trade_date"].unique())[-int(history_days):]
     window = window.loc[window["trade_date"].isin(dates)].copy()
 
+    # `--skip-fetch` may reuse a snapshot written before the 30m factor existed.
+    window, vol_surge_meta = _ensure_as_of_vol_surge(
+        window, as_of=day, factor_path=factor_path
+    )
+
     if not allow_cold_start and len(dates) < min(20, int(history_days)):
         raise SystemExit(
             f"window only has {len(dates)} dates; need >=20 for vol/abn features. "
@@ -560,6 +720,7 @@ def build_window(
         "bootstrap_used": bool(bootstrap_dates),
         "rows": int(len(window)),
         "codes": int(window["code"].nunique()),
+        "vol_surge": vol_surge_meta,
     }
     return window.reset_index(drop=True), meta
 
@@ -578,19 +739,6 @@ def _constituents_path(
     if allow_static:
         return Path(static)
     return candidate
-
-
-def _flow_metrics(archives: Path, as_of: str) -> Any:
-    day_dir = Path(archives) / str(as_of).replace("-", "")
-    path = day_dir / "capital.json"
-    if not path.exists():
-        return None
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    flow = ((payload.get("evidence") or {}).get("sector_flow") or {})
-    return flow.get("sector_flow_metrics") or None
 
 
 def _load_defensive_supply():
@@ -622,8 +770,14 @@ def build_supply(
     constituents: Path,
     supply_dir: Path,
     history_days: int,
-    archives: Path = ROOT / "data" / "got_daily",
 ) -> dict[str, Any]:
+    """Build the v5-defensive supply snapshot.
+
+    No `capital.json` flow metrics are read any more: Node 6 `v5_defensive`
+    (turnover share + layer3 net-flow z-score) is the sole crowding source, so
+    `flow_metrics` is left at its None default and `crowded_divergence` cannot
+    be produced on this path.
+    """
     supply_module = _load_defensive_supply()
     build_supply_for_date = supply_module.build_supply_for_date
     load_board_members = supply_module.load_board_members
@@ -637,7 +791,6 @@ def build_supply(
         members,
         as_of,
         history_days=history_days,
-        flow_metrics=_flow_metrics(archives, as_of),
     )
     supply.meta["input_constituents"] = str(constituents)
     supply.meta["input_window_dates"] = sorted(window["trade_date"].unique().tolist())
@@ -724,6 +877,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--build-supply", action="store_true", help="build data/defensive_supply/<date>.json")
     parser.add_argument("--history-days", type=int, default=DEFAULT_HISTORY_DAYS)
     parser.add_argument("--bootstrap-panel", type=Path, default=DEFAULT_BOOTSTRAP)
+    parser.add_argument(
+        "--factor-path",
+        type=Path,
+        default=DEFAULT_LIVE_FACTOR,
+        help="live qfq adj_factor sidecar used by vol_surge_ret_15d",
+    )
     parser.add_argument("--no-bootstrap", action="store_true", help="fail instead of using warm-up panel")
     parser.add_argument("--allow-cold-start", action="store_true")
     parser.add_argument("--supply-dir", type=Path, default=DEFAULT_SUPPLY)
@@ -776,6 +935,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"[1330] {as_of} source={source} raw={len(raw)} kept={len(frame)} "
             f"amount={frame['morning_amount'].sum():.0f}"
         )
+        frame, vol_surge_meta = attach_vol_surge(
+            frame, as_of=as_of, factor_path=args.factor_path
+        )
+        print(
+            f"[1330] vol_surge basis={vol_surge_meta['basis']} "
+            f"resolved={int(vol_surge_meta.get('resolved') or 0)}/{len(frame)}"
+        )
         if args.dry_run:
             print(frame.head(3).to_string())
             return 0
@@ -786,6 +952,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             source=source,
             captured_at=captured_at,
             force=args.force,
+            extra_meta=vol_surge_meta_payload(vol_surge_meta),
         )
         print(f"[1330] wrote {parquet_path} / {meta_path}")
     elif args.dry_run:
@@ -801,12 +968,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         history_days=int(args.history_days),
         bootstrap_panel=bootstrap,
         allow_cold_start=args.allow_cold_start,
+        factor_path=args.factor_path,
     )
     print(
         f"[1330] window dates={len(window_meta['window_dates'])} "
         f"fresh={len(window_meta['fresh_dates'])} "
         f"bootstrap={len(window_meta['bootstrap_dates'])}"
     )
+    backfilled = window_meta.get("vol_surge")
+    if backfilled:
+        print(
+            f"[1330] vol_surge backfilled basis={backfilled.get('basis')} "
+            f"resolved={int(backfilled.get('resolved') or 0)}"
+        )
     # A GOT run must never be backed by the bootstrap warm-up alone.
     # Without this check, a stale panel could masquerade as a fresh snapshot.
     if args.require_fresh or args.run_got:

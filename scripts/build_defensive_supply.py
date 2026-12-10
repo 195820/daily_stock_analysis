@@ -4,9 +4,11 @@
 
 输入（全部本地只读）：
 - 13:30 面板 parquet（默认 `data/_replay/v7_panel.parquet`）；
-- TDX 原生成分表（默认 `data/_replay/tdx_board_constituents.json`）；
-- 可选当日 `data/got_daily/YYYYMMDD/capital.json` 的
-  `evidence.sector_flow.sector_flow_metrics`（无则 `capital_missing=True`，不硬否决）。
+- TDX 原生成分表（默认 `data/_replay/tdx_board_constituents.json`）。
+
+`flow_metrics` 恒为 `None`：拥挤背离由 Node 6 直读 Node 3
+`layer3_netflow.zscore_20d` + Node 2 `turnover_share_pct60` 判定，回放供数
+不得注入盘后 `capital.json` 的资金指标。
 
 输出：`data/defensive_supply/YYYY-MM-DD.json`，由 Node 2 `run()` 在
 `GOT_DEFENSIVE_SUPPLY_DATE`（缺省今天）匹配时只读挂载到
@@ -22,11 +24,10 @@
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from datetime import date
 from pathlib import Path
-from typing import Any, Optional
+from typing import Optional
 
 import pandas as pd
 
@@ -37,7 +38,6 @@ if str(ROOT) not in sys.path:
 DEFAULT_PANEL = ROOT / "data" / "_replay" / "v7_panel.parquet"
 DEFAULT_CONSTITUENTS = ROOT / "data" / "_replay" / "tdx_board_constituents.json"
 DEFAULT_OUT_DIR = ROOT / "data" / "defensive_supply"
-DEFAULT_ARCHIVES = ROOT / "data" / "got_daily"
 
 PANEL_COLUMNS = [
     "code", "name", "trade_date", "is_st", "limit_pct", "prev_close",
@@ -72,26 +72,11 @@ def _load_panel(path: Path, as_of: str, history_days: int) -> pd.DataFrame:
     return frame.loc[frame["trade_date"].isin(dates)].reset_index(drop=True)
 
 
-def _load_flow_metrics(archives: Path, as_of: str) -> Optional[dict]:
-    day_dir = archives / as_of.replace("-", "")
-    path = day_dir / "capital.json"
-    if not path.exists():
-        return None
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    flow = ((payload.get("evidence") or {}).get("sector_flow") or {})
-    metrics = flow.get("sector_flow_metrics")
-    return metrics if isinstance(metrics, dict) and metrics else None
-
-
 def build_snapshot(
     *,
     as_of: str,
     panel_path: Path = DEFAULT_PANEL,
     constituents_path: Path = DEFAULT_CONSTITUENTS,
-    archives_path: Path = DEFAULT_ARCHIVES,
     history_days: int = 120,
 ):
     from src.got.node2.defensive_supply import build_supply_for_date, load_board_members
@@ -107,13 +92,12 @@ def build_snapshot(
             f"panel 无 {as_of} 当日 13:30 行（最新 {latest}）："
             "请等当日 13:30 面板生成后重跑，禁止用旧面板冒充当日供数"
         )
-    flow_metrics = _load_flow_metrics(archives_path, as_of)
     supply = build_supply_for_date(
         panel,
         members,
         as_of,
         history_days=history_days,
-        flow_metrics=flow_metrics,
+        flow_metrics=None,
     )
     if not supply.stocks:
         raise SystemExit(
@@ -121,10 +105,7 @@ def build_snapshot(
         )
     supply.meta["input_panel"] = str(panel_path)
     supply.meta["input_constituents"] = str(constituents_path)
-    supply.meta["flow_metrics_source"] = (
-        f"{archives_path / as_of.replace('-', '') / 'capital.json'}"
-        if flow_metrics is not None else None
-    )
+    supply.meta["flow_metrics_source"] = None
     return supply
 
 
@@ -133,7 +114,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--date", default=date.today().isoformat(), help="快照交易日 YYYY-MM-DD")
     parser.add_argument("--panel", type=Path, default=DEFAULT_PANEL, help="13:30 面板 parquet")
     parser.add_argument("--constituents", type=Path, default=DEFAULT_CONSTITUENTS, help="TDX 成分表 JSON")
-    parser.add_argument("--archives", type=Path, default=DEFAULT_ARCHIVES, help="GOT 归档根目录")
     parser.add_argument("--history-days", type=int, default=120, help="回看交易日数（默认 120）")
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="快照输出目录")
     parser.add_argument("--json-out", type=Path, default=None, help="直接指定输出 JSON 文件")
@@ -147,7 +127,6 @@ def main(argv: Optional[list[str]] = None) -> int:
         as_of=as_of,
         panel_path=args.panel,
         constituents_path=args.constituents,
-        archives_path=args.archives,
         history_days=args.history_days,
     )
     from src.got.node2.defensive_supply import save_supply_snapshot

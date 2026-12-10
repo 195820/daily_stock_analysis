@@ -701,17 +701,33 @@ def _risk_basis(sector: Any) -> str:
     return str(_get(sector, "distribution_risk_basis") or "").strip().lower()
 
 
-def _sector_soft(sector: Any, policy: Node6V5Policy) -> bool:
+def _crowded_divergence(
+    sector: Any, state: Any, policy: Node6V5Policy
+) -> Optional[bool]:
+    """拥挤背离（Node 6 唯一 owner）：份额高位 + 资金净流出。
+
+    双输入缺一即 `None`（缺失不是信号，也不等于 False-as-signal）：
+    Node 2 `turnover_share_pct60` 与 Node 3 `layer3_netflow.zscore_20d`。
+    """
+    share = _num(_get(sector, "turnover_share_pct60"))
+    zscore = _num(_get(_get(state, "layer3_netflow") or {}, "zscore_20d"))
+    if share is None or zscore is None:
+        return None
+    return bool(share >= float(policy.crowded_turnover_pct) and zscore < 0.0)
+
+
+def _sector_soft(sector: Any, state: Any, policy: Node6V5Policy) -> bool:
     """软降权（caution，不硬删）：派发超线 / 拥挤背离 / 供数显式标。
 
     D2 显式 NA：`distribution_risk_basis` 为 partial/missing 或两个风险字段
     都缺失时，派发占比不构成软降级信号（缺失不等于安全，也不等于超限）。
+    拥挤背离只认 `_crowded_divergence` 的实时双输入，忽略供给侧遗留字段。
     """
     if not sector:
         return False
     if bool(_get(sector, "soft_downgrade", False)):
         return True
-    if bool(_get(sector, "crowded_divergence", False)):
+    if _crowded_divergence(sector, state, policy) is True:
         return True
     if _risk_basis(sector) in {"partial", "missing"}:
         return False
@@ -742,12 +758,14 @@ def _semantic_card(
     tier: str,
     policy: Node6V5Policy,
     woken: bool = False,
+    state: Any = None,
 ) -> str:
     """Node 2 供给侧 1 行语义卡。
 
     D5 单一事实源：首段 `状态:` 强制用 314 定稿 tier 覆写（dormant 被唤醒标
     `dormant(已唤醒)`），`派发占比:` 用当前 `distribution_risk`/basis 覆写
-    （缺失渲染 `NA(缺失)`）；其余供数段逐字保留。
+    （缺失渲染 `NA(缺失)`）；`拥挤:` 由 `_crowded_divergence` 实时计算
+    （`是/否/NA`）；其余供数段逐字保留。
     """
     existing = str(_get(sector, "semantic_card") or "") if sector else ""
     if existing:
@@ -777,6 +795,9 @@ def _semantic_card(
         safety = "警戒" if risk >= float(policy.distribution_risk_limit) else "安全"
         risk_segment = f"派发占比:{risk:.0%}({safety})"
 
+    crowded = _crowded_divergence(sector, state, policy)
+    crowded_segment = "拥挤:NA" if crowded is None else ("拥挤:是" if crowded else "拥挤:否")
+
     out = [f"状态:{status_text}"]
     risk_done = False
     for segment in segments:
@@ -787,9 +808,12 @@ def _semantic_card(
                 out.append(risk_segment)
                 risk_done = True
             continue
+        if segment.startswith("拥挤:"):
+            continue
         out.append(segment)
     if not risk_done:
         out.insert(1, risk_segment)
+    out.append(crowded_segment)
     return " | ".join(out)
 
 
@@ -1127,6 +1151,7 @@ def _build_intel(
         tier,
         policy,
         woken=any(reason.startswith("dormant_woken") for reason in reasons),
+        state=state,
     )
     capital_card = _capital_card(state)
     crowding = _crowding_tag(board.name, hot_lookup, has_ths, sentiment)
@@ -1310,11 +1335,11 @@ def _build_watch_alerts(
                 reduce_flag = True
                 _add("distribution_risk")
                 _add(f"distribution_risk={risk:.0%}")
-            if bool(_get(sector, "crowded_divergence", False)):
+            state = states.get(code)
+            if _crowded_divergence(sector, state, policy) is True:
                 sector_dist_alert = True
                 reduce_flag = True
                 _add("crowded_divergence")
-            state = states.get(code)
             if _capital_phase(state) == "fading":
                 reduce_flag = True
                 _add("capital_phase_fading")
@@ -1581,7 +1606,7 @@ def _build_core(
             if code not in capital_missing:
                 capital_missing.append(code)
 
-        if _sector_soft(sector, policy):
+        if _sector_soft(sector, state, policy):
             if code not in soft_codes:
                 soft_codes.append(code)
             if "soft_downgrade" not in reasons:

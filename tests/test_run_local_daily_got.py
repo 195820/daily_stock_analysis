@@ -13,7 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -103,10 +103,11 @@ def test_supply_constituents_falls_back_to_replay(tmp_path: Path):
     assert Path(supply_cmd[supply_cmd.index("--constituents") + 1]) == replay
 
 
-def test_fresh_supply_uses_1330_collector(tmp_path: Path):
+def test_fresh_supply_defaults_to_collector_only(tmp_path: Path):
     commands = _build_commands(
         AS_OF, repo_root=tmp_path, skip_pit=True, skip_margin=True, fresh_supply=True,
     )
+    assert len(commands) == 1
     supply_cmd = commands[0]
     assert supply_cmd[1].endswith("collect_intraday_1330_snapshot.py")
     assert "--build-supply" in supply_cmd and "--require-fresh" in supply_cmd
@@ -117,7 +118,116 @@ def test_fresh_supply_uses_1330_collector(tmp_path: Path):
     commands = _build_commands(
         AS_OF, repo_root=tmp_path, skip_pit=True, skip_margin=True, fresh_supply=True,
     )
-    assert "--skip-fetch" in commands[0]
+    assert "--skip-fetch" in commands[-1]
+
+
+def test_with_30m_1330_runs_update_before_collector(tmp_path: Path):
+    commands = _build_commands(
+        AS_OF,
+        repo_root=tmp_path,
+        skip_pit=True,
+        skip_margin=True,
+        with_30m_1330=True,
+        fresh_supply=True,
+    )
+    assert len(commands) == 2
+    update_cmd, supply_cmd = commands
+
+    assert update_cmd[0] == sys.executable
+    assert update_cmd[1].endswith("update_intraday_30m_store.py")
+    assert update_cmd[update_cmd.index("--mode") + 1] == "intraday-1330"
+    assert update_cmd[update_cmd.index("--date") + 1] == AS_OF
+
+    assert supply_cmd[1].endswith("collect_intraday_1330_snapshot.py")
+    assert "--build-supply" in supply_cmd and "--require-fresh" in supply_cmd
+
+
+def test_skip_30m_fetch_overrides_opt_in(tmp_path: Path):
+    commands = _build_commands(
+        AS_OF,
+        repo_root=tmp_path,
+        skip_pit=True,
+        skip_margin=True,
+        with_30m_1330=True,
+        skip_30m=True,
+        fresh_supply=True,
+    )
+    assert len(commands) == 1
+    assert commands[0][1].endswith("collect_intraday_1330_snapshot.py")
+    assert not any("update_intraday_30m_store.py" in part for part in commands[0])
+
+
+def test_panel_supply_never_runs_30m_update(tmp_path: Path):
+    commands = _build_commands(
+        AS_OF,
+        repo_root=tmp_path,
+        skip_pit=True,
+        skip_margin=True,
+        with_30m_1330=True,
+        fresh_supply=False,
+    )
+    assert len(commands) == 1
+    assert commands[0][1].endswith("build_defensive_supply.py")
+    assert not any("update_intraday_30m_store.py" in part for part in commands[0])
+
+
+def _stub_main(monkeypatch):
+    import scripts.run_local_daily_got as runner
+
+    calls: list[list[str]] = []
+    labels: list[str] = []
+
+    def fake_step(label, command, *, repo_root, fatal):
+        labels.append(label)
+        calls.append(list(command))
+        return True
+
+    monkeypatch.setattr(runner, "_run_step", fake_step)
+    monkeypatch.setattr(runner, "_validate_supply_snapshot", lambda *a, **k: (True, "stub"))
+    monkeypatch.setattr(runner, "_run_phase1", lambda *a, **k: SimpleNamespace())
+    monkeypatch.setattr(runner, "_render_summary", lambda *a, **k: [])
+    return runner, calls, labels
+
+
+def test_main_default_fresh_path_skips_30m_update(monkeypatch):
+    runner, calls, labels = _stub_main(monkeypatch)
+    today = date.today().isoformat()
+
+    assert runner.main(["--date", today, "--skip-pit", "--skip-margin"]) == 0
+    assert len(calls) == 1
+    assert calls[0][1].endswith("collect_intraday_1330_snapshot.py")
+    assert labels[0].startswith("1/4 ")
+
+
+def test_main_with_30m_1330_runs_update_before_supply(monkeypatch):
+    runner, calls, labels = _stub_main(monkeypatch)
+    today = date.today().isoformat()
+
+    assert runner.main(
+        ["--date", today, "--skip-pit", "--skip-margin", "--with-30m-1330"]
+    ) == 0
+    assert len(calls) == 2
+    assert calls[0][1].endswith("update_intraday_30m_store.py")
+    assert calls[1][1].endswith("collect_intraday_1330_snapshot.py")
+    assert labels[0].startswith("1/5 ") and labels[1].startswith("2/5 ")
+
+
+def test_main_skip_30m_fetch_overrides_with_30m_1330(monkeypatch):
+    runner, calls, _labels = _stub_main(monkeypatch)
+    today = date.today().isoformat()
+
+    assert runner.main(
+        [
+            "--date",
+            today,
+            "--skip-pit",
+            "--skip-margin",
+            "--with-30m-1330",
+            "--skip-30m-fetch",
+        ]
+    ) == 0
+    assert len(calls) == 1
+    assert calls[0][1].endswith("collect_intraday_1330_snapshot.py")
 
 
 def test_validate_supply_snapshot_rejects_degenerate(tmp_path: Path):

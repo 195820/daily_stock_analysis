@@ -5,7 +5,7 @@
 
 * ``stock_hygiene_snapshot``：13:30 时点的个股硬过滤 + 三维排雷分；
 * ``sector_supply_table``：由本地 PIT 成分股反推板块 ``veto_shell /
-  dormant / active_core`` 三分类，以及派发 / 拥挤软降权标记；
+  dormant / active_core`` 三分类，以及派发软降权标记；拥挤背离由 Node 6 判定；
 * ``macro_context_readonly``：全市场宽度、成交额分位、涨停溢价等只读环境。
 
 所有输出严格使用 ``trade_date <= as_of`` 的行，不读取未来数据。生产 ``v2``
@@ -53,7 +53,6 @@ _HEALTHY_MIN = 3
 _DORMANT_QUANTILE = 0.30
 _DISTRIBUTION_PCT = 0.75
 _DISTRIBUTION_ALERT = 0.35
-_CROWDED_PCT = 0.90
 _HARD_MIN_AMOUNT = 1e8
 _MIN_LISTED_DAYS = 60
 _CHASING_RATIO = 0.70
@@ -1020,10 +1019,9 @@ def build_sector_supply_table(
                 flow_record.get("streak_days", flow_record.get("streak"))
             )
 
-        if share_pct60 is None or zscore is None:
-            crowded_divergence = None
-        else:
-            crowded_divergence = bool(share_pct60 >= _CROWDED_PCT and zscore < 0.0)
+        # 拥挤背离归属 Node 6（Node 3 layer3_netflow.zscore_20d + Node 2
+        # turnover_share_pct60 双输入），供给侧不再产出该信号。
+        crowded_divergence = None
 
         hard_reasons: list[str] = []
         if invalid_data:
@@ -1033,8 +1031,6 @@ def build_sector_supply_table(
         semantic_reasons: list[str] = []
         if distribution_risk is not None and distribution_risk >= _DISTRIBUTION_ALERT:
             semantic_reasons.append("distribution_risk")
-        if crowded_divergence is True:
-            semantic_reasons.append("crowded_divergence")
 
         table[board_code] = {
             "code": board_code,
@@ -1059,8 +1055,8 @@ def build_sector_supply_table(
             ),
             "distribution_risk_basis": distribution_risk_basis,
             "soft_downgrade": bool(
-                (distribution_risk is not None and distribution_risk >= _DISTRIBUTION_ALERT)
-                or crowded_divergence is True
+                distribution_risk is not None
+                and distribution_risk >= _DISTRIBUTION_ALERT
             ),
             "crowded_divergence": crowded_divergence,
             "capital_missing": bool(capital_missing),

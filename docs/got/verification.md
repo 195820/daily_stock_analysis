@@ -44,15 +44,20 @@
 `audit_node3_game_engine.py --days 5` 为 `clean_days=1`（11-09）；12-10 不 clean 叠加
 concept 248 与 `zscore_blocked`（`history_rows_max=1`、`history_basis=single_point`）。
 
-**D2 派发风险：不能结项（两处独立阻塞）**：`data/defensive_supply/2026-12-10.json` 的
-`distribution_risk` 非空 **0/339**、`distribution_risk_basis` 全 `missing`。个股输入非空率：
-`float_mv` 5579/5934、`pct_abn_turn` 5212/5934、**`pct_neg_surge` 0/5934**；
-`vol_surge_ret_15d` / `neg_vol_surge_ret_15d` 也 0/5934。**distribution_risk 不依赖 Node 3
-`capital.json`**，真正缺口是 13:30 新鲜行没有算出 `vol_surge_ret_15d`，导致 `pct_neg_surge`
-全空、basis 全 missing。另：13:34 supply 早于 13:40 Node 3 是独立的永久时序倒挂，影响
-`crowded_divergence` / `zscore_20d`，不影响 distribution_risk；`crowded_divergence` 建议后移
-Node 6 内存拼装（待定）。NA 渲染正确（`派发占比:NA(缺失)`，软规则按无信号），但 observed
-路径未验；D2 维持待验证，不得以“0% 安全”结项。
+**30m 管道（方案 A，2026-12-10）**：11-10..12-10 回补 5,225 只（5,224 ok / 1 empty）、
+**959,992 bars**、**119,999 factor rows**，耗时 **260.68s**；主库 11-09 旧 qfq 行保留未改写。
+12-10 `--mode intraday-1330` 干跑 **241.35s**、5,224/5,225 ok，超过 **150s** 门禁；
+`run_local_daily_got` 因此默认走 `observed_30m_t1`，仅 `--with-30m-1330` 显式拉 13:30 增量。
+12-10 供数用主库 12-10 完整 8 根按 13:30 截断，basis=**observed_30m_1330**、resolved **5,222**；
+11-09 parity 5,207 只，`max|Δ|=0.0`（`neg_vol_surge_ret_15d` vs `-v7_panel`）。
+
+**D2 派发风险：12-10 observed 路径已结项（63/339 partial 显式 NA）**：重算
+`data/defensive_supply/2026-12-10.json` 后，`pct_neg_surge` / `neg_vol_surge_ret_15d`
+非空 **5,222/5,934**；`distribution_risk` 非空 **276/339**（observed 276、partial 63），
+`risk>0` **214/339**（11-03 229、11-09 239 为 risk>0 口径）；`veto_red` **221/5,934（3.72%）**。
+`basis="observed"` 生效；63 个 partial 仍渲染 `NA(缺失)`，不伪造 0% 安全。supply 的
+`crowded_divergence` 全为 `None`、`flow_metrics_source=None`，Node 6 改为从
+`layer3_netflow.zscore_20d` + `turnover_share_pct60` 现算；D2 不再依赖 Node 3 时序。
 
 **Fake-IP 采集拦截（不改 SSRF）**：`www.gov.cn → 198.18.0.118`、
 `www.stats.gov.cn → 198.18.0.117`、`newsnow.busiyi.world → 198.18.0.116`；
@@ -65,10 +70,10 @@ fading；D7 仍 single_point（12-10 vs 11-09），先不改相位公式；等 1
 “宽度≥70% + 成交份额小幅回落”是否仍一刀切 fading。
 
 **12-11 待回填**：第 3 行 `board_capital_state`；`audit_node3_game_engine.py --days 5`
-（预期 `clean_days` 1→2，`zscore_unlocked` 仍 false，需 ≥5 clean 日）；D2 先补 13:30 新鲜行
-`vol_surge_ret_15d` / `pct_neg_surge` 再验 observed（否则仍 0/339）；880468 及 10 个
-fermenting 唤醒板的 Step 5 真实标题是否出现；Step 5 32 个候选是否全部进入 Pull（证据行
-覆盖另计）；880336/880936 是否以软负面进池；probing / climax / confirming 分布。
+（预期 `clean_days` 1→2，`zscore_unlocked` 仍 false，需 ≥5 clean 日）；D2 已按 12-10 主库
+observed 结项，12-11 默认 t1（`--with-30m-1330` 才拉 13:30），若走 observed 需复核 basis；
+880468 及 10 个 fermenting 唤醒板的 Step 5 真实标题是否出现；Step 5 32 个候选是否全部进入
+Pull（证据行覆盖另计）；880336/880936 是否以软负面进池；probing / climax / confirming 分布。
 
 ---
 

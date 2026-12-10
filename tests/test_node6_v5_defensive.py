@@ -1068,24 +1068,111 @@ def test_sector_soft_ignores_partial_or_missing_basis():
     assert v5._sector_soft(
         _sector("B1", "甲", distribution_risk=0.90,
                 distribution_risk_basis="observed"),
+        None,
         policy,
     )
     assert not v5._sector_soft(
         _sector("B1", "甲", distribution_risk=0.90,
                 distribution_risk_basis="partial"),
+        None,
         policy,
     )
     assert not v5._sector_soft(
         _sector("B1", "甲", distribution_risk=0.90,
                 distribution_risk_basis="missing"),
+        None,
         policy,
     )
     assert not v5._sector_soft(
         _sector("B1", "甲", distribution_risk=None,
                 distribution_risk_weighted=None,
                 distribution_risk_basis="observed"),
+        None,
         policy,
     )
+
+
+def test_crowded_divergence_requires_share_and_zscore():
+    policy = load_node6_v5_policy()
+
+    # 双输入缺一 -> None（缺失不是 False-as-signal）
+    assert v5._crowded_divergence(
+        _sector("B1", "甲", turnover_share_pct60=None),
+        _state("B1", "silent", layer3_netflow={"zscore_20d": -1.0}),
+        policy,
+    ) is None
+    assert v5._crowded_divergence(
+        _sector("B1", "甲", turnover_share_pct60=0.95),
+        _state("B1", "silent"),
+        policy,
+    ) is None
+    assert v5._crowded_divergence(
+        _sector("B1", "甲", turnover_share_pct60=0.95), None, policy
+    ) is None
+
+    # 份额高位 + 净流出 -> True；份额未到线或净流入 -> False
+    assert v5._crowded_divergence(
+        _sector("B1", "甲", turnover_share_pct60=0.95),
+        _state("B1", "silent", layer3_netflow={"zscore_20d": -1.5}),
+        policy,
+    ) is True
+    assert v5._crowded_divergence(
+        _sector("B1", "甲", turnover_share_pct60=0.50),
+        _state("B1", "silent", layer3_netflow={"zscore_20d": -1.5}),
+        policy,
+    ) is False
+    assert v5._crowded_divergence(
+        _sector("B1", "甲", turnover_share_pct60=0.95),
+        _state("B1", "silent", layer3_netflow={"zscore_20d": 0.5}),
+        policy,
+    ) is False
+
+
+def test_sector_soft_ignores_legacy_crowded_flag():
+    """供给侧遗留 crowded_divergence 字段不得再驱动 Node 6 软降权。"""
+    policy = load_node6_v5_policy()
+    sector = _sector(
+        "B1",
+        "甲",
+        distribution_risk=0.0,
+        distribution_risk_basis="observed",
+        soft_downgrade=False,
+        crowded_divergence=True,
+        turnover_share_pct60=0.50,
+    )
+
+    assert not v5._sector_soft(sector, None, policy)
+    assert not v5._sector_soft(
+        sector, _state("B1", "silent", layer3_netflow={"zscore_20d": 1.0}), policy
+    )
+
+
+def test_semantic_card_renders_crowded_segment():
+    policy = load_node6_v5_policy()
+    sector = _card_sector(turnover_share_pct60=0.95)
+
+    yes_card = v5._semantic_card(
+        sector,
+        "B1",
+        "甲",
+        "active_core",
+        policy,
+        state=_state("B1", "silent", layer3_netflow={"zscore_20d": -1.5}),
+    )
+    assert "拥挤:是" in yes_card
+
+    no_card = v5._semantic_card(
+        sector,
+        "B1",
+        "甲",
+        "active_core",
+        policy,
+        state=_state("B1", "silent", layer3_netflow={"zscore_20d": 0.5}),
+    )
+    assert "拥挤:否" in no_card
+
+    na_card = v5._semantic_card(sector, "B1", "甲", "active_core", policy)
+    assert "拥挤:NA" in na_card
 
 
 # ---------------------------------------------------------------------------

@@ -306,11 +306,22 @@ def test_macro_ice_point(supply) -> None:
     assert macro["breadth"] == pytest.approx(1.0 / 6.0, abs=1e-4)
 
 
-def test_crowded_divergence_and_capital_missing() -> None:
-    hygiene = build_stock_hygiene(_make_panel(), as_of=AS_OF)
+def test_crowded_divergence_not_emitted_and_capital_missing() -> None:
+    """拥挤背离归 Node 6：供给侧即使拿到 flow_metrics 也不得产出该信号。"""
+    stocks = {
+        code: {
+            "amount": 100.0e6,
+            "close": 10.0,
+            "float_mv": 1.0e9,
+            "is_healthy_tradeable": True,
+            "pct_abn_turn": 0.50,
+            "pct_neg_surge": 0.50,
+        }
+        for code in ("000001", "000002", "000003")
+    }
     history = {"880001": {day: 0.01 for day in DATES[:-1]}}
     table = build_sector_supply_table(
-        hygiene,
+        stocks,
         BOARD_MEMBERS,
         as_of=AS_OF,
         flow_metrics={"880001": {"zscore_20d": -1.0, "streak_days": 3}},
@@ -321,17 +332,22 @@ def test_crowded_divergence_and_capital_missing() -> None:
     assert row["capital_missing"] is False
     assert row["zscore_20d"] == pytest.approx(-1.0)
     assert row["streak_days"] == 3
-    assert row["crowded_divergence"] is True
-    assert row["soft_downgrade"] is True
+    assert row["distribution_risk"] == pytest.approx(0.0)
+    assert row["turnover_share_pct60"] == pytest.approx(1.0)
+    # 份额高位 + zscore 为负也不产出拥挤：唯一 owner 是 Node 6。
+    assert row["crowded_divergence"] is None
+    assert row["soft_downgrade"] is False
+    assert "crowded_divergence" not in row["semantic_reasons"]
     assert "位置:MA60中位(P52)" in row["semantic_card"]
     assert "资金:3日连流(Z=-1.0)" in row["semantic_card"]
 
     # 无 flow_metrics 时全市场 capital_missing=True，但不硬否决。
     table_none = build_sector_supply_table(
-        hygiene, BOARD_MEMBERS, as_of=AS_OF, flow_metrics=None
+        stocks, BOARD_MEMBERS, as_of=AS_OF, flow_metrics=None
     )
     assert all(item["capital_missing"] for item in table_none.values())
     assert table_none["880002"]["crowded_divergence"] is None
+    assert all(item["crowded_divergence"] is None for item in table_none.values())
 
 
 def test_prepare_panel_adds_columns_without_mutating() -> None:

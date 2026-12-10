@@ -17,6 +17,35 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
 
+def _stub_factors(
+    monkeypatch, mapping: dict[str, float] | None = None
+):
+    """Replace the file-loaded 30m factor module with an in-memory stub."""
+
+    def compute(as_of, codes, *, factor_path=None):
+        values = {
+            code: (0.05 if mapping is None else mapping.get(str(code)))
+            for code in codes
+        }
+        meta = {
+            "basis": "observed_30m_1330",
+            "coverage": 1.0,
+            "n_codes": len(list(codes)),
+        }
+        return values, meta
+
+    class _Stub:
+        compute_vol_surge_ret_15d = staticmethod(compute)
+
+    monkeypatch.setattr(module, "_load_intraday_factors", lambda: _Stub)
+    return _Stub
+
+
+@pytest.fixture
+def stub_factors(monkeypatch):
+    return _stub_factors(monkeypatch)
+
+
 def _ef_frame() -> pd.DataFrame:
     return pd.DataFrame(
         {
@@ -95,7 +124,9 @@ def _fresh_frame(day: str, close: float) -> pd.DataFrame:
     )
 
 
-def test_build_window_fresh_wins_and_backfills_listed_days(tmp_path: Path):
+def test_build_window_fresh_wins_and_backfills_listed_days(
+    tmp_path: Path, stub_factors
+):
     fresh_dir = tmp_path / "fresh"
     fresh_dir.mkdir()
     for day, close in (("2026-12-08", 10.0), ("2026-12-09", 10.2)):
@@ -216,7 +247,7 @@ def test_run_got_refuses_bootstrap_only_window(tmp_path: Path):
         )
 
 
-def test_build_window_excludes_future_dates(tmp_path: Path):
+def test_build_window_excludes_future_dates(tmp_path: Path, stub_factors):
     fresh_dir = tmp_path / "fresh"
     fresh_dir.mkdir()
     module.write_snapshot(
@@ -245,3 +276,124 @@ def test_build_window_excludes_future_dates(tmp_path: Path):
     )
     assert meta["window_dates"] == ["2026-12-08"]
     assert set(window["trade_date"]) == {"2026-12-08"}
+
+
+def test_attach_vol_surge_writes_values_and_leaves_missing_nan(monkeypatch):
+    _stub_factors(monkeypatch, {"000001": 0.031})
+    frame = module.normalize_spot_frame(
+        _ef_frame(),
+        trade_date="2026-12-09",
+        captured_at="2026-12-09T13:30:05",
+        source="efinance",
+    )
+    out, meta = module.attach_vol_surge(frame, as_of="2026-12-09", factor_path=None)
+
+    values = out.set_index("code")[module.VOL_SURGE_COLUMN]
+    assert values.loc["000001"] == pytest.approx(0.031)
+    missing = values.loc["600000"]
+    assert pd.isna(missing)
+    assert missing != 0.0
+    assert meta["basis"] == "observed_30m_1330"
+    assert meta["resolved"] == 1
+    assert out.columns.tolist()[-1] == module.VOL_SURGE_COLUMN
+
+
+def test_compute_vol_surge_without_factor_module_is_not_fatal(monkeypatch):
+    def boom():
+        raise ImportError("no 30m factor module")
+
+    monkeypatch.setattr(module, "_load_intraday_factors", boom)
+    values, meta = module.compute_vol_surge(["000001", "600000"], as_of="2026-12-09")
+
+    assert values == {"000001": None, "600000": None}
+    assert meta["basis"] == "missing"
+    assert meta["coverage"] == 0.0
+    assert meta["resolved"] == 0
+    assert "ImportError" in meta["error"]
+
+
+def test_build_window_backfills_as_of_vol_surge_only(tmp_path: Path, monkeypatch):
+    _stub_factors(monkeypatch, {"000001": 0.07})
+    fresh_dir = tmp_path / "fresh"
+    fresh_dir.mkdir()
+    # Snapshot written before the 30m factor existed: no vol_surge column.
+    module.write_snapshot(
+        _fresh_frame("2026-12-09", 10.2),
+        out_dir=fresh_dir,
+        as_of="2026-12-09",
+        source="efinance",
+        captured_at="2026-12-09T13:30:05",
+        force=True,
+    )
+
+    days = ["2026-12-02", "2026-12-03", "2026-12-04", "2026-12-05"]
+    bootstrap = pd.DataFrame(
+        {
+            "code": ["000001"] * 4,
+            "trade_date": days,
+            "close_1330": [9.1, 9.3, 9.5, 9.7],
+            "morning_amount": [1e7] * 4,
+            "turnover_1330": [0.01] * 4,
+            **{"vol_surge_ret_15d": [0.9, 0.9, 0.9, 0.9]},
+            "list_trading_days": [500.0] * 4,
+        }
+    )
+    bootstrap_path = tmp_path / "bootstrap.parquet"
+    bootstrap.to_parquet(bootstrap_path, index=False)
+
+    window, meta = module.build_window(
+        out_dir=fresh_dir,
+        as_of="2026-12-09",
+        history_days=5,
+        bootstrap_panel=bootstrap_path,
+    )
+
+    assert meta["vol_surge"]["basis"] == "observed_30m_1330"
+    fresh_row = window.loc[window["trade_date"] == "2026-12-09"].iloc[0]
+    assert fresh_row[module.VOL_SURGE_COLUMN] == pytest.approx(0.07)
+    bootstrap_rows = window.loc[window["trade_date"] != "2026-12-09"]
+    assert set(bootstrap_rows[module.VOL_SURGE_COLUMN]) == {0.9}
+
+
+def test_build_supply_passes_no_flow_metrics(monkeypatch, tmp_path: Path):
+    seen: dict = {}
+
+    class _Supply:
+        meta: dict = {}
+        stocks = [1]
+        sectors = [2]
+
+    class _StubSupply:
+        @staticmethod
+        def build_supply_for_date(panel, members, as_of, *, history_days, **kwargs):
+            seen.update(kwargs)
+            seen["history_days"] = history_days
+            return _Supply()
+
+        @staticmethod
+        def load_board_members(path):
+            return {"880001": ["000001"]}
+
+        @staticmethod
+        def save_supply_snapshot(supply, supply_dir):
+            return Path(supply_dir) / f"{supply.meta.get('as_of', 'x')}.json"
+
+    monkeypatch.setattr(module, "_load_defensive_supply", lambda: _StubSupply)
+    result = module.build_supply(
+        window=pd.DataFrame(
+            {"trade_date": ["2026-12-09"], "code": ["000001"], "source": ["efinance"]}
+        ),
+        as_of="2026-12-09",
+        constituents=tmp_path / "constituents.json",
+        supply_dir=tmp_path / "supply",
+        history_days=60,
+    )
+
+    assert seen.get("flow_metrics") is None
+    assert result["supply_path"] == tmp_path / "supply" / "x.json"
+    assert not hasattr(module, "_flow_metrics")
+
+
+def test_intraday_30m_factors_loads_by_file_path():
+    factors = module._load_intraday_factors()
+    assert hasattr(factors, "compute_vol_surge_ret_15d")

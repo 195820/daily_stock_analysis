@@ -46,6 +46,7 @@ from typing import Any, Optional
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from src.got.v6.adj_factor import compute_adj_series, normalize_xdxr_events  # noqa: E402
 sys.stdout.reconfigure(encoding="utf-8")
 
 OUT = ROOT / "data" / "_replay" / "stock_ohlcv_cache_all_2024_2026.json"
@@ -334,79 +335,6 @@ def _df_dates(df) -> list[str]:
     return [str(v)[:10] for v in df["datetime"]]
 
 
-def _normalize_xdxr(raw_events) -> list[dict]:
-    out: list[dict] = []
-    for row in raw_events or []:
-        try:
-            if int(row.get("category") if row.get("category") is not None else -1) != 1:
-                continue
-            year = int(row.get("year"))
-            month = int(row.get("month"))
-            day = int(row.get("day"))
-            if not (1990 <= year <= 2100 and 1 <= month <= 12 and 1 <= day <= 31):
-                continue
-        except Exception:  # noqa: BLE001
-            continue
-        out.append({
-            "date": f"{year:04d}-{month:02d}-{day:02d}",
-            "category": 1,
-            "fenhong": float(row.get("fenhong") or 0.0),
-            "songzhuangu": float(row.get("songzhuangu") or 0.0),
-            "peigu": float(row.get("peigu") or 0.0),
-            "peigujia": float(row.get("peigujia") or 0.0),
-        })
-    out.sort(key=lambda e: e["date"])
-    return out
-
-
-def compute_adj_series(
-    bar_dates: list[str],
-    bar_closes: list[float],
-    events: list[dict],
-) -> tuple[list[float], dict]:
-    """返回 (每根 bar 的 adj_factor, 统计)。factors 与 bar_dates 等长。"""
-    valid: list[tuple[str, float]] = []
-    skipped = 0
-    for ev in events:
-        idx = bisect.bisect_left(bar_dates, ev["date"]) - 1
-        if idx < 0:
-            skipped += 1
-            continue
-        prev_close = bar_closes[idx]
-        if prev_close is None or prev_close <= 0:
-            skipped += 1
-            continue
-        fenhong = ev["fenhong"]
-        song = ev["songzhuangu"]
-        peigu = ev["peigu"]
-        peigujia = ev["peigujia"]
-        denom = prev_close * (1.0 + song / 10.0 + peigu / 10.0)
-        if denom <= 0:
-            skipped += 1
-            continue
-        factor = (prev_close - fenhong / 10.0 + (peigu / 10.0) * peigujia) / denom
-        if not (0.0 < factor < 100.0):
-            skipped += 1
-            continue
-        valid.append((ev["date"], factor))
-
-    event_dates = [d for d, _ in valid]
-    suffix = [1.0] * (len(valid) + 1)
-    for i in range(len(valid) - 1, -1, -1):
-        suffix[i] = suffix[i + 1] * valid[i][1]
-
-    factors: list[float] = []
-    for d in bar_dates:
-        k = bisect.bisect_right(event_dates, d)
-        factors.append(suffix[k])
-    stats = {
-        "events_total": len(events),
-        "events_used": len(valid),
-        "events_skipped": skipped,
-    }
-    return factors, stats
-
-
 def _build_part(
     code: str,
     name: str,
@@ -448,7 +376,7 @@ def _build_part(
         full.append((d, o, h, lo, closes_i, v, a))
     full.sort(key=lambda r: r[0])
 
-    events = _normalize_xdxr(raw_xdxr)
+    events = normalize_xdxr_events(raw_xdxr)
     full_dates = [r[0] for r in full]
     full_closes = [r[4] for r in full]
     factors, fstats = compute_adj_series(full_dates, full_closes, events)
