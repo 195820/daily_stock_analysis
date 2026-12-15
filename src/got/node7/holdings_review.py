@@ -637,6 +637,13 @@ def review_holdings_llm_shadow(
         }
 
     decision_list = list(decisions or [])
+    stop_loss_skipped = [
+        d
+        for d in decision_list
+        if str(_attr(d, "alert_level", "hold") or "hold").strip().lower()
+        in {"alert", "reduce"}
+        and str(_attr(d, "reason_code", "") or "").strip() == "stop_loss"
+    ]
     targets = [
         d
         for d in decision_list
@@ -686,14 +693,26 @@ def review_holdings_llm_shadow(
             item["error"] = str(exc) or exc.__class__.__name__
         items.append(item)
 
-    skipped_reason = (
-        f"超过 max_targets={cap} 上限，{skipped} 只未复核" if skipped else ""
-    )
+    stop_loss_symbols = [
+        str(_attr(d, "symbol", "") or "").strip()
+        for d in stop_loss_skipped
+        if str(_attr(d, "symbol", "") or "").strip()
+    ]
+    reason_parts: list[str] = []
+    if skipped:
+        reason_parts.append(f"超过 max_targets={cap} 上限，{skipped} 只未复核")
+    if stop_loss_symbols:
+        reason_parts.append(
+            f"硬止损跳过 {len(stop_loss_symbols)} 只（{'、'.join(stop_loss_symbols)}）"
+        )
+    skipped_reason = "；".join(reason_parts)
     return {
         "mode": "shadow",
         "enabled": True,
         "reviewed": len(items),
         "skipped": str(skipped),
+        "skipped_stop_loss": str(len(stop_loss_skipped)),
+        "skipped_stop_loss_symbols": stop_loss_symbols,
         "skipped_reason": skipped_reason,
         "items": items,
         "note": "纯影子：仅留痕供前瞻审计，不改变 allocation/持仓处置",

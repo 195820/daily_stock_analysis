@@ -24,6 +24,7 @@ def _inputs():
         defensive_supply={"stocks": {}},
         features=[SimpleNamespace(code="880001", name="板块甲")],
         sector_tiers={"880001": "active_core"},
+        ths_hot_sectors={"板块甲": 12.5},
     )
     capital = SimpleNamespace(status="normal")
     news = SimpleNamespace(status="normal", macro_events=[])
@@ -65,6 +66,7 @@ def test_build_v5_result_replay_skips_verify_and_artifact(monkeypatch):
     )
 
     assert captured["sector_tiers"] == {"880001": "active_core"}
+    assert captured["ths_hot_sectors"] == {"板块甲": 12.5}
     assert captured["enforce_verify"] is False
     assert captured["verify_fn"] is None
     assert captured["pull_ledger"] is False

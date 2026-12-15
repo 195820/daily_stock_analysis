@@ -479,6 +479,8 @@ def test_llm_shadow_only_targets_red_alerts_and_respects_max_targets(
     assert result["reviewed"] == 2
     assert [item["symbol"] for item in result["items"]] == ["600001", "600002"]
     assert result["skipped"] == "0"
+    assert result["skipped_stop_loss"] == "1"
+    assert "硬止损跳过 1 只（600004）" in result["skipped_reason"]
     for item in result["items"]:
         assert item["shadow_action"] == "HOLD"
         assert item["shadow_reason"] == "安全垫足够"

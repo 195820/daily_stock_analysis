@@ -116,17 +116,31 @@ def _board_code_index(as_of: Optional[date]) -> dict[str, list[str]]:
     """当日 PIT 成分表反查：``{stock_code: [board_code, ...]}``（确定性，不经名称模糊匹配）。
 
     读取 `src.got.node2.sector_tiers.load_tier_metadata`（PIT 优先、缺失回退缓存），
-    反转 ``meta.members = {board_code: {"codes": [...]}}``。任何异常（模块缺失、
-    磁盘快照缺失、结构不符）一律 warning + 空索引，不阻断 Phase 1。
+    反转 ``meta.members = {board_code: {"codes": [...]}}``，并过滤到 314 定稿
+    词表（leaf_industry + concept_universe），避免 raw_hierarchy/industry_x
+    等父级汇总板进入持仓资金状态反查。任何异常（模块缺失、磁盘快照缺失、
+    结构不符）一律 warning + 空索引，不阻断 Phase 1。
     """
     try:
-        from src.got.node2.sector_tiers import load_tier_metadata
+        from src.got.node2.sector_tiers import load_tier_metadata, split_universe
 
         meta = load_tier_metadata(as_of=(as_of or date.today()))
         members = getattr(meta, "members", None) or {}
         if not isinstance(members, dict):
             logger.warning("[Holdings] PIT 成分表结构异常（members 非 dict），board_codes 留空")
             return {}
+        leaf_codes = getattr(meta, "leaf_codes", None)
+        if leaf_codes:
+            universe = split_universe(members, leaf_codes)
+            valid_codes = set(universe.get("leaf_industry") or {}) | set(
+                universe.get("concept_universe") or {}
+            )
+            if valid_codes:
+                members = {
+                    code: payload
+                    for code, payload in members.items()
+                    if str(code).strip() in valid_codes
+                }
 
         inverted: dict[str, set[str]] = {}
         for board_code, payload in members.items():

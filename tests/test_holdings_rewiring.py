@@ -87,6 +87,27 @@ def test_build_holdings_context_merges_accounts_and_theses(isolated_db):
     assert by_symbol["000001"].entry_source == "none"
 
 
+def test_board_code_index_filters_to_314_vocabulary(monkeypatch):
+    from types import SimpleNamespace
+    import src.got.node2.sector_tiers as sector_tiers
+    from src.got.holdings_context import _board_code_index
+
+    members = {
+        "880001": {"name": "叶行业", "type": "industry_t", "join": {"key": "T01"}, "codes": ["600001"]},
+        "880002": {"name": "父行业", "type": "industry_t", "join": {"key": "T99"}, "codes": ["600001"]},
+        "880003": {"name": "概念", "type": "concept", "codes": ["600001"]},
+        "880004": {"name": "风格", "type": "style", "codes": ["600001"]},
+    }
+    monkeypatch.setattr(
+        sector_tiers,
+        "load_tier_metadata",
+        lambda as_of=None, **kwargs: SimpleNamespace(
+            members=members, leaf_codes={"T01"},
+        ),
+    )
+    assert _board_code_index(date(2026, 12, 15))["600001"] == ["880001", "880003"]
+
+
 def test_build_holdings_context_empty_accounts():
     from src.got.holdings_context import build_holdings_context
 

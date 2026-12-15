@@ -274,6 +274,7 @@ class AggregatorNode:
             market=market,
             regime=regime,
             sector_tiers=getattr(sector, "sector_tiers", None),
+            ths_hot_sectors=getattr(sector, "ths_hot_sectors", None),
             as_of=as_of,
             policy=policy,
             verify_fn=verify_fn,

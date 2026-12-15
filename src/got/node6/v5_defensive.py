@@ -759,12 +759,12 @@ def _semantic_card(
     woken: bool = False,
     state: Any = None,
 ) -> str:
-    """Node 2 供给侧 1 行语义卡。
+    """Node 2 供给侧 1 行语义卡（只保留供给/技术段，资金归口 Node 3）。
 
     D5 单一事实源：首段 `状态:` 强制用 314 定稿 tier 覆写（dormant 被唤醒标
     `dormant(已唤醒)`），`派发占比:` 用当前 `distribution_risk`/basis 覆写
-    （缺失渲染 `NA(缺失)`）；`拥挤:` 由 `_crowded_divergence` 实时计算
-    （`是/否/NA`）；其余供数段逐字保留。
+    （缺失渲染 `NA(缺失)`）；`拥挤背离:` 由 `_crowded_divergence` 实时计算
+    （`是/否/NA`）；其余供数段逐字保留；旧 `资金:` 段（归 Node 3 资金卡）不再展示。
     """
     existing = str(_get(sector, "semantic_card") or "") if sector else ""
     if existing:
@@ -780,8 +780,6 @@ def _semantic_card(
             f"位置:MA60{position_text}",
             f"健康股:{'NA' if healthy is None else healthy}/"
             f"{'NA' if members is None else members}",
-            f"资金:{'NA' if streak is None else streak}日连流"
-            f"(Z={'NA' if zscore is None else f'{zscore:+.1f}'})",
         ]
 
     tier_text = tier or (str(_get(sector, "tier") or "") if sector else "") or "NA"
@@ -795,19 +793,21 @@ def _semantic_card(
         risk_segment = f"派发占比:{risk:.0%}({safety})"
 
     crowded = _crowded_divergence(sector, state, policy)
-    crowded_segment = "拥挤:NA" if crowded is None else ("拥挤:是" if crowded else "拥挤:否")
+    crowded_segment = (
+        "拥挤背离:NA" if crowded is None else ("拥挤背离:是" if crowded else "拥挤背离:否")
+    )
 
     out = [f"状态:{status_text}"]
     risk_done = False
     for segment in segments:
-        if segment.startswith("状态:"):
+        if segment.startswith(("状态:", "资金:")):
             continue
         if segment.startswith("派发占比:"):
             if not risk_done:
                 out.append(risk_segment)
                 risk_done = True
             continue
-        if segment.startswith("拥挤:"):
+        if segment.startswith(("拥挤:", "拥挤背离:")):
             continue
         out.append(segment)
     if not risk_done:
@@ -851,13 +851,22 @@ def _capital_alert_text(state: Any) -> Optional[str]:
 
 
 def _ths_hot_rows(*sources: Any) -> dict[str, float]:
-    """THS 板块热度查找：调用方可将 SectorContext 挂在 supply/market/sector_tiers 上。"""
+    """THS 板块热度查找。
+
+    兼容 SectorContext（属性）与 `{板块名: 热度}` 直接映射；忽略不含热度
+    数值的普通映射（如 sector_tiers 的 code→tier 映射）。
+    """
     for source in sources:
         rows = _get(source, "ths_hot_sectors")
         if not rows:
             rows = _get(_get(source, "meta"), "ths_hot_sectors")
         if not rows and isinstance(source, Mapping):
             rows = source.get("ths_hot_sectors")
+            if not rows and source and all(
+                isinstance(value, (int, float)) and not isinstance(value, bool)
+                for value in source.values()
+            ):
+                rows = source
         if isinstance(rows, Mapping) and rows:
             return {
                 str(name): (_num(value) or 0.0)
@@ -1163,7 +1172,7 @@ def _build_intel(
         reason_text += " | 事件: " + " / ".join(timeline[:4])
     reason_text += f" | tech: {tech_card} | capital: {capital_card}"
     if crowding:
-        reason_text += f" | 拥挤: {crowding}"
+        reason_text += f" | 热榜热度: {crowding}"
 
     lifecycle = _get(detail, "lifecycle")
     indicators = _get(detail, "indicators") or {}
@@ -1191,7 +1200,18 @@ def _build_intel(
         tech_detail=f"source={board.source}, tier={tier}, v5_defensive",
         capital_check="neutral",
         capital_detail=capital_card,
-        news_check="catalyzed" if any(r.startswith("dormant_woken") for r in reasons) else "neutral",
+        news_check=(
+            "catalyzed"
+            if any(
+                r.startswith("woken:")
+                or (
+                    r.startswith("dormant_woken:")
+                    and r != "dormant_woken:capital_confirming"
+                )
+                for r in reasons
+            )
+            else "neutral"
+        ),
         sentiment_check=sentiment_check,
         sentiment_detail=crowding or "",
         composite_score=round(clip(float(composite_score), 0.0, 100.0), 1),
@@ -1422,6 +1442,7 @@ def _build_core(
     market: Any,
     regime: Any,
     sector_tiers: Any,
+    ths_hot_sectors: Any = None,
     as_of: Any,
     policy: Optional[Node6V5Policy],
     pull_ledger: bool = False,
@@ -1740,7 +1761,7 @@ def _build_core(
             logger.warning("[Node6/v5] 小池台账回拉失败（fail-open）: %s", exc)
             ledger_pull = {"boards": len(pull_codes), "evidence_rows": 0, "status": "failed"}
 
-    hot_rows = _ths_hot_rows(sector_tiers, supply, market)
+    hot_rows = _ths_hot_rows(ths_hot_sectors, sector_tiers, supply, market)
     hot_lookup = _hot_lookup(hot_rows)
 
     intels: list[SectorIntel] = []
@@ -1825,7 +1846,7 @@ def _build_core(
         "event_timeline": timelines,
         "ledger_pull": ledger_pull,
         "flow_metrics_missing": bool(_get(supply_meta, "flow_metrics_missing", False)),
-        "supply_status": _get(supply_meta, "status"),
+        "supply_status": _get(supply_meta, "status") or "unknown",
         "position_limit": position_limit,
     }
     return V5Result(
@@ -2221,6 +2242,7 @@ def build_v5_defensive(
     market: Any = None,
     regime: Any = None,
     sector_tiers: Any = None,
+    ths_hot_sectors: Any = None,
     as_of: Any,
     policy: Optional[Node6V5Policy] = None,
     verify_fn: Optional[Callable[[str], Any]] = None,
@@ -2243,6 +2265,7 @@ def build_v5_defensive(
         market=market,
         regime=regime,
         sector_tiers=sector_tiers,
+        ths_hot_sectors=ths_hot_sectors,
         as_of=as_of,
         policy=policy,
         pull_ledger=pull_ledger,

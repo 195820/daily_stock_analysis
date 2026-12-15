@@ -1023,10 +1023,10 @@ def test_semantic_card_overwrites_status_with_314_tier():
     assert "状态:dormant" not in card
     assert "派发占比:42%(警戒)" in card
     assert "派发占比:0%(安全)" not in card
-    # 其余供数段保留
+    # 其余供数段保留；资金段已归口 Node 3 资金卡
     assert "位置:MA60+2%" in card
     assert "健康股:5/6" in card
-    assert "资金:2日连流(Z=+0.0)" in card
+    assert "资金:2日连流(Z=+0.0)" not in card
 
 
 def test_semantic_card_marks_woken_dormant():
@@ -1159,7 +1159,7 @@ def test_semantic_card_renders_crowded_segment():
         policy,
         state=_state("B1", "silent", layer3_netflow={"zscore_20d": -1.5}),
     )
-    assert "拥挤:是" in yes_card
+    assert "拥挤背离:是" in yes_card
 
     no_card = v5._semantic_card(
         sector,
@@ -1169,10 +1169,10 @@ def test_semantic_card_renders_crowded_segment():
         policy,
         state=_state("B1", "silent", layer3_netflow={"zscore_20d": 0.5}),
     )
-    assert "拥挤:否" in no_card
+    assert "拥挤背离:否" in no_card
 
     na_card = v5._semantic_card(sector, "B1", "甲", "active_core", policy)
-    assert "拥挤:NA" in na_card
+    assert "拥挤背离:NA" in na_card
 
 
 # ---------------------------------------------------------------------------
@@ -1446,3 +1446,52 @@ def test_verify_prompt_carries_rich_titles_sources_and_cap_ids(monkeypatch):
     assert "cap:B1" in allowed and "cap:B2" in allowed
     assert "ledger:B1-id" in allowed
     assert result.meta["verify"]["status"] == "ok"
+
+
+def test_ths_hot_sectors_and_supply_status_wired():
+    supply = _supply(
+        [], [_sector("B1", "甲")], meta={"status": "ok"},
+    )
+    result = v5.build_v5_defensive(
+        supply=supply,
+        features=[_feature("B1", "甲")],
+        capital=_capital({"B1": _state("B1", "confirming")}),
+        news=_news(),
+        sector_tiers={"B1": "active_core"},
+        ths_hot_sectors={"甲": 321.5},
+        as_of=D0,
+        enforce_verify=False,
+    )
+    assert result.meta["supply_status"] == "ok"
+    intel = next(i for i in result.intels if i.sector_code == "B1")
+    assert "热榜热度: THS热榜#1" in intel.reasoning
+    assert "THS缺失" not in intel.reasoning
+
+
+def test_news_check_only_marks_event_wake_as_catalyzed():
+    supply = _supply([], [_sector("B1", "甲", tier="dormant")])
+    capital_wake = v5.build_v5_defensive(
+        supply=supply,
+        features=[],
+        capital=_capital({"B1": _state("B1", "confirming")}),
+        news=_news(),
+        sector_tiers={"B1": "dormant"},
+        as_of=D0,
+        enforce_verify=False,
+    )
+    capital_intel = next(i for i in capital_wake.intels if i.sector_code == "B1")
+    assert "dormant_woken:capital_confirming" in capital_intel.reasoning
+    assert capital_intel.news_check == "neutral"
+
+    event_wake = v5.build_v5_defensive(
+        supply=supply,
+        features=[],
+        capital=_capital({"B1": _state("B1", "silent")}),
+        news=_news(events=[_calendar_event("甲", direction="positive", confidence=0.9)]),
+        sector_tiers={"B1": "dormant"},
+        as_of=D0,
+        enforce_verify=False,
+    )
+    event_intel = next(i for i in event_wake.intels if i.sector_code == "B1")
+    assert "dormant_woken:" in event_intel.reasoning
+    assert event_intel.news_check == "catalyzed"

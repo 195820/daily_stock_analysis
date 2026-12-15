@@ -125,6 +125,26 @@ def test_theme_watch_stale_date_note_and_empty_inputs() -> None:
     assert "**持仓 LLM 复核影子**" not in empty
 
 
+def test_holdings_supply_renders_capital_card_for_current_schema() -> None:
+    text = "\n".join(
+        _render_shadow_section(
+            holdings_supply={
+                "intel": [
+                    {
+                        "name": "白酒概念",
+                        "capital_phase": "silent",
+                        "capital_card": "阶段:静默 | 流动:3日蓄水(占比P93) | 净流:Z=-0.98",
+                        "lifecycle": None,
+                        "strength": 0.0,
+                    }
+                ]
+            }
+        )
+    )
+    assert "白酒概念(阶段:静默 | 流动:3日蓄水(占比P93) | 净流:Z=-0.98)" in text
+    assert "无phase" not in text
+
+
 def test_holdings_llm_review_disabled_or_missing_returns_empty() -> None:
     assert _render_shadow_holdings_llm_review(None) == []
     assert _render_shadow_holdings_llm_review({"mode": "shadow", "enabled": False}) == []
