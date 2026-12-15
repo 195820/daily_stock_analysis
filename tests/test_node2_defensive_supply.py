@@ -743,6 +743,24 @@ def test_supply_meta_board_position_and_vol_surge_basis() -> None:
     assert built.meta["vol_surge_basis"] == "daily_proxy_1330"
     assert "位置:MA60NA" not in built.sectors["880001"]["semantic_card"]
 
+    with_meta = build_supply_for_date(
+        _make_panel(),
+        BOARD_MEMBERS,
+        AS_OF,
+        history_days=60,
+        vol_surge_meta={
+            "method": "top20_amount_days_mean_return_15d",
+            "lookback_days": 15,
+            "min_days": 10,
+            "coverage": 0.5,
+            "value_date": AS_OF,
+        },
+    )
+    assert with_meta.meta["vol_surge_method"] == "top20_amount_days_mean_return_15d"
+    assert with_meta.meta["vol_surge_lookback_days"] == 15
+    assert with_meta.meta["vol_surge_min_days"] == 10
+    assert with_meta.meta["vol_surge_coverage"] == 0.5
+
     explicit = build_supply_for_date(
         _make_panel(),
         BOARD_MEMBERS,

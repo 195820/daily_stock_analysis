@@ -906,6 +906,7 @@ def build_supply(
     constituents: Path,
     supply_dir: Path,
     history_days: int,
+    vol_surge_meta: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     """Build the v5-defensive supply snapshot.
 
@@ -933,6 +934,7 @@ def build_supply(
         as_of,
         history_days=history_days,
         board_position=board_position,
+        vol_surge_meta=vol_surge_meta,
     )
     supply.meta["input_constituents"] = str(constituents)
     supply.meta["input_window_dates"] = sorted(window["trade_date"].unique().tolist())
@@ -1190,6 +1192,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             constituents=constituents,
             supply_dir=args.supply_dir,
             history_days=int(args.history_days),
+            vol_surge_meta=window_meta.get("vol_surge"),
         )
         print(
             f"[1330] supply={supply['supply_path']} stocks={supply['stocks']} "

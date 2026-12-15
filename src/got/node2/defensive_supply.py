@@ -1546,6 +1546,7 @@ def build_defensive_supply(
     board_flow_history: Any = None,
     board_position: Any = None,
     xdxr_path: str | Path | None = None,
+    vol_surge_meta: Mapping[str, Any] | None = None,
 ) -> DefensiveSupply:
     """总装四通道：个股卫生 + 板块三分类 + 只读宏观。"""
     asof = _as_of_str(as_of)
@@ -1624,6 +1625,17 @@ def build_defensive_supply(
         ),
         "vol_surge_resolved": vol_surge_resolved,
     }
+    if isinstance(vol_surge_meta, Mapping):
+        for out_key, in_key in (
+            ("vol_surge_method", "method"),
+            ("vol_surge_lookback_days", "lookback_days"),
+            ("vol_surge_min_days", "min_days"),
+            ("vol_surge_coverage", "coverage"),
+            ("vol_surge_value_date", "value_date"),
+        ):
+            value = vol_surge_meta.get(in_key)
+            if value is not None:
+                meta[out_key] = _clean_number(value) if isinstance(value, float) else value
     if prepared is not None and not prepared.empty and "trade_date" in prepared:
         meta["panel_rows"] = int(len(prepared))
     return DefensiveSupply(
@@ -1644,6 +1656,7 @@ def build_supply_for_date(
     flow_metrics: Any = None,
     board_position: Any = None,
     xdxr_path: str | Path | None = None,
+    vol_surge_meta: Mapping[str, Any] | None = None,
 ) -> DefensiveSupply:
     """按指定日期切片回看并总装（防未来函数入口）。"""
     asof = _as_of_str(date)
@@ -1657,6 +1670,7 @@ def build_supply_for_date(
         flow_metrics=flow_metrics,
         board_position=board_position,
         xdxr_path=xdxr_path,
+        vol_surge_meta=vol_surge_meta,
     )
 
 

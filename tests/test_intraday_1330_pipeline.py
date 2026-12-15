@@ -514,6 +514,7 @@ def test_build_supply_wires_board_position_ma60(monkeypatch, tmp_path: Path):
         @staticmethod
         def build_supply_for_date(panel, members, as_of, *, history_days, **kwargs):
             seen["board_position"] = kwargs.get("board_position")
+            seen["vol_surge_meta"] = kwargs.get("vol_surge_meta")
             return _Supply()
 
         @staticmethod
@@ -533,9 +534,15 @@ def test_build_supply_wires_board_position_ma60(monkeypatch, tmp_path: Path):
         constituents=tmp_path / "constituents.json",
         supply_dir=tmp_path / "supply",
         history_days=60,
+        vol_surge_meta={"method": "m", "lookback_days": 15, "min_days": 10},
     )
 
     assert seen["board_as_of"] == "2026-12-09"
+    assert seen["vol_surge_meta"] == {
+        "method": "m",
+        "lookback_days": 15,
+        "min_days": 10,
+    }
     assert seen["board_position"] == {
         "880001": {"ma60_bias": 0.1, "ma60_bias_pct": 0.75}
     }
