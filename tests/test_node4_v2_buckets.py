@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from src.got.node4.buckets import (
     BUCKET_META,
+    BucketLLMError,
     extract_buckets,
     merge_bucket_events,
     route_news_to_buckets,
@@ -234,6 +235,76 @@ class RouteAndExtractTest(unittest.TestCase):
         self.assertEqual(scopes["缺省范围"], "company")
         self.assertTrue(prompts)
         self.assertIn("impact_scope", prompts[0])
+
+    def test_negative_bucket_uses_compact_schema_quota_and_budget(self) -> None:
+        seen: dict[str, tuple[str, int]] = {}
+
+        def llm(prompt: str, task_id: str, max_tokens: int) -> str:
+            seen[task_id] = (prompt, max_tokens)
+            if task_id.endswith("negative_risk"):
+                events = []
+                for title, confidence in (
+                    ("利空A", 0.72),
+                    ("利空B", 0.95),
+                    ("利空C", 0.80),
+                    ("利空D", 0.60),
+                ):
+                    events.append({
+                        "title": title,
+                        "summary": f"{title}摘要",
+                        "board_code": self.board_a.code,
+                        "direction": "negative",
+                        "confidence": confidence,
+                        "evidence_ids": ["news:4"],
+                    })
+                return json.dumps({"events": events})
+            return json.dumps({"events": []})
+
+        results = extract_buckets(
+            self._items(),
+            self.vocab,
+            llm,
+            max_tokens=1600,
+            negative_max_tokens=2400,
+            negative_quota=2,
+            as_of=AS_OF,
+        )
+        negative_prompt, negative_max_tokens = seen["node4.bucket.negative_risk"]
+        self.assertEqual(negative_max_tokens, 2400)
+        self.assertEqual(seen["node4.bucket.macro_policy"][1], 1600)
+        self.assertIn("最多输出 2 条置信度最高的实质性利空事件", negative_prompt)
+        self.assertIn("不要凑数", negative_prompt)
+        for key in ("stock_code", "stock_name", "impact_scope", "evidence_ids"):
+            self.assertIn(key, negative_prompt)
+        self.assertNotIn("novelty", negative_prompt)
+        self.assertNotIn("propagation_path", negative_prompt)
+
+        negative = next(r for r in results if r.bucket == "negative_risk")
+        self.assertEqual(
+            [event["title"] for event in negative.events], ["利空B", "利空C"]
+        )
+        self.assertEqual(negative.stats["output_items"], 2)
+        self.assertEqual(negative.stats["quota_trimmed"], 2)
+
+    def test_negative_bucket_llm_error_records_truncation(self) -> None:
+        def llm(prompt: str, task_id: str, max_tokens: int) -> str:
+            if task_id.endswith("negative_risk"):
+                raise BucketLLMError(
+                    "finish_reason=length (truncated; no retry)",
+                    truncated=True,
+                    finish_reason="length",
+                )
+            return json.dumps({"events": []})
+
+        results = extract_buckets(
+            self._items(), self.vocab, llm, as_of=AS_OF,
+            negative_max_tokens=2400, negative_quota=8,
+        )
+        stats = next(r.stats for r in results if r.bucket == "negative_risk")
+        self.assertIn("finish_reason=length", stats["llm_error"])
+        self.assertTrue(stats["truncated"])
+        self.assertEqual(stats["finish_reason"], "length")
+        self.assertFalse(stats["parse_ok"])
 
     def test_multi_board_event_expands_per_board(self) -> None:
         def llm(prompt: str, task_id: str, max_tokens: int) -> str:

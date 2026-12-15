@@ -23,6 +23,55 @@ from src.storage import TradePlanRecord
 logger = logging.getLogger(__name__)
 
 
+def _is_sell_action(action: Optional[str]) -> bool:
+    """action 是否属于卖出/减仓（大小写不敏感）。"""
+    return str(action or "").lower().startswith(("sell", "reduce"))
+
+
+def _reference_price(alloc) -> Optional[float]:
+    """卖出/减仓参考价：price_range 上限，缺失时回退 target_value/target_quantity。"""
+    price_range = getattr(alloc, "price_range", None) or ()
+    try:
+        prices = [float(price) for price in price_range if price is not None]
+    except (TypeError, ValueError):
+        prices = []
+    if prices:
+        return max(prices)
+    target_qty = abs(float(getattr(alloc, "target_quantity", 0) or 0))
+    target_value = float(getattr(alloc, "target_value", 0) or 0)
+    if target_qty > 0:
+        return target_value / target_qty
+    return None
+
+
+def allocation_notional(alloc) -> float:
+    """交易的行动金额（纯函数，供装配/归档/通知显示复用）。
+
+    - sell/reduce：按实际卖出股数 ``abs(quantity_delta)`` × 参考价
+      （``price_range`` 上限；缺失时回退 ``target_value/target_quantity``）；
+      卖出计划的 ``target_quantity`` 是卖后剩余量，不能用它算名义金额。
+    - buy/hold：沿用 ``target_value``。
+
+    Args:
+        alloc: TradeAllocation（或字段兼容对象）
+
+    Returns:
+        计划动作金额（卖出为正数名义金额）
+    """
+    if _is_sell_action(getattr(alloc, "action", "")):
+        quantity = abs(float(getattr(alloc, "quantity_delta", 0) or 0))
+        if quantity <= 0:
+            quantity = abs(
+                float(getattr(alloc, "current_quantity", 0) or 0)
+                - float(getattr(alloc, "target_quantity", 0) or 0)
+            )
+        price = _reference_price(alloc)
+        if price is None:
+            return float(getattr(alloc, "target_value", 0) or 0)
+        return quantity * price
+    return float(getattr(alloc, "target_value", 0) or 0)
+
+
 def _add_trading_days(start_date: date, trading_days: int, market: str = "cn") -> date:
     """
     从 start_date 开始偏移 trading_days 个交易日（不含 start_date 本身）。
@@ -67,28 +116,33 @@ def _add_trading_days(start_date: date, trading_days: int, market: str = "cn") -
     return current
 
 
-def _determine_lane(action: str, is_ambush_entry: bool) -> str:
+def _determine_lane(
+    action: str, is_ambush_entry: bool, is_exit: bool = False
+) -> str:
     """
-    根据 action 和 is_ambush_entry 判定 lane。
+    根据 action、is_ambush_entry 与是否清仓（is_exit）判定 lane。
 
     Node 7 v2.0 起 is_ambush_entry 恒为 False（埋伏道已删除），实际只会产出
-    'mainline' / 'holding_reduce'；'ambush' 分支仅保留历史 TradePlanRecord 兼容。
+    'mainline' / 'holding_reduce' / 'holding_exit'；'ambush' 分支仅保留历史
+    TradePlanRecord 兼容。
 
     规则：
-    - action 以 sell/reduce 开头（大小写不敏感）→ 'holding_reduce'
+    - action 以 sell/reduce 开头（大小写不敏感）→ is_exit ? 'holding_exit' : 'holding_reduce'
     - 否则 is_ambush_entry=True → 'ambush'（新 Node 7 不会出现）
     - 否则 → 'mainline'
 
     Args:
         action: 交易动作（buy/sell/hold/reduce 等）
         is_ambush_entry: 是否为埋伏仓买入（新 Node 7 恒为 False）
+        is_exit: 卖出后目标持仓是否为 0（清仓立即市价退出）
 
     Returns:
-        lane 标识: 'mainline' / 'holding_reduce'（历史归档可能含 'ambush'）
+        lane 标识: 'mainline' / 'holding_reduce' / 'holding_exit'
+        （历史归档可能含 'ambush'）
     """
-    action_lower = action.lower()
+    action_lower = str(action or "").lower()
     if action_lower.startswith("sell") or action_lower.startswith("reduce"):
-        return "holding_reduce"
+        return "holding_exit" if is_exit else "holding_reduce"
     elif is_ambush_entry:
         return "ambush"
     else:
@@ -122,10 +176,14 @@ def assemble(
     装配交易计划：从 decision.allocation 逐条映射为 TradePlanRecord 写入 trade_plans 表。
     
     映射规则：
-    - lane ← action 以 sell/reduce 开头 → 'holding_reduce'；否则 is_ambush_entry → 'ambush'；否则 'mainline'
-      （Node 7 v2.0 的 TradeAllocation.is_ambush_entry 恒为 False，实际只会出现前两者）
-    - trigger_price ← price_range[0]
-    - target_quantity / target_value ← 同名字段
+    - lane ← action 以 sell/reduce 开头时，目标持仓为 0（EXIT）→ 'holding_exit'，
+      否则 'holding_reduce'；非卖出时 is_ambush_entry → 'ambush'（Node 7 v2.0 恒为
+      False），否则 'mainline'
+    - trigger_price ← 卖出减仓取 price_range[0]；holding_exit 为立即市价清仓，
+      trigger_price=None；buy 保持 price_range[0]
+    - target_quantity / target_value ← buy 沿用同名字段；sell/reduce 写入**计划动作
+      数量/名义金额**（卖出股数 = abs(quantity_delta)，缺失时回退
+      abs(current_quantity - target_quantity)；金额 = 卖出股数 × price_range 上限）
     - source_composite ← unified_scoring 中该 symbol 的 composite_score（找不到 → None）
     - valid_until ← today + 3 交易日（trading_calendar 偏移）
     - tranches ← None（本版不分批）
@@ -162,11 +220,35 @@ def assemble(
         
         for alloc in decision.allocation:
             try:
-                # 判定 lane
-                lane = _determine_lane(alloc.action, alloc.is_ambush_entry)
+                # 判定 lane（卖出后目标持仓为 0 → holding_exit 立即清仓）
+                is_sell = _is_sell_action(alloc.action)
+                is_exit = is_sell and float(alloc.target_quantity or 0) <= 0
+                lane = _determine_lane(alloc.action, alloc.is_ambush_entry, is_exit)
+
+                # 提取 trigger_price（EXIT 为市价清仓，不设 -5% 触发价）
+                if is_exit:
+                    trigger_price = None
+                else:
+                    trigger_price = alloc.price_range[0] if alloc.price_range else None
                 
-                # 提取 trigger_price
-                trigger_price = alloc.price_range[0] if alloc.price_range else None
+                # 计划动作数量/金额：卖出写卖出股数与卖出名义金额，买入沿用同名字段
+                if is_sell:
+                    action_quantity = abs(float(getattr(alloc, "quantity_delta", 0) or 0))
+                    if action_quantity <= 0:
+                        action_quantity = abs(
+                            float(getattr(alloc, "current_quantity", 0) or 0)
+                            - float(getattr(alloc, "target_quantity", 0) or 0)
+                        )
+                    ref_price = _reference_price(alloc)
+                    plan_target_value = (
+                        action_quantity * ref_price
+                        if ref_price is not None
+                        else float(getattr(alloc, "target_value", 0) or 0)
+                    )
+                    plan_target_quantity = action_quantity
+                else:
+                    plan_target_quantity = float(alloc.target_quantity)
+                    plan_target_value = float(alloc.target_value)
                 
                 # 查找 source_composite
                 source_composite = _find_composite_score(decision.unified_scoring, alloc.symbol)
@@ -182,8 +264,8 @@ def assemble(
                     # 同日重跑：更新字段（UPSERT 语义）
                     existing.name = alloc.name
                     existing.lane = lane
-                    existing.target_quantity = float(alloc.target_quantity)
-                    existing.target_value = float(alloc.target_value)
+                    existing.target_quantity = float(plan_target_quantity)
+                    existing.target_value = float(plan_target_value)
                     existing.trigger_price = trigger_price
                     existing.valid_until = valid_until
                     existing.source_composite = source_composite
@@ -198,8 +280,8 @@ def assemble(
                         name=alloc.name,
                         lane=lane,
                         action=alloc.action,
-                        target_quantity=float(alloc.target_quantity),
-                        target_value=float(alloc.target_value),
+                        target_quantity=float(plan_target_quantity),
+                        target_value=float(plan_target_value),
                         target_weight=None,  # 本版不计算权重
                         trigger_price=trigger_price,
                         valid_until=valid_until,
@@ -281,15 +363,17 @@ def reconcile(
     对账规则（单账户口径，W3-pending：多账户合并口径待 Step 0 B1 裁决后重列）：
     - buy 计划（数量语义 = 期望持仓量）：票在快照且数量 >= target_quantity*0.5 → 'executed'；
       票在但 < 半仓 → 'partial'；票不在 → 'cancelled'
-    - sell/reduce 计划（holding_reduce 道，数量语义 = 期望减掉的量）：票已从快照消失 →
-      'executed'（卖光即全额执行）；票仍在但数量 <= 昨日持仓 - target*0.5 → 'partial'；
-      票在且几乎未减 → 'cancelled'（未执行卖出）
+    - 立即清仓计划（lane == 'holding_exit'，或历史 sell/reduce 且 target_quantity <= 0）：
+      数量语义 = 卖出的股数，不评估触发价，只看当日持仓快照——快照数量 <= 0 → 'executed'；
+      0 < 当前持仓 < plan.target_quantity → 'partial'（部分卖出）；其余（仍持有
+      >= 卖出目标或旧计划无卖出股数）→ 'cancelled'
+    - 其余 sell/reduce 计划（holding_reduce 道，数量语义 = 期望减掉的量）：票已从快照消失 →
+      'executed'（卖光即全额执行）；票仍在 → 'cancelled'（缺昨日基线无法算减掉量）
     - valid_until < today 且仍未成交（仍为 pending）→ 'expired'
 
-    注意卖出计划的数量语义与买入相反：持仓减少才是执行方向。sell 计划的 partial/cancelled
-    判定基于「减掉量」而非「剩余量」；仓内持仓快照无昨日基线时（holdings_snapshot 只有当日），
-    sell 类只区分 executed（消失）/ cancelled（仍在）两态，不强行判 partial（缺基线数据，
-    硬猜会引入假读数——Step 0 B1 裁决后若有昨日快照再补 partial 分支）。
+    注意卖出计划的数量语义与买入相反：持仓减少才是执行方向。清仓/减仓计划在
+    持仓快照无昨日基线时（holdings_snapshot 只有当日），减仓只看「消失/仍在」；
+    清仓计划用 plan.target_quantity（卖出股数）区分 partial（仍剩部分仓位）。
     
     状态写回 + updated_at 由 ORM onupdate 承担。
     全程 try/except，异常 logger.warning 后返回已成功部分，不抛出。
@@ -334,9 +418,30 @@ def reconcile(
                 # 比对持仓快照
                 current_quantity = holdings_snapshot.get(plan.symbol, 0)
                 
-                _is_sell = (plan.lane == 'holding_reduce') or (plan.action or '').lower().startswith(('sell', 'reduce'))
+                _is_sell = (plan.lane in ('holding_reduce', 'holding_exit')) or (
+                    (plan.action or '').lower().startswith(('sell', 'reduce'))
+                )
+                _plan_sell_qty = float(plan.target_quantity or 0)
+                _is_immediate_exit = (plan.lane == 'holding_exit') or (
+                    (plan.action or '').lower().startswith(('sell', 'reduce'))
+                    and _plan_sell_qty <= 0
+                )
 
-                if current_quantity == 0:
+                if _is_immediate_exit:
+                    # 立即清仓：不评估触发价，只看持仓快照
+                    if current_quantity <= 0:
+                        plan.execution_status = 'executed'
+                        logger.info(f"清仓计划已执行（票消失）: {plan.symbol} {plan.action} @ {yesterday}")
+                    elif _plan_sell_qty > 0 and current_quantity < _plan_sell_qty:
+                        plan.execution_status = 'partial'
+                        logger.info(
+                            f"清仓计划部分执行（剩余 {current_quantity}/{_plan_sell_qty:.0f}）: "
+                            f"{plan.symbol} {plan.action} @ {yesterday}"
+                        )
+                    else:
+                        plan.execution_status = 'cancelled'
+                        logger.info(f"清仓计划未执行（票仍在）: {plan.symbol} {plan.action} @ {yesterday}")
+                elif current_quantity == 0:
                     # 票消失：buy 道 = 未成交取消；sell/reduce 道 = 卖光全执行（语义反转修复）
                     if _is_sell:
                         plan.execution_status = 'executed'
@@ -440,7 +545,13 @@ def assemble_log_lines(written: list, error: Optional[str] = None) -> list[str]:
     for p in written:
         _qty = float(getattr(p, "target_quantity", 0) or 0)
         _trigger = getattr(p, "trigger_price", None)
-        _trigger_txt = f"¥{float(_trigger):.2f}" if _trigger is not None else "—"
+        if _trigger is not None:
+            try:
+                _trigger_txt = f"¥{float(_trigger):.2f}"
+            except (TypeError, ValueError):
+                _trigger_txt = "—"
+        else:
+            _trigger_txt = "—"
         _valid_until = getattr(p, "valid_until", None)
         lines.append(
             f"- [{getattr(p, 'lane', '') or '-'}] {getattr(p, 'symbol', '')} "

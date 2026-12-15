@@ -1022,6 +1022,28 @@ class NewsAnalysisNode:
 
     
 
+    def _call_llm_step(
+        self,
+        prompt: str,
+        *,
+        temperature: float,
+        max_tokens: int,
+        max_retries: int = 3,
+        task_id: str = "node4.llm",
+    ):
+        """同步 LLM 调用并返回 SemanticStep（供 v2 桶抽取读取 finish_reason/error）。"""
+        from src.got.agent_runtime import ensure_runtime
+
+        runtime = ensure_runtime(self, getattr(self, "_as_of", None))
+        return runtime.call_text_sync(
+            task_id=task_id,
+            prompt=prompt,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            max_retries=max_retries,
+            timeout=60.0,
+        )
+
     def _call_llm(
         self,
         prompt: str,
@@ -1032,16 +1054,12 @@ class NewsAnalysisNode:
         task_id: str = "node4.llm",
     ) -> str:
         """同步 LLM 调用（worker 线程内执行），统一走 run 级 runtime。"""
-        from src.got.agent_runtime import ensure_runtime
-
-        runtime = ensure_runtime(self, getattr(self, "_as_of", None))
-        step = runtime.call_text_sync(
-            task_id=task_id,
-            prompt=prompt,
+        step = self._call_llm_step(
+            prompt,
             temperature=temperature,
             max_tokens=max_tokens,
             max_retries=max_retries,
-            timeout=60.0,
+            task_id=task_id,
         )
         if step.status == "ok" and isinstance(step.output, str):
             return step.output.strip()

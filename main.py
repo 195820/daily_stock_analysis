@@ -1679,9 +1679,11 @@ def main() -> int:
                         print(
                             f"  {action_tag} {alloc.name} ({alloc.symbol})"
                         )
+                        from src.got.decision_plan import allocation_notional
+
                         print(
                             f"     数量: {alloc.quantity_delta:+d} 股, "
-                            f"金额: ¥{alloc.target_value:,.0f}"
+                            f"金额: ¥{allocation_notional(alloc):,.0f}"
                         )
                         print(f"     理由: {alloc.reasoning}")
 

@@ -19,6 +19,7 @@ import pytest
 
 from src.config import Config
 from src.got.decision_plan import (
+    allocation_notional,
     assemble,
     assemble_log_lines,
     reconcile,
@@ -171,3 +172,93 @@ def test_reconcile_cancelled_buy_closes_open_anchors(isolated_db) -> None:
         assert thesis.lifecycle_state == "closed"
         control = check.query(HoldingThesisRecord).filter_by(symbol="600519").one()
         assert control.is_open is True
+
+
+def test_assemble_sell_writes_action_quantity_and_notional(isolated_db) -> None:
+    """EXIT 写卖出股数/名义金额与 holding_exit（无触发价）；REDUCE 写减仓数量。"""
+    exit_alloc = _allocation(
+        symbol="600001",
+        name="测试清仓",
+        action="sell",
+        current_quantity=4200,
+        target_quantity=0,
+        quantity_delta=-4200,
+        target_value=0.0,
+        price_range=(6.5645, 6.91),
+    )
+    reduce_alloc = _allocation(
+        symbol="600002",
+        name="测试减仓",
+        action="sell",
+        current_quantity=1000,
+        target_quantity=700,
+        quantity_delta=-300,
+        target_value=7000.0,
+        price_range=(9.8, 10.0),
+    )
+    plan_date = date(2026, 10, 27)
+    written = assemble(
+        _decision([exit_alloc, reduce_alloc]),
+        SimpleNamespace(),
+        plan_date,
+    )
+    assert len(written) == 2
+    assert allocation_notional(exit_alloc) == pytest.approx(4200 * 6.91)
+    assert allocation_notional(reduce_alloc) == pytest.approx(300 * 10.0)
+
+    with isolated_db.get_session() as session:
+        exit_row = (
+            session.query(TradePlanRecord)
+            .filter_by(symbol="600001")
+            .one()
+        )
+        assert exit_row.lane == "holding_exit"
+        assert exit_row.target_quantity == pytest.approx(4200.0)
+        assert exit_row.target_value == pytest.approx(29022.0)
+        assert exit_row.trigger_price is None
+        reduce_row = (
+            session.query(TradePlanRecord)
+            .filter_by(symbol="600002")
+            .one()
+        )
+        assert reduce_row.lane == "holding_reduce"
+        assert reduce_row.target_quantity == pytest.approx(300.0)
+        assert reduce_row.target_value == pytest.approx(3000.0)
+        assert reduce_row.trigger_price == pytest.approx(9.8)
+
+
+@pytest.mark.parametrize(
+    "current_quantity, expected_status",
+    [
+        (0, "executed"),
+        (4200, "cancelled"),
+        (2000, "partial"),
+    ],
+)
+def test_reconcile_immediate_exit_uses_holdings_snapshot(
+    isolated_db, current_quantity, expected_status
+) -> None:
+    yesterday = date(2026, 10, 26)
+    session = isolated_db.get_session()
+    session.add(
+        TradePlanRecord(
+            plan_date=yesterday,
+            symbol="600001",
+            name="测试清仓",
+            lane="holding_exit",
+            action="sell",
+            target_quantity=4200.0,
+            target_value=29022.0,
+            trigger_price=None,
+            execution_status="pending",
+            valid_until=date.today() + timedelta(days=3),
+        )
+    )
+    session.commit()
+    session.close()
+
+    updated = reconcile(yesterday, {"600001": current_quantity})
+    assert len(updated) == 1
+    assert updated[0].execution_status == expected_status
+    with isolated_db.get_session() as check:
+        assert check.query(TradePlanRecord).one().execution_status == expected_status

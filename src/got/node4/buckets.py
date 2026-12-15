@@ -28,7 +28,22 @@ logger = logging.getLogger(__name__)
 
 LLMCall = Callable[[str, str, int], str]
 
-# 每桶展示名 / 说明 / 独立配额（与修正稿 §三 表一致；negative_risk 为独立通道，无输出配额）。
+
+class BucketLLMError(RuntimeError):
+    """桶抽取 LLM 调用失败（可由 pipeline 透传截断/失败原因）。"""
+
+    def __init__(
+        self,
+        message: str = "",
+        truncated: bool = False,
+        finish_reason: Optional[str] = None,
+    ) -> None:
+        super().__init__(message)
+        self.truncated = bool(truncated)
+        self.finish_reason = finish_reason
+
+
+# 每桶展示名 / 说明 / 独立配额（与修正稿 §三 表一致；negative_risk 配额由调用方覆盖/配置）。
 BUCKET_META: dict[str, dict[str, Any]] = {
     "macro_policy": {
         "label": "宏观与重磅政策",
@@ -133,21 +148,42 @@ def _build_prompt(
 ) -> str:
     meta = BUCKET_META.get(bucket) or {"label": bucket, "description": "", "quota": quota}
     limit = quota if quota is not None else meta.get("quota")
+    board_lines = vocab.prompt_lines() if vocab is not None else []
+    whitelist = "\n".join(board_lines) if board_lines else "（词表不可用：禁止输出 board_code）"
+    if bucket == "negative_risk":
+        quota_instruction = (
+            f"最多输出 {limit} 条置信度最高的实质性利空事件；不要凑数。"
+            if limit
+            else "只输出置信度最高的实质性利空事件；不要凑数。"
+        )
+        return (
+            "你是 A 股消息面事实抽取员。只处理单一事件桶，输出高信噪比的实质利空。\n"
+            f"当前桶：{meta['label']}（{bucket}）\n"
+            f"桶定义：{meta['description']}\n\n"
+            "板块白名单（只能使用下列 board_code / board_name，禁止编造，禁止父级/风格板）：\n"
+            f"{whitelist}\n\n"
+            "候选新闻（输入 ID | 标题 | 摘要 | 来源）：\n"
+            f"{_candidate_lines(pairs)}\n\n"
+            "输出要求（紧凑 schema，只输出下列字段）：\n"
+            f"1. {quota_instruction}\n"
+            "2. 每条事件必须绑定白名单内的 board_code；纯宏观事件可不绑定 board_code。\n"
+            "3. evidence_ids 只能取自上方输入 ID，至少 1 个，不得越界或编造。\n"
+            "4. direction 固定 negative；confidence 为 0~1 置信度。\n"
+            "5. 每条事件必须显式输出 impact_scope：板块级政策/行业普跌/关停限产取 "
+            "sector；个股减持/立案/问询/业绩预亏取 company；不确定一律 company。\n"
+            "6. 严格输出 JSON（不要 markdown 代码块）：\n"
+            '{"events":[{"title":"...","summary":"...","board_code":"880xxx",'
+            '"direction":"negative","confidence":0.0,"evidence_ids":["..."],'
+            '"stock_code":"","stock_name":"","impact_scope":"company"}]}\n'
+            "无合格事件时输出 {\"events\":[]}。"
+        )
     quota_instruction = (
         f"最多输出 {limit} 条置信度 >= 0.70 的实质事件；不要凑数。"
         if limit
         else "输出所有命中准入的实质利空，不设条数上限。"
     )
-    board_lines = vocab.prompt_lines() if vocab is not None else []
-    whitelist = "\n".join(board_lines) if board_lines else "（词表不可用：禁止输出 board_code）"
     scope_instruction = ""
     scope_schema = ""
-    if bucket == "negative_risk":
-        scope_instruction = (
-            "6. 每条事件必须显式输出 impact_scope：板块级政策/行业普跌/关停限产取 "
-            "sector；个股减持/立案/问询/业绩预亏取 company；不确定一律 company。\n"
-        )
-        scope_schema = ',"impact_scope":"company"'
     return (
         "你是 A 股消息面事实抽取员。只处理单一事件桶，输出高信噪比的实质催化。\n"
         f"当前桶：{meta['label']}（{bucket}）\n"
@@ -391,9 +427,15 @@ def extract_buckets(
     *,
     cap: int = 60,
     max_tokens: int = 1600,
+    negative_max_tokens: Optional[int] = None,
+    negative_quota: Optional[int] = None,
     as_of: Any = None,
 ) -> list[BucketExtractionResult]:
-    """四桶独立抽取；任一桶失败只降级该桶，整体永不上抛。"""
+    """四桶独立抽取；任一桶失败只降级该桶，整体永不上抛。
+
+    ``negative_max_tokens`` / ``negative_quota`` 仅覆盖 negative_risk 桶的
+    token 预算与输出配额（缺省沿用 ``max_tokens`` / 桶配置）。
+    """
     results: list[BucketExtractionResult] = []
     try:
         routed = route_news_to_buckets(raw_news or [], cap=cap)
@@ -415,6 +457,7 @@ def extract_buckets(
             "dropped_empty_title": 0,
             "dropped_invalid_shape": 0,
             "llm_error": None,
+            "finish_reason": None,
             "as_of": str(as_of) if as_of else None,
         }
         if not bucket_items:
@@ -424,8 +467,18 @@ def extract_buckets(
         pairs = _assign_item_ids(bucket_items)
         allowed_ids = {item_id for item_id, _ in pairs}
         id_to_item = {item_id: item for item_id, item in pairs}
+        bucket_quota = (
+            negative_quota
+            if bucket == "negative_risk" and negative_quota is not None
+            else BUCKET_META[bucket].get("quota")
+        )
+        bucket_max_tokens = (
+            negative_max_tokens
+            if bucket == "negative_risk" and negative_max_tokens is not None
+            else max_tokens
+        )
         try:
-            prompt = _build_prompt(bucket, pairs, vocab, BUCKET_META[bucket].get("quota"))
+            prompt = _build_prompt(bucket, pairs, vocab, bucket_quota)
         except Exception as exc:
             logger.warning("[Node 4 v2] 桶 %s prompt 构建失败（fail-open）: %s", bucket, exc)
             stats["llm_error"] = str(exc)
@@ -434,7 +487,17 @@ def extract_buckets(
         task_id = f"node4.bucket.{bucket}"
 
         try:
-            text = llm_call(prompt, task_id, max_tokens)
+            text = llm_call(prompt, task_id, bucket_max_tokens)
+        except BucketLLMError as exc:
+            truncated = bool(getattr(exc, "truncated", False))
+            stats["llm_error"] = str(exc) or "llm_error"
+            stats["truncated"] = truncated
+            stats["finish_reason"] = (
+                getattr(exc, "finish_reason", None) or ("length" if truncated else None)
+            )
+            logger.warning("[Node 4 v2] 桶抽取 LLM 失败（%s，fail-open）: %s", bucket, exc)
+            results.append(BucketExtractionResult(bucket=bucket, events=[], stats=stats))
+            continue
         except Exception as exc:
             logger.warning("[Node 4 v2] 桶抽取 LLM 调用失败（%s，fail-open）: %s", bucket, exc)
             stats["llm_error"] = str(exc)
@@ -445,6 +508,7 @@ def extract_buckets(
         data = extract_json(str(text or ""))
         raw_events = data.get("events") if isinstance(data, dict) else None
         if not isinstance(raw_events, list):
+            stats["llm_error"] = "json_parse_failed"
             logger.warning(
                 "[Node 4 v2] 桶 %s JSON 解析失败/无 events（输出前120字: %s）",
                 bucket, str(text or "")[:120],
@@ -461,6 +525,17 @@ def extract_buckets(
             )
             if normalized is not None:
                 events.append(normalized)
+        if (
+            bucket == "negative_risk"
+            and bucket_quota is not None
+            and len(events) > bucket_quota
+        ):
+            stats["quota_trimmed"] = len(events) - int(bucket_quota)
+            events = sorted(
+                events,
+                key=lambda item: float(item.get("confidence") or 0.0),
+                reverse=True,
+            )[: int(bucket_quota)]
         stats["output_items"] = len(events)
         results.append(BucketExtractionResult(bucket=bucket, events=events, stats=stats))
         logger.info(
@@ -554,6 +629,7 @@ def merge_bucket_events(
 __all__ = [
     "BUCKET_META",
     "BucketExtractionResult",
+    "BucketLLMError",
     "extract_buckets",
     "merge_bucket_events",
     "route_news_to_buckets",

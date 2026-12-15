@@ -31,11 +31,14 @@ from src.got.catalyst_config import (
     GOT_NODE4_FERMENT_LOOKBACK_DAYS,
     GOT_NODE4_FERMENT_MIN_MENTIONS,
     GOT_NODE4_LEDGER_DAYS,
+    GOT_NODE4_NEGATIVE_MAX_TOKENS,
+    GOT_NODE4_NEGATIVE_QUOTA,
 )
 from src.got.news_attribution import load_raw_news
 from src.got.node4.announcements import build_announcement_feed
 from src.got.node4.buckets import (
     BucketExtractionResult,
+    BucketLLMError,
     extract_buckets,
     merge_bucket_events,
 )
@@ -554,6 +557,31 @@ async def run_v2(
 
     # ── d. 四桶独立抽取 ──
     def llm_call(prompt: str, task_id: str, max_tokens: int) -> str:
+        step_fn = getattr(node, "_call_llm_step", None)
+        if callable(step_fn):
+            step = step_fn(
+                prompt,
+                temperature=0.2,
+                max_tokens=max_tokens,
+                task_id=task_id,
+            )
+            status = getattr(step, "status", None)
+            finish_reason = getattr(step, "finish_reason", None)
+            if status != "ok" or str(finish_reason or "").lower() == "length":
+                error_text = str(getattr(step, "error", None) or "")
+                if not error_text:
+                    error_text = (
+                        f"finish_reason=length (truncated; no retry)"
+                        if finish_reason == "length"
+                        else f"llm_not_ok:status={status},finish_reason={finish_reason}"
+                    )
+                truncated = finish_reason == "length" or "truncated" in error_text.lower()
+                raise BucketLLMError(
+                    error_text,
+                    truncated=truncated,
+                    finish_reason=finish_reason,
+                )
+            return str(getattr(step, "output", None) or "")
         return node._call_llm(
             prompt,
             temperature=0.2,
@@ -570,6 +598,8 @@ async def run_v2(
             llm_call,
             cap=GOT_NODE4_BUCKET_ITEM_CAP,
             max_tokens=GOT_NODE4_BUCKET_MAX_TOKENS,
+            negative_max_tokens=GOT_NODE4_NEGATIVE_MAX_TOKENS,
+            negative_quota=GOT_NODE4_NEGATIVE_QUOTA,
             as_of=as_of,
         )
     except Exception as exc:  # noqa: BLE001 — 抽取整体失败只降级
@@ -730,7 +760,20 @@ async def run_v2(
     )
 
     # ── i. 评分 / 风险 ──
+    # 负面桶失败（解析失败/LLM 报错/截断）时不得输出正向影响：利空缺失不能当利好。
+    negative_risk_failed = any(
+        result.bucket == "negative_risk"
+        and int((result.stats or {}).get("input_items") or 0) > 0
+        and (
+            not (result.stats or {}).get("parse_ok")
+            or bool((result.stats or {}).get("llm_error"))
+            or bool((result.stats or {}).get("truncated"))
+        )
+        for result in bucket_results
+    )
     impact_score = _impact_score(node, major_events)
+    if negative_risk_failed:
+        impact_score = min(impact_score, 0.0)
     overall_impact = node._score_to_impact(impact_score)
 
     key_risks: list[str] = []
@@ -792,12 +835,13 @@ async def run_v2(
     bucket_llm_error = any(
         (result.stats or {}).get("llm_error") for result in bucket_results
     )
-    if all_empty:
+    if all_empty and not negative_risk_failed:
         status = "failed"
     elif (
         not _vocab_status_ok(vocab)
         or bucket_llm_error
         or bucket_extract_failed
+        or negative_risk_failed
         or ann_status == "failed"
         or com_status == "failed"
     ):
@@ -824,6 +868,7 @@ async def run_v2(
         "hk_routine_filtered": int(hk_routine_filtered),
         "ledger": {"total_items": int(ledger_total), "clusters": len(clusters)},
         "metrics": dict(metrics),
+        "negative_risk_failed": bool(negative_risk_failed),
         "vocab_status": getattr(vocab, "status", None),
         "raw_pool_items": len(raw_pool or []),
         "ledger_items": len(ledger_items),
@@ -862,6 +907,8 @@ async def run_v2(
                     "dropped_evidence": (result.stats or {}).get("dropped_evidence"),
                     "dropped_invalid_board": (result.stats or {}).get("dropped_invalid_board"),
                     "llm_error": (result.stats or {}).get("llm_error"),
+                    "finish_reason": (result.stats or {}).get("finish_reason"),
+                    "quota_trimmed": (result.stats or {}).get("quota_trimmed"),
                 }
                 for result in bucket_results
             ],
@@ -876,6 +923,7 @@ async def run_v2(
             "alert_counts": dict(counts),
             "ledger": {"total_items": int(ledger_total), "clusters": len(clusters)},
             "metrics": dict(metrics),
+            "negative_risk_failed": bool(negative_risk_failed),
         },
     )
 

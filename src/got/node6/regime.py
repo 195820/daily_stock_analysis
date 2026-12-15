@@ -103,8 +103,12 @@ def compute_market_regime(
     # Node 3: 资金面
     institutional_score = capital.institutional_score
 
-    # Node 4: 消息面
-    news_impact_score = news.impact_score
+    # Node 4: 消息面（status 存在且非 normal → 降级/失败新闻不参与 regime 计分）
+    _news_status = getattr(news, "status", None)
+    _news_available = (
+        _news_status is None or str(_news_status).strip().lower() == "normal"
+    )
+    news_impact_score = news.impact_score if _news_available else 0.0
 
     # Node 5: 情绪面
     fear_greed = sentiment.fear_greed_index
@@ -142,7 +146,8 @@ def compute_market_regime(
     # Node 4: 消息面
     # 权重 0.1 → 0.2：国内科技股与海外科技消息联动性极高，
     # 消息面不应是 regime 中最弱的一维（与 Node 3 资金面持平）
-    regime_score += news_impact_score * 0.2
+    if _news_available:
+        regime_score += news_impact_score * 0.2
 
     # Node 5: 情绪面
     # fear_greed: 0=恐惧, 1=贪婪

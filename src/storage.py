@@ -1439,8 +1439,9 @@ class TradePlanRecord(Base):
     plan_date = Column(Date, nullable=False, index=True)
     symbol = Column(String(16), nullable=False, index=True)
     name = Column(String(64))
-    lane = Column(String(16))                                  # mainline / ambush / holding_reduce
+    lane = Column(String(16))                                  # mainline / ambush / holding_reduce / holding_exit
     action = Column(String(16))
+    # 计划动作数量/名义金额：买入为买入股数/金额；卖出/减仓为**卖出股数/卖出金额**（正数）
     target_quantity = Column(Float)
     target_value = Column(Float)
     target_weight = Column(Float, nullable=True)

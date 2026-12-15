@@ -80,6 +80,24 @@ def test_assemble_log_records() -> None:
     ]
 
 
+def test_assemble_log_exit_line_shows_sold_quantity_and_no_trigger() -> None:
+    written = [
+        _plan(
+            lane="holding_exit",
+            symbol="600001",
+            action="sell",
+            target_quantity=4200.0,
+            trigger_price=None,
+            execution_status="pending",
+            valid_until="2026-10-23",
+        )
+    ]
+    assert assemble_log_lines(written) == [
+        "当日计划装配: 1 条写入 trade_plans",
+        "- [holding_exit] 600001 sell 4200股 @触发 — → pending（有效至 2026-10-23）",
+    ]
+
+
 # ─────────────────────────── 2. reasoning.md 渲染 ───────────────────────────
 
 def _decision(trade_plan_log) -> SimpleNamespace:

@@ -45,6 +45,7 @@ def _vocab(status: str = "ok") -> SimpleNamespace:
         by_code=by_code,
         status={"status": status},
         resolve=_resolve,
+        prompt_lines=lambda: [f"{entry.code} {entry.name}" for entry in entries],
     )
 
 
@@ -117,6 +118,7 @@ def _run(
     ledger_total=0,
     watchlist=None,
     extract_capture=None,
+    patch_extract=True,
 ):
     vocab = vocab or _vocab()
     monkeypatch.setattr(pipeline, "TRACE_DIR", tmp_path / "got_daily")
@@ -146,12 +148,16 @@ def _run(
         lambda as_of, v, *, enabled=True, threshold_pct=3.0: (list(com), com_status),
     )
 
-    def _extract(raw, v, llm_call, *, cap=60, max_tokens=1600, as_of=None):
+    def _extract(
+        raw, v, llm_call, *, cap=60, max_tokens=1600,
+        negative_max_tokens=None, negative_quota=None, as_of=None,
+    ):
         if extract_capture is not None:
             extract_capture["bucket_input"] = list(raw)
         return list(buckets or [])
 
-    monkeypatch.setattr(pipeline, "extract_buckets", _extract)
+    if patch_extract:
+        monkeypatch.setattr(pipeline, "extract_buckets", _extract)
     monkeypatch.setattr(
         pipeline, "merge_bucket_events", lambda results: merged or ({}, [], [])
     )
@@ -552,6 +558,64 @@ def test_bucket_llm_failure_degrades_without_raise(monkeypatch, tmp_path):
 
     assert result.status == "degraded"
     assert result.data_quality.llm_truncation_rate == 0.0
+
+
+def test_negative_bucket_finish_reason_length_degrades_and_caps_impact(
+    monkeypatch, tmp_path
+):
+    raw_news = [{
+        "id": "news:1",
+        "title": "大股东拟减持不超3%股份",
+        "source": "cls",
+        "url": "https://example.com/neg",
+    }]
+    node = _fake_node(raw_news, raw_news)
+    step_calls: list[tuple[str, int]] = []
+
+    def fake_step(
+        prompt, *, temperature, max_tokens, max_retries=3, task_id="node4.llm"
+    ):
+        step_calls.append((task_id, max_tokens))
+        return SimpleNamespace(
+            status="ok",
+            finish_reason="length",
+            output="",
+            error=None,
+        )
+
+    node._call_llm_step = fake_step
+    positive = _event("白酒提价", confidence=0.85)
+
+    result, _ = _run(
+        monkeypatch,
+        tmp_path,
+        node,
+        merged=({"880001": [positive]}, [], [positive]),
+        patch_extract=False,
+    )
+
+    assert step_calls == [
+        ("node4.bucket.negative_risk", pipeline.GOT_NODE4_NEGATIVE_MAX_TOKENS)
+    ]
+    assert result.status == "degraded"
+    # 正面供给事件本会推高 impact_score，但负面桶截断缺失时必须封顶 0
+    assert result.impact_score == 0.0
+    assert result.overall_impact == "neutral"
+    assert result.node4_v2_meta["negative_risk_failed"] is True
+
+    trace = json.loads(
+        (tmp_path / "got_daily" / "20261208" / "node4_v2_trace.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert trace["negative_risk_failed"] is True
+    neg_stats = next(
+        row for row in trace["bucket_stats"] if row["bucket"] == "negative_risk"
+    )
+    assert neg_stats["parse_ok"] is False
+    assert neg_stats["truncated"] is True
+    assert neg_stats["finish_reason"] == "length"
+    assert "finish_reason=length" in neg_stats["llm_error"]
 
 
 def test_trace_file_written(monkeypatch, tmp_path):

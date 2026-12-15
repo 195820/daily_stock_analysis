@@ -454,6 +454,15 @@ GOT_NODE4_BUCKET_MAX_TOKENS = _bounded_int(
     "GOT_NODE4_BUCKET_MAX_TOKENS",
     int(os.environ.get("GOT_NODE4_BUCKET_MAX_TOKENS", "1600")), 800, 3000,
 )
+# negative_risk 桶独立 token 预算与输出配额（负面风险优先保全：更宽预算 + 紧凑 schema）。
+GOT_NODE4_NEGATIVE_MAX_TOKENS = _bounded_int(
+    "GOT_NODE4_NEGATIVE_MAX_TOKENS",
+    int(os.environ.get("GOT_NODE4_NEGATIVE_MAX_TOKENS", "2400")), 1200, 4000,
+)
+GOT_NODE4_NEGATIVE_QUOTA = _bounded_int(
+    "GOT_NODE4_NEGATIVE_QUOTA",
+    int(os.environ.get("GOT_NODE4_NEGATIVE_QUOTA", "8")), 1, 20,
+)
 # 负面告警置信度闸（低于阈值只进台账，不推送）。
 GOT_NODE4_NEGATIVE_MIN_CONFIDENCE = _bounded_float(
     "GOT_NODE4_NEGATIVE_MIN_CONFIDENCE",

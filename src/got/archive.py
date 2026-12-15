@@ -274,36 +274,14 @@ def _write_reasoning_md(
                 lines.append(f"- **待确认信号:** {transition_pending}（首次出现，待次日确认）")
             if dwell_days < 2:
                 lines.append(f"- ⚠️ **低置信度:** regime 刚切换（dwell={dwell_days}），矛盾检测标记低置信")
-            lines.append(f"- **仓位暴露上限:** {regime.risk_budget:.0%}")
+            _effective_limit = getattr(unified_ctx, "final_position_limit", None)
+            _risk_line = f"- **体制风险预算:** {regime.risk_budget:.0%}"
+            if _effective_limit is not None:
+                _risk_line += f"（有效仓位上限: {_effective_limit:.0%}）"
+            lines.append(_risk_line)
             lines.append(f"- **恐贪指数:** {regime.fear_greed:.2f}（{regime.sentiment_stage}）")
             lines.append(f"- **板块方向:** {regime.market_direction}（{regime.mainline_count} 条主线）")
             lines.append(f"- **宏观摘要:** {regime.macro_overlay}")
-            lines.append("")
-
-        # 🧭 市场结构（Phase 4b）：仅当启用真值（market_theme 非 None）时渲染。
-        theme_ctx = getattr(unified_ctx, "market_theme", None)
-        if theme_ctx is not None:
-            lines.append("## 🧭 市场结构（Phase 4b，已启用）")
-            lines.append("")
-            status = getattr(theme_ctx, "status", "unknown")
-            dq = getattr(theme_ctx, "data_quality", None)
-            src = getattr(dq, "source", "") if dq else ""
-            lines.append(f"- **状态:** {status}（源: {src}）")
-            lead = getattr(theme_ctx, "leading_concepts", []) or []
-            if lead:
-                lines.append("- **领先概念:** " + "、".join(
-                    f"{t.name}(#{t.rank} {t.change_pct:+.1f}%)"
-                    for t in lead[:5]
-                ))
-            breadth = getattr(theme_ctx, "theme_breadth", None)
-            if breadth is not None:
-                lines.append(
-                    f"- **宽度:** accelerating={getattr(breadth, 'accelerating_count', 0)} "
-                    f"warming={getattr(breadth, 'warming_count', 0)} "
-                    f"cooling={getattr(breadth, 'cooling_count', 0)} "
-                    f"total={getattr(breadth, 'total_count', 0)}"
-                )
-            lines.append("_（4b 已启用，参与 Node 6 置信度一致性因子）_")
             lines.append("")
 
         confirmed = getattr(unified_ctx, "confirmed_sectors", [])
@@ -313,10 +291,10 @@ def _write_reasoning_md(
             key=lambda x: x.composite_score, reverse=True,
         )[:5]
         if actionable_list or caution_list:
-            lines.append(f"## 📊 板块情报（Level 1）— 确认 {len(actionable_list)} 个 + 观察 {len([s for s in confirmed if s.classification == 'caution'])} 个")
+            lines.append(f"## 📊 板块情报（Level 1）— 确认 {len(actionable_list)} 个 + 谨慎 {len([s for s in confirmed if s.classification == 'caution'])} 个")
             lines.append("")
-            lines.append("| 状态 | 角色 | 板块 | 评分 | 资金 | 催化 | 热度 | 置信度 |")
-            lines.append("|------|------|------|------|------|------|------|--------|")
+            lines.append("| 状态 | 角色 | 板块 | 评分 | 资金 | 催化 | 热度 | 置信度 | 说明 |")
+            lines.append("|------|------|------|------|------|------|------|--------|------|")
             for s in actionable_list[:10]:
                 capital_emoji = {"aligned": "✅", "neutral": "⚪", "divergent": "❌"}.get(s.capital_check, "⚪")
                 news_emoji = {"catalyzed": "✅", "neutral": "⚪", "negative": "❌"}.get(s.news_check, "⚪")
@@ -336,13 +314,14 @@ def _write_reasoning_md(
                     f"| {capital_emoji}{s.capital_check} "
                     f"| {news_emoji}{s.news_check} "
                     f"| {sentiment_emoji}{s.sentiment_check} "
-                    f"| {s.confidence:.0%} |"
+                    f"| {s.confidence:.0%} "
+                    f"| {getattr(s, 'verify_label', None) or '—'} |"
                 )
             for s in caution_list:
                 capital_emoji = {"aligned": "✅", "neutral": "⚪", "divergent": "❌"}.get(s.capital_check, "⚪")
                 news_emoji = {"catalyzed": "✅", "neutral": "⚪", "negative": "❌"}.get(s.news_check, "⚪")
                 sentiment_emoji = {"high": "🔥", "medium": "⚪", "low": "❄️"}.get(s.sentiment_check, "⚪")
-                status_icon = "👀观察"
+                status_icon = "⚠️谨慎"
                 role = getattr(s, "sector_role", "mainline")
                 role_tag = (
                     "主线" if role == "mainline"
@@ -355,7 +334,8 @@ def _write_reasoning_md(
                     f"| {capital_emoji}{s.capital_check} "
                     f"| {news_emoji}{s.news_check} "
                     f"| {sentiment_emoji}{s.sentiment_check} "
-                    f"| {s.confidence:.0%} |"
+                    f"| {s.confidence:.0%} "
+                    f"| {getattr(s, 'verify_label', None) or '—'} |"
                 )
             lines.append("")
 
@@ -488,59 +468,6 @@ def _write_reasoning_md(
                     )
                 lines.append("")
 
-    # ── 埋伏通道摘要（P3） ──
-    unified_ctx = contexts.get("unified")
-    ambush_pool = getattr(unified_ctx, "ambush_pool", []) if unified_ctx else []
-    ambush_reservoir = getattr(unified_ctx, "ambush_reservoir", []) if unified_ctx else []
-    ambush_veto = getattr(unified_ctx, "ambush_veto_log", []) if unified_ctx else []
-    if ambush_pool or ambush_reservoir or ambush_veto:
-        # 吸筹观察 ≠ 市场否决（时机未到的留痕，决策 19），计数与图标区分
-        veto_n = sum(1 for v in ambush_veto if not v.split(": ", 1)[-1].startswith("吸筹观察"))
-        observe_n = len(ambush_veto) - veto_n
-        lines.append(f"## 🔍 埋伏通道（正式池 {len(ambush_pool)} / 蓄水池 {len(ambush_reservoir)} / 否决 {veto_n} / 观察 {observe_n}）")
-        # D-P3: 正式池水位目标（实际水位 / 目标区间 / 是否达标）
-        from src.got.catalyst_config import AMBUSH_POOL_TARGET_RANGE
-        actual_water_level = len(ambush_pool)
-        target_lo, target_hi = AMBUSH_POOL_TARGET_RANGE
-        if actual_water_level < target_lo:
-            level_status = "⚠️ 低于目标"
-        elif actual_water_level > target_hi:
-            level_status = "⚠️ 高于目标"
-        else:
-            level_status = "✅ 达标"
-        lines.append(f"**水位:** 实际 {actual_water_level} / 目标 [{target_lo}, {target_hi}] → {level_status}")
-        lines.append("")
-        if ambush_pool:
-            lines.append("**正式池（催化剂排序）：**")
-            for c in ambush_pool:
-                stars = "★" * c.top_event_level
-                date_str = str(c.top_event_date) if c.top_event_date else "—"
-                tag_emoji = {"drift": "📈", "fade": "🔔", "binary": "⚖️"}.get(c.category_tag, "•")
-                # Agent 催化剂先行提名条目（决策 21）：行首 🤖 标记，便于归档校准统计兑现率
-                nominated_mark = "🤖 " if getattr(c, "nominated", False) else ""
-                lines.append(
-                    f"- {nominated_mark}{tag_emoji} **{c.sector_name}** ({stars}, "
-                    f"score={c.catalyst_score:.2f}, {c.category_tag})"
-                    f" — 最近事件 {date_str}: {', '.join(c.events[:2])}"
-                )
-            lines.append("")
-        if ambush_reservoir:
-            lines.append("**蓄水池（观察中）：**")
-            for r in ambush_reservoir:
-                reason_label = r.reason
-                if reason_label.startswith("near_miss:"):
-                    failed = reason_label.split(":", 1)[1]
-                    reason_label = f"近失({failed})"
-                lines.append(f"- {r.sector_name} — {reason_label}")
-            lines.append("")
-        if ambush_veto:
-            lines.append("**否决记录：**")
-            for v in ambush_veto[:8]:
-                # ⏳ 吸筹观察（资金未到的留痕）与 ❌ 真否决区分显示（决策 19）
-                mark = "⏳" if v.split(": ", 1)[-1].startswith("吸筹观察") else "❌"
-                lines.append(f"- {mark} {v}")
-            lines.append("")
-
     # ── 情绪阶段状态机摘要（v2.1）──
     sentiment_ctx = contexts.get("sentiment")
     if sentiment_ctx:
@@ -569,28 +496,6 @@ def _write_reasoning_md(
                     "medium": "中等持续",
                 }.get(persistence, persistence)
                 lines.append(f"- **情绪持续性:** {persistence_label}")
-            lines.append("")
-
-    # ── 跨节点时间线共振（Phase 6）──
-    if unified_ctx:
-        cross_signals = getattr(unified_ctx, "cross_node_signals", [])
-        if cross_signals:
-            lines.append("## 🔗 跨节点时间线共振")
-            lines.append("")
-            action_emoji = {
-                "strong_buy": "🟢",
-                "sell": "🔴",
-                "add": "🔵",
-                "short_term_reversal": "🟡",
-            }
-            for sig in cross_signals:
-                emoji = action_emoji.get(sig.suggested_action, "⚪")
-                lines.append(
-                    f"- {emoji} **{sig.signal_type}** (置信{sig.confidence:.0%}, "
-                    f"建议: {sig.suggested_action})"
-                )
-                lines.append(f"  - 参与节点: {', '.join(sig.component_nodes)}")
-                lines.append(f"  - {sig.reasoning}")
             lines.append("")
 
     for key in NODE_ORDER:
@@ -625,19 +530,22 @@ def _read_meta_safe(meta_path: Path) -> dict:
 def _build_allocation_summary(allocation: list) -> list[dict]:
     """从 TradeAllocation 列表提取简表（≤10 条）。
 
-    每条: {symbol, name, action, weight}
-    weight = target_value 占所有 buy/sell 动作 target_value 总和的比例；
+    每条: {symbol, name, action, target_value, weight}
+    ``target_value`` 使用交易行动名义金额（sell/reduce 为卖出股数×参考价，
+    买入为 target_value）；weight 为各自占 buy/sell 行动金额总和的比例；
     无分配或总和为零时 weight 为 0.0。
     """
     if not allocation:
         return []
+    from src.got.decision_plan import allocation_notional
+
     items = []
     for a in allocation[:10]:
         items.append({
             "symbol": getattr(a, "symbol", ""),
             "name": getattr(a, "name", ""),
             "action": getattr(a, "action", ""),
-            "target_value": getattr(a, "target_value", 0.0),
+            "target_value": allocation_notional(a),
         })
     total = sum(it["target_value"] for it in items) or 0.0
     for it in items:
@@ -956,12 +864,21 @@ def _render_shadow_holdings_supply(supply: "dict | None") -> list[str]:
             + (f"；{flow.get('note')}" if flow.get("note") else "")
         )
     if intel:
+        def _intel_label(item: dict) -> str:
+            card = str(item.get("capital_card") or "").strip()
+            phase = str(item.get("capital_phase") or "").strip()
+            if card:
+                return card
+            if phase:
+                return f"阶段:{phase}"
+            return (
+                f"{item.get('lifecycle') or '无phase'}"
+                + (f"/day{item.get('day')}" if item.get("day") else "")
+                + f"/{item.get('strength')}分)"
+            )
+
         rows = "、".join(
-            f"{i.get('name')}"
-            f"({i.get('lifecycle') or '无phase'}"
-            + (f"/day{i.get('day')}" if i.get("day") else "")
-            + f"/{i.get('strength')}分)"
-            for i in intel[:8]
+            f"{i.get('name')}({_intel_label(i)})" for i in intel[:8]
         )
         lines.append(f"- Node 6 持仓专属情报 {len(intel)} 个：{rows}")
     if len(lines) == 1:
@@ -1014,11 +931,13 @@ def _append_phase2_reasoning(reasoning_path: Path, decision) -> None:
         lines.append("")
         lines.append("**交易明细:**")
         lines.append("")
+        from src.got.decision_plan import allocation_notional
+
         for alloc in decision.allocation:
             lines.append(
                 f"- **{alloc.action.upper()}** {alloc.name} "
                 f"({alloc.symbol}): {alloc.quantity_delta:+d} 股, "
-                f"¥{alloc.target_value:,.0f}"
+                f"¥{allocation_notional(alloc):,.0f}"
             )
             lines.append(f"  - 理由: {alloc.reasoning}")
             lines.append(f"  - 止损: ¥{alloc.stop_loss:.2f}, "
@@ -1093,6 +1012,12 @@ def _append_phase2_reasoning(reasoning_path: Path, decision) -> None:
                 "intel": [
                     {
                         "name": i.get("sector_name"),
+                        "capital_phase": i.get("capital_phase"),
+                        "capital_card": (
+                            i.get("capital_semantic_card")
+                            or i.get("capital_game_card")
+                            or i.get("capital_detail")
+                        ),
                         "lifecycle": (i.get("lifecycle") or {}).get("phase"),
                         "day": (i.get("lifecycle") or {}).get("days_since_launch"),
                         "strength": i.get("tech_score"),
@@ -1243,11 +1168,13 @@ def archive_phase2(
         f.write(f"## 交易建议 ({len(decision.allocation)} 条)\n\n")
         if decision.allocation:
             f.write(f"**操作总结:** {decision.summary}\n\n")
+            from src.got.decision_plan import allocation_notional
+
             for alloc in decision.allocation:
                 action_emoji = {"buy": "🟢", "sell": "🔴", "hold": "🟡"}.get(alloc.action, "⚪")
                 f.write(f"### {action_emoji} {alloc.action.upper()} {alloc.name} ({alloc.symbol})\n\n")
                 f.write(f"- **数量:** {alloc.quantity_delta:+d} 股\n")
-                f.write(f"- **金额:** ¥{alloc.target_value:,.0f}\n")
+                f.write(f"- **金额:** ¥{allocation_notional(alloc):,.0f}\n")
                 f.write(f"- **价格区间:** ¥{alloc.price_range[0]:.2f} ~ ¥{alloc.price_range[1]:.2f}\n")
                 f.write(f"- **预期收益:** {alloc.expected_return:.1%}\n")
                 f.write(f"- **止损价:** ¥{alloc.stop_loss:.2f}\n")

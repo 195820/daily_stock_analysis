@@ -42,6 +42,7 @@ def _make_inputs(
     cross_index: float = 0.5,
     single_dimension: bool = False,
     features: list | None = None,
+    news_status: str | None = None,
 ):
     """构造 5 个 context（只设被读取字段，避免依赖完整 Pydantic 校验）。"""
     market = SimpleNamespace(
@@ -63,7 +64,10 @@ def _make_inputs(
         institutional_score=institutional,
         single_dimension=single_dimension,
     )
-    news = SimpleNamespace(impact_score=news_impact)
+    news_kwargs = {"impact_score": news_impact}
+    if news_status is not None:
+        news_kwargs["status"] = news_status
+    news = SimpleNamespace(**news_kwargs)
     sentiment = SimpleNamespace(
         fear_greed_index=fear_greed,
         sentiment_stage=sentiment_stage,
@@ -154,6 +158,17 @@ class TestComputeMarketRegime:
         inputs = _make_inputs(features=features)
         regime = regime_mod.compute_market_regime(*inputs)
         assert regime.mainline_count == 2
+
+    def test_non_normal_news_status_is_ignored(self):
+        """Node4 降级/失败时消息面不计入 regime 分；无 status 字段仍按 normal 处理。"""
+        normal = regime_mod.compute_market_regime(*_make_inputs(news_impact=0.5))
+        assert normal.raw_regime_score == pytest.approx(0.1)
+        for status in ("degraded", "partial", "failed"):
+            degraded = regime_mod.compute_market_regime(
+                *_make_inputs(news_impact=0.5, news_status=status)
+            )
+            assert degraded.raw_regime_score == pytest.approx(0.0)
+            assert degraded.news_impact_score == 0.0
 
 
 # =============================================================================
