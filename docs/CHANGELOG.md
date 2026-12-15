@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - [chore] **仓库与文档瘦身（2026-12-15）**：清理已退役/孤立的 GOT 研究模块与脚本（Node 6 fusion/recall、family_cluster、theme 研究模块、phase_model、backtest_data/portfolio_sim/tradability、v6 features/nav、v7 data/features/industry、v7_5 整包及关联测试脚本）、移除 `src/notification_capabilities.py`；归档只保留基础索引（`docs/got/archive/README.md`、`docs/archive/plans/README.md`），更新 `CLAUDE.md`、`docs/AGENTS.md`、`docs/got/{architecture,README,backlog,verification,RESEARCH_REDLINES_AND_ASSETS}.md`、`docs/INDEX.md` 为当前 Node 1–7 架构；历史失效架构与过程稿正文不再在现行文档披露。
 
+- [改进] **D2 方案 B：13:30 供数改日线 + 13:30 快照代理 `vol_surge_ret_15d`，板块 MA60 位置现算（2026-12-15）**：`src/got/node2/defensive_supply.py` 新增 `compute_daily_vol_surge_proxy`（最近 15 交易日、成交额 Top20% 日收益均值，历史不足保持 `None`，不伪造 0）并在 `build_stock_hygiene` 为缺失日补齐代理；`scripts/collect_intraday_1330_snapshot.py` 新增 `--vol-surge-mode {daily_proxy,30m}`（缺省 `daily_proxy`，30m 仅显式/离线口径），`build_window` 缺省用代理填充 `as_of` 行并保留历史行原值；新增 `compute_board_position_ma60` 自动计算板块 MA60 偏离/截面分位并接入供数表与 `meta`（`status`/`board_position_source`/`vol_surge_basis`/`vol_surge_resolved`），`build_supply` 透传 `board_position`；同步更新 `docs/got/{architecture,verification,plans/GOT_D2_30M_CROWDED_DIVERGENCE_20261210}.md`。
+
 > 2026-12-15 前本地 GOT 历史变更条目已清理，不再披露；历史见 git 记录。
 
 ### 上游同步（daily_stock_analysis 开源主线）

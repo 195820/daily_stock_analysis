@@ -26,6 +26,8 @@ from src.got.node2.defensive_supply import (
     build_sector_supply_table,
     build_stock_hygiene,
     build_supply_for_date,
+    compute_board_position_ma60,
+    compute_daily_vol_surge_proxy,
     load_board_members,
     load_supply_snapshot,
     prepare_panel,
@@ -289,7 +291,7 @@ def test_rounding_and_semantic_card(supply) -> None:
     card = supply.sectors["880001"]["semantic_card"]
     assert "健康股:3/3" in card
     assert "派发占比:85%(警戒)" in card
-    assert "资金:NA日连流(Z=NA)" in card
+    assert "资金:" not in card
     assert supply.sectors["880001"]["turnover_share_history_days"] == 20
 
 
@@ -339,7 +341,7 @@ def test_crowded_divergence_not_emitted_and_capital_missing() -> None:
     assert row["soft_downgrade"] is False
     assert "crowded_divergence" not in row["semantic_reasons"]
     assert "位置:MA60中位(P52)" in row["semantic_card"]
-    assert "资金:3日连流(Z=-1.0)" in row["semantic_card"]
+    assert "资金:" not in row["semantic_card"]
 
     # 无 flow_metrics 时全市场 capital_missing=True，但不硬否决。
     table_none = build_sector_supply_table(
@@ -590,3 +592,163 @@ def test_missing_pct_inputs_render_explicit_na() -> None:
     assert row["distribution_risk"] is None
     assert row["distribution_risk_basis"] == "missing"
     assert "派发占比:NA(缺失)" in row["semantic_card"]
+
+
+def _proxy_panel() -> pd.DataFrame:
+    dates = [
+        day.strftime("%Y-%m-%d")
+        for day in pd.bdate_range(end="2026-12-09", periods=15)
+    ]
+    rows: list[dict] = []
+    for index, day in enumerate(dates):
+        down = index in (2, 7, 12)
+        rows.append(
+            {
+                "trade_date": day,
+                "code": "000001",
+                "close": 9.5 if down else 10.0,
+                "prev_close": 10.0,
+                "amount": 2.0e8 if down else 1.0e8,
+                "float_shares": 1.0e9,
+                "listed_days": 500.0,
+                "eligible": True,
+                "is_suspended": False,
+            }
+        )
+    for day in dates[-5:]:
+        rows.append(
+            {
+                "trade_date": day,
+                "code": "000002",
+                "close": 10.0,
+                "prev_close": 10.0,
+                "amount": 1.0e8,
+                "float_shares": 1.0e9,
+                "listed_days": 500.0,
+                "eligible": True,
+                "is_suspended": False,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def test_compute_daily_vol_surge_proxy_and_insufficient_history() -> None:
+    panel = _proxy_panel()
+    as_of = panel["trade_date"].max()
+    values, meta = compute_daily_vol_surge_proxy(panel, as_of)
+
+    assert values["000001"] == pytest.approx(-0.05)
+    assert values["000002"] is None
+    assert meta["basis"] == "daily_proxy_1330"
+    assert meta["method"] == "top20_amount_days_mean_return_15d"
+    assert meta["lookback_days"] == 15
+    assert meta["min_days"] == 10
+    assert meta["n_codes"] == 2
+    assert meta["resolved"] == 1
+    assert meta["coverage"] == pytest.approx(0.5)
+    assert meta["value_date"] == as_of
+
+    short_values, short_meta = compute_daily_vol_surge_proxy(panel.iloc[:5], as_of)
+    assert short_values["000001"] is None
+    assert short_meta["basis"] == "missing"
+    assert short_meta["resolved"] == 0
+
+
+def test_compute_daily_vol_surge_proxy_fallback_close_pct_change() -> None:
+    dates = [
+        day.strftime("%Y-%m-%d")
+        for day in pd.bdate_range(end="2026-12-09", periods=15)
+    ]
+    rows = []
+    for index, day in enumerate(dates):
+        rows.append(
+            {
+                "trade_date": day,
+                "code": "000003",
+                "close": 9.5 if index == len(dates) - 1 else 10.0,
+                "amount": 2.0e8 if index == len(dates) - 1 else 1.0e8,
+            }
+        )
+    values, meta = compute_daily_vol_surge_proxy(
+        pd.DataFrame(rows), dates[-1]
+    )
+    # 14 valid pct_change rows; top 3 amount days = as_of -5% + 2 flat days.
+    assert values["000003"] == pytest.approx(-0.05 / 3.0)
+    assert meta["basis"] == "daily_proxy_1330"
+    assert meta["resolved"] == 1
+
+
+def test_stock_hygiene_fills_missing_vol_surge_from_proxy() -> None:
+    panel = _proxy_panel()
+    as_of = panel["trade_date"].max()
+    hygiene = build_stock_hygiene(panel, as_of=as_of).set_index("code")
+    assert hygiene.loc["000001", "neg_vol_surge_ret_15d"] == pytest.approx(0.05)
+    assert pd.isna(hygiene.loc["000002", "neg_vol_surge_ret_15d"])
+
+    provided = panel.copy()
+    provided["vol_surge_ret_15d"] = float("nan")
+    mask = provided["trade_date"] == as_of
+    provided.loc[mask, "vol_surge_ret_15d"] = 0.03
+    provided.loc[mask & (provided["code"] == "000002"), "vol_surge_ret_15d"] = 0.01
+    hygiene_provided = build_stock_hygiene(provided, as_of=as_of).set_index("code")
+    assert hygiene_provided.loc["000001", "neg_vol_surge_ret_15d"] == pytest.approx(-0.03)
+    assert hygiene_provided.loc["000002", "neg_vol_surge_ret_15d"] == pytest.approx(-0.01)
+
+
+def test_compute_board_position_ma60_orders_boards_and_ignores_future() -> None:
+    rows: list[dict] = []
+    for index, day in enumerate(DATES):
+        for code, base, step in (
+            ("000001", 10.0, 0.05),
+            ("000002", 10.0, 0.05),
+            ("000003", 13.0, -0.05),
+            ("000004", 13.0, -0.05),
+        ):
+            rows.append({"trade_date": day, "code": code, "close": base + step * index})
+    for day in DATES[:10]:
+        rows.append({"trade_date": day, "code": "000005", "close": 10.0})
+    panel = pd.DataFrame(rows)
+    members = {
+        "880101": {"name": "强板块", "codes": ["000001", "000002"]},
+        "880102": {"name": "弱板块", "codes": ["000003", "000004"]},
+        "880103": {"name": "短历史", "codes": ["000005"]},
+    }
+
+    result = compute_board_position_ma60(panel, members, as_of=AS_OF)
+    assert set(result) == {"880101", "880102"}
+    assert result["880101"]["ma60_bias"] > 0.0
+    assert result["880102"]["ma60_bias"] < 0.0
+    assert result["880101"]["ma60_bias_pct"] == pytest.approx(1.0)
+    assert result["880102"]["ma60_bias_pct"] == pytest.approx(0.0)
+
+    alt = compute_board_position_ma60(
+        panel.rename(columns={"close": "close_1330"}), members, as_of=AS_OF
+    )
+    assert _max_abs_delta(alt, result) < 1e-12
+
+    future = _future_panel(panel)
+    assert (
+        _max_abs_delta(
+            compute_board_position_ma60(future, members, as_of=AS_OF), result
+        )
+        == 0.0
+    )
+
+
+def test_supply_meta_board_position_and_vol_surge_basis() -> None:
+    built = build_supply_for_date(_make_panel(), BOARD_MEMBERS, AS_OF, history_days=60)
+    assert built.meta["status"] == "ok"
+    assert built.meta["board_position_source"] == "daily_ma60"
+    assert built.meta["vol_surge_resolved"] == 6
+    assert built.meta["vol_surge_basis"] == "daily_proxy_1330"
+    assert "位置:MA60NA" not in built.sectors["880001"]["semantic_card"]
+
+    explicit = build_supply_for_date(
+        _make_panel(),
+        BOARD_MEMBERS,
+        AS_OF,
+        history_days=60,
+        board_position={"880001": {"ma60_bias_pct": 0.9}},
+    )
+    assert explicit.meta["board_position_source"] == "caller"
+    assert "位置:MA60高位(P90)" in explicit.sectors["880001"]["semantic_card"]

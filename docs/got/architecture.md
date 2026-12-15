@@ -51,7 +51,8 @@ GOT 是市场级多节点决策系统：Phase 1 并行/串行产出市场、板�
 - 供数入口：`node2/defensive_supply.py` 读取每日 PIT 成分与 13:30 快照，生成 `data/defensive_supply/YYYY-MM-DD.json`。
 - 分层：`node2/sector_tiers.py` 实现 `Ind-1+Con-A2`，缺省 `GOT_NODE2_TIER_SCHEME=ind1_cona2`；输出 `active_core` / `dormant` / `veto_shell` / `unclassified`。
 - 输出 `SectorContext`：`features`、`candidate_universe`、`diagnostics`、`sector_tiers`、`defensive_supply`（数据缺失时 fail-open 并标注）。
-- 30m 因子：`node2/intraday_30m_factors.py` 读取 `data/_intraday_30m/` 与 13:30 快照，通过 `src/got/v7/intraday_window.py`（冻结 117 根窗口/80 根下限/10 日覆盖）计算 `vol_surge_ret_15d` 等特征；缺失返回 `None` 不填 0。
+- `vol_surge_ret_15d`（D2 方案 B）：生产默认由 `node2/defensive_supply.py::compute_daily_vol_surge_proxy` 基于日线 + 13:30 快照计算（最近 15 个交易日、成交额最高 20% 日收益均值，`basis=daily_proxy_1330`），不依赖全市场 30m 库；`node2/intraday_30m_factors.py` 读取 `data/_intraday_30m/` + `src/got/v7/intraday_window.py` 仅作为 `--vol-surge-mode 30m` 显式/离线口径保留，缺失返回 `None` 不填 0。
+- 板块位置：`node2/defensive_supply.py::compute_board_position_ma60` 从日线面板现算板块 MA60 偏离（成分股中位数）与截面分位（`ma60_bias_pct`，至少 20 个有效收盘），供 `build_sector_supply_table` 卡片使用；调用方未传 `board_position` 时自动计算。
 
 ### Node 3 资金面（`src/got/nodes/capital_analysis.py` → `src/got/node3/`）
 - 缺省 `GOT_NODE3_GAME_ENGINE=1`；关闭 (`=0`) 时回退旧单维链路。
@@ -95,7 +96,7 @@ Node 7 v2.0 是薄壳编排层，不读取 Node 1–5 原始字段：
 | `data/pit/tdx/YYYY-MM-DD/` | `scripts/archive_pit_tdx_snapshot.py --refresh` | TDX PIT 成分与 `_manifest.json` |
 | `data/intraday_1330/YYYY-MM-DD.parquet` | `scripts/collect_intraday_1330_snapshot.py --build-supply` | 13:30 全市场快照 |
 | `data/defensive_supply/YYYY-MM-DD.json` | 同上 | Node 2 供数快照（卫生分层、排雷、宏观只读） |
-| `data/_intraday_30m/` | `scripts/update_intraday_30m_store.py` | 月度 30m qfq Parquet + 13:30 快照 |
+| `data/_intraday_30m/` | `scripts/update_intraday_30m_store.py` | 月度 30m qfq Parquet + 13:30 快照（仅 `--vol-surge-mode 30m` 显式/离线口径；生产缺省走日线 + 13:30 快照代理） |
 | `data/got_daily/YYYYMMDD/` | `archive.py` | 各节点 JSON、`unified.json`、`portfolio_decision.json`、`node6_v5_defensive.json`、`reasoning.md`、`trading_recommendations.md` 等 |
 | `data/aggregator_contexts/` | `persistence.py` | EMA 基线、前日 `UnifiedContext`、时序监控 |
 | `data/stock_analysis.db` | 各节点/服务 | `trade_plans`、`holding_thesis_snapshots`、`node4_board_ledger`、`catalyst_events`、`node4_events`、`node4_raw_news`、`catalyst_realizations` 等 |

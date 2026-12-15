@@ -1,6 +1,6 @@
 # GOT D2 闭环（方案 A：117 根 30m 增量管道）与 `crowded_divergence` 后移实施计划
 
-- **状态**：已实施（2026-12-10）；进入运行期验收（30m 13:30 增量性能见 `../verification.md`）
+- **状态**：已实施（2026-12-10），**2026-12-15 由方案 B 覆写生产缺省**：13:30 供数 `vol_surge_ret_15d` 默认改用日线 + 13:30 快照代理（`compute_daily_vol_surge_proxy`，`basis=daily_proxy_1330`），不依赖全市场 30m 库；本文 30m 增量管道保留为显式 `--vol-surge-mode 30m` / 离线 parity 口径。板块位置 MA60 同步改由日线面板现算（`compute_board_position_ma60`）；当前状态见 `../verification.md`
 - **基准日期**：2026-12-10
 - **适用范围**：
   - 30m 增量采集与存储：`scripts/update_intraday_30m_store.py`（新建）、`scripts/build_v6_xdxr_cache.py`

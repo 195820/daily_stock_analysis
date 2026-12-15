@@ -9,10 +9,12 @@ Stage 3 must run on fresh 13:30 data, not on the stale `v7_panel.parquet`
 
 1. fetches the full A-share spot table at/just after 13:30;
 2. normalizes it to the panel columns consumed by Node 2;
-3. measures `vol_surge_ret_15d` on the 30m store (file-loaded Node 2 factor
-   module, live qfq factor sidecar) and writes one atomic `<date>.parquet`
-   snapshot under `data/intraday_1330/`; a missing 30m fetch leaves the column
-   NaN and never fails the run;
+3. records `vol_surge_ret_15d`: default `daily_proxy` leaves the column for the
+   window builder to fill from the daily + 13:30 snapshot proxy (scheme B,
+   15 trading days, no full-market 30m store dependency); `--vol-surge-mode
+   30m` explicitly measures it on the 30m store (file-loaded Node 2 factor
+   module, live qfq factor sidecar). Either way the column starts NaN and
+   missing data never fails the run or fabricates 0;
 4. optionally builds a 75-trading-day window (fresh + bootstrap warm-up),
    writes `data/defensive_supply/<date>.json`;
 5. optionally runs `main.py --got` on the v5-defensive default core.
@@ -32,6 +34,9 @@ Usage
 
     # full GOT run after close
     python scripts/collect_intraday_1330_snapshot.py --skip-fetch --build-supply --run-got
+
+    # explicit 30m store basis (offline/parity)
+    python scripts/collect_intraday_1330_snapshot.py --vol-surge-mode 30m --build-supply
 
     # smoke check without writing
     python scripts/collect_intraday_1330_snapshot.py --dry-run
@@ -105,8 +110,10 @@ OUTPUT_COLUMNS = [
     "captured_at",
 ]
 
-# Measured on the 30m store, merged after normalization (never a spot column).
+# vol_surge_ret_15d: daily proxy by default, or measured on the 30m store
+# when `--vol-surge-mode 30m` is explicitly requested.
 VOL_SURGE_COLUMN = "vol_surge_ret_15d"
+VOL_SURGE_MODES = ("daily_proxy", "30m")
 
 BOOTSTRAP_COLUMNS = [
     "code",
@@ -602,6 +609,8 @@ def vol_surge_meta_payload(meta: Mapping[str, Any]) -> dict[str, Any]:
         "vol_surge_resolved": int(meta.get("resolved") or 0),
         "vol_surge_factor_path": meta.get("factor_path"),
     }
+    if meta.get("method"):
+        payload["vol_surge_method"] = str(meta["method"])
     if meta.get("error"):
         payload["vol_surge_error"] = str(meta["error"])
     return payload
@@ -644,6 +653,53 @@ def _ensure_as_of_vol_surge(
         window.loc[mask, "code"].map(values), errors="coerce"
     )
     return window, meta
+
+
+def _ensure_as_of_vol_surge_proxy(
+    window: pd.DataFrame,
+    *,
+    as_of: str,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Fill `as_of` rows with the daily + 13:30 snapshot proxy (scheme B).
+
+    Other rows keep their existing `vol_surge_ret_15d` values (bootstrap).
+    Missing history stays NaN; never fabricated as 0.
+    """
+    day = str(as_of)[:10]
+    frame = window.copy()
+    if VOL_SURGE_COLUMN in frame.columns:
+        frame[VOL_SURGE_COLUMN] = pd.to_numeric(
+            frame[VOL_SURGE_COLUMN], errors="coerce"
+        )
+    else:
+        frame[VOL_SURGE_COLUMN] = pd.Series(
+            float("nan"), index=frame.index, dtype="float64"
+        )
+    meta: dict[str, Any] = {
+        "basis": "missing",
+        "method": "top20_amount_days_mean_return_15d",
+        "lookback_days": 15,
+        "min_days": 10,
+        "n_codes": 0,
+        "resolved": 0,
+        "coverage": 0.0,
+        "value_date": day,
+    }
+    try:
+        supply_module = _load_defensive_supply()
+        values, proxy_meta = supply_module.compute_daily_vol_surge_proxy(frame, day)
+        if isinstance(proxy_meta, Mapping):
+            meta.update(proxy_meta)
+    except Exception as exc:  # noqa: BLE001 - supply must survive proxy failure
+        meta["error"] = f"{type(exc).__name__}: {exc}"
+        values = {}
+    if "trade_date" in frame.columns and "code" in frame.columns:
+        mask = frame["trade_date"].astype(str).str.slice(0, 10) == day
+        if mask.any():
+            frame.loc[mask, VOL_SURGE_COLUMN] = pd.to_numeric(
+                frame.loc[mask, "code"].map(values), errors="coerce"
+            )
+    return frame, meta
 
 
 def _read_bootstrap(
@@ -704,8 +760,15 @@ def build_window(
     bootstrap_panel: Optional[Path] = DEFAULT_BOOTSTRAP,
     allow_cold_start: bool = False,
     factor_path: Optional[Path] = None,
+    vol_surge_mode: str = "daily_proxy",
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """Build the last `history_days` trading dates, fresh rows winning."""
+    """Build the last `history_days` trading dates, fresh rows winning.
+
+    `vol_surge_mode="daily_proxy"` (default) fills `as_of` rows from the
+    daily + 13:30 snapshot proxy; `"30m"` uses the explicit 30m store path.
+    """
+    if vol_surge_mode not in VOL_SURGE_MODES:
+        raise ValueError(f"unknown vol_surge_mode: {vol_surge_mode!r}")
     day = str(as_of)[:10]
     fresh = read_snapshot_store(out_dir, day)
     fresh_dates = sorted(
@@ -747,10 +810,13 @@ def build_window(
     dates = sorted(window["trade_date"].unique())[-int(history_days):]
     window = window.loc[window["trade_date"].isin(dates)].copy()
 
-    # `--skip-fetch` may reuse a snapshot written before the 30m factor existed.
-    window, vol_surge_meta = _ensure_as_of_vol_surge(
-        window, as_of=day, factor_path=factor_path
-    )
+    if vol_surge_mode == "30m":
+        # Explicit 30m path: backfill `as_of` rows from the 30m store.
+        window, vol_surge_meta = _ensure_as_of_vol_surge(
+            window, as_of=day, factor_path=factor_path
+        )
+    else:
+        window, vol_surge_meta = _ensure_as_of_vol_surge_proxy(window, as_of=day)
 
     if not allow_cold_start and len(dates) < min(20, int(history_days)):
         raise SystemExit(
@@ -789,6 +855,7 @@ def build_window(
         "bootstrap_used": bool(bootstrap_dates),
         "rows": int(len(window)),
         "codes": int(window["code"].nunique()),
+        "vol_surge_mode": vol_surge_mode,
         "vol_surge": vol_surge_meta,
     }
     return window.reset_index(drop=True), meta
@@ -855,23 +922,33 @@ def build_supply(
     members = load_board_members(constituents)
     if not members:
         raise SystemExit(f"constituents empty/missing: {constituents}")
+    board_position = None
+    if hasattr(supply_module, "compute_board_position_ma60"):
+        board_position = supply_module.compute_board_position_ma60(
+            window, members, as_of=as_of
+        )
     supply = build_supply_for_date(
         window,
         members,
         as_of,
         history_days=history_days,
+        board_position=board_position,
     )
     supply.meta["input_constituents"] = str(constituents)
     supply.meta["input_window_dates"] = sorted(window["trade_date"].unique().tolist())
     supply.meta["input_window_sources"] = sorted(
         window.get("source", pd.Series(dtype=str)).dropna().unique().tolist()
     )
+    if board_position is not None:
+        supply.meta["input_board_position"] = int(len(board_position))
     path = save_supply_snapshot(supply, supply_dir)
     return {
         "supply_path": path,
         "tier_counts": supply.meta.get("tier_counts", {}),
         "stocks": len(supply.stocks),
         "sectors": len(supply.sectors),
+        "board_position": 0 if board_position is None else int(len(board_position)),
+        "vol_surge_resolved": supply.meta.get("vol_surge_resolved"),
     }
 
 
@@ -955,7 +1032,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--factor-path",
         type=Path,
         default=DEFAULT_LIVE_FACTOR,
-        help="live qfq adj_factor sidecar used by vol_surge_ret_15d",
+        help="live qfq adj_factor sidecar used by vol_surge_ret_15d (30m mode)",
+    )
+    parser.add_argument(
+        "--vol-surge-mode",
+        choices=VOL_SURGE_MODES,
+        default="daily_proxy",
+        help=(
+            "vol_surge_ret_15d basis: daily_proxy (daily + 13:30 snapshot "
+            "proxy, default) or 30m (explicit 30m store)"
+        ),
     )
     parser.add_argument("--no-bootstrap", action="store_true", help="fail instead of using warm-up panel")
     parser.add_argument("--allow-cold-start", action="store_true")
@@ -1012,11 +1098,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"[1330] {as_of} source={source} raw={len(raw)} kept={len(frame)} "
             f"amount={frame['morning_amount'].sum():.0f}"
         )
-        frame, vol_surge_meta = attach_vol_surge(
-            frame, as_of=as_of, factor_path=args.factor_path
-        )
+        if args.vol_surge_mode == "30m":
+            frame, vol_surge_meta = attach_vol_surge(
+                frame, as_of=as_of, factor_path=args.factor_path
+            )
+        else:
+            frame = frame.copy()
+            frame[VOL_SURGE_COLUMN] = pd.Series(
+                float("nan"), index=frame.index, dtype="float64"
+            )
+            vol_surge_meta = {
+                "basis": "daily_proxy_pending",
+                "method": "top20_amount_days_mean_return_15d",
+                "lookback_days": 15,
+                "min_days": 10,
+                "coverage": 0.0,
+                "n_codes": int(frame["code"].nunique()) if "code" in frame.columns else len(frame),
+                "resolved": 0,
+            }
         print(
-            f"[1330] vol_surge basis={vol_surge_meta['basis']} "
+            f"[1330] vol_surge mode={args.vol_surge_mode} basis={vol_surge_meta['basis']} "
             f"resolved={int(vol_surge_meta.get('resolved') or 0)}/{len(frame)}"
         )
         if args.dry_run:
@@ -1049,6 +1150,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         bootstrap_panel=bootstrap,
         allow_cold_start=args.allow_cold_start,
         factor_path=args.factor_path,
+        vol_surge_mode=args.vol_surge_mode,
     )
     print(
         f"[1330] window dates={len(window_meta['window_dates'])} "

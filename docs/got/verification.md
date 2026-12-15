@@ -38,11 +38,16 @@ python scripts/check_shadow_registry.py --fail-on-expired
 - 12-10 供数用主库完整 8 根按 13:30 截断，basis=`observed_30m_1330`、resolved 5,222；11-09 parity 5,207 只，`max|Δ|=0.0`。
 - `pct_neg_surge` / `neg_vol_surge_ret_15d` 非空 5,222/5,934；`distribution_risk` 非空 276/339（observed 276、partial 63，63 个 partial 保持 NA 不伪造 0%）；`veto_red` 221/5,934（3.72%）。
 
+### D2 方案 B 切换（2026-12-15）
+
+- 生产缺省 `vol_surge_ret_15d` 改由 `defensive_supply.compute_daily_vol_surge_proxy` 基于日线 + 13:30 快照计算（最近 15 个交易日、成交额最高 20% 日收益均值；`basis=daily_proxy_1330`，历史不足 `missing`/`None` 不填 0）；collector `--vol-surge-mode` 缺省 `daily_proxy`，30m 库仅在显式 `--vol-surge-mode 30m` / 离线 parity 使用，不再作为 13:30 生产依赖。
+- 供数自动计算板块 MA60 位置（`compute_board_position_ma60`：成分股 60 日收盘偏离中位数 + 截面 midrank，至少 20 个有效收盘）；`meta` 落 `status=ok`、`board_position_source=daily_ma60`（调用方传入为 `caller`）、`vol_surge_basis`、`vol_surge_resolved`。
+
 ## 待验证事项
 
 1. **Node 2/3/4/6 v2.0 运行期验收**：使用 fresh 13:30 快照连续运行，确认 Node 3 资金博弈供数、Node 4 台账/证据闭包、Node 6 `v5_defensive` 硬删/软 caution/唤醒与 `watch_alerts` 稳定；不以 2026 OOS 调参。
 2. **Node 7 持仓 LLM 复核影子**：按 `GOT_HOLDINGS_LLM_REVIEW_SHADOW` 判据积累 15–20 个新鲜交易日；缺省关闭键 `=0` 零 LLM 调用。
-3. **30m 13:30 增量性能**：241s > 150s 门禁，待优化后再评估是否默认启用 `--with-30m-1330`。
+3. **30m 13:30 增量性能（可选口径）**：241s > 150s 门禁；D2 方案 B 切换后不再作为生产缺省依赖，仅在显式 `--vol-surge-mode 30m` / 离线 parity 场景评估。
 
 ## 口径提醒
 

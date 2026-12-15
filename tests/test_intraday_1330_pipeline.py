@@ -317,6 +317,10 @@ def test_build_window_excludes_future_dates(tmp_path: Path, stub_factors):
     )
     assert meta["window_dates"] == ["2026-12-08"]
     assert set(window["trade_date"]) == {"2026-12-08"}
+    # Default daily_proxy: insufficient history stays NaN, never fabricated 0.
+    assert meta["vol_surge"]["basis"] == "missing"
+    assert meta["vol_surge"]["resolved"] == 0
+    assert pd.isna(window[module.VOL_SURGE_COLUMN]).all()
 
 
 def test_attach_vol_surge_writes_values_and_leaves_missing_nan(monkeypatch):
@@ -387,6 +391,7 @@ def test_build_window_backfills_as_of_vol_surge_only(tmp_path: Path, monkeypatch
         as_of="2026-12-09",
         history_days=5,
         bootstrap_panel=bootstrap_path,
+        vol_surge_mode="30m",
     )
 
     assert meta["vol_surge"]["basis"] == "observed_30m_1330"
@@ -394,6 +399,62 @@ def test_build_window_backfills_as_of_vol_surge_only(tmp_path: Path, monkeypatch
     assert fresh_row[module.VOL_SURGE_COLUMN] == pytest.approx(0.07)
     bootstrap_rows = window.loc[window["trade_date"] != "2026-12-09"]
     assert set(bootstrap_rows[module.VOL_SURGE_COLUMN]) == {0.9}
+
+
+def test_build_window_daily_proxy_uses_snapshot_history(tmp_path: Path):
+    fresh_dir = tmp_path / "fresh"
+    fresh_dir.mkdir()
+    module.write_snapshot(
+        _fresh_frame("2026-12-09", 9.0),
+        out_dir=fresh_dir,
+        as_of="2026-12-09",
+        source="efinance",
+        captured_at="2026-12-09T13:30:05",
+        force=True,
+    )
+    dates = [
+        day.strftime("%Y-%m-%d")
+        for day in pd.bdate_range(end="2026-12-08", periods=14)
+    ]
+    bootstrap = pd.DataFrame(
+        {
+            "code": ["000001"] * len(dates),
+            "trade_date": dates,
+            "prev_close": [10.0] * len(dates),
+            "close_1330": [10.0] * len(dates),
+            "morning_amount": [1e6] * len(dates),
+            "amount": [1e6] * len(dates),
+            "turnover_1330": [0.01] * len(dates),
+            "list_trading_days": [500.0] * len(dates),
+            "vol_surge_ret_15d": [0.9] * len(dates),
+        }
+    )
+    bootstrap_path = tmp_path / "bootstrap.parquet"
+    bootstrap.to_parquet(bootstrap_path, index=False)
+
+    window, meta = module.build_window(
+        out_dir=fresh_dir,
+        as_of="2026-12-09",
+        history_days=15,
+        bootstrap_panel=bootstrap_path,
+    )
+
+    assert meta["vol_surge_mode"] == "daily_proxy"
+    assert meta["vol_surge"]["basis"] == "daily_proxy_1330"
+    assert meta["vol_surge"]["resolved"] == 1
+    fresh_row = window.loc[window["trade_date"] == "2026-12-09"].iloc[0]
+    # Top-3 amount days: as_of down day (-5.26%) + 2 flat bootstrap days.
+    expected = (9.0 / 9.5 - 1.0) / 3.0
+    assert fresh_row[module.VOL_SURGE_COLUMN] == pytest.approx(expected, rel=1e-6)
+    bootstrap_rows = window.loc[window["trade_date"] != "2026-12-09"]
+    assert set(bootstrap_rows[module.VOL_SURGE_COLUMN]) == {0.9}
+
+
+def test_build_parser_defaults_vol_surge_mode_to_daily_proxy():
+    args = module.build_parser().parse_args([])
+    assert args.vol_surge_mode == "daily_proxy"
+    explicit = module.build_parser().parse_args(["--vol-surge-mode", "30m"])
+    assert explicit.vol_surge_mode == "30m"
 
 
 def test_build_supply_passes_no_flow_metrics(monkeypatch, tmp_path: Path):
@@ -431,8 +492,54 @@ def test_build_supply_passes_no_flow_metrics(monkeypatch, tmp_path: Path):
     )
 
     assert seen.get("flow_metrics") is None
+    assert seen.get("board_position") is None
     assert result["supply_path"] == tmp_path / "supply" / "x.json"
     assert not hasattr(module, "_flow_metrics")
+
+
+def test_build_supply_wires_board_position_ma60(monkeypatch, tmp_path: Path):
+    seen: dict = {}
+
+    class _Supply:
+        meta: dict = {}
+        stocks = [1]
+        sectors = [2]
+
+    class _StubSupply:
+        @staticmethod
+        def compute_board_position_ma60(panel, members, *, as_of, lookback_days=60):
+            seen["board_as_of"] = as_of
+            return {"880001": {"ma60_bias": 0.1, "ma60_bias_pct": 0.75}}
+
+        @staticmethod
+        def build_supply_for_date(panel, members, as_of, *, history_days, **kwargs):
+            seen["board_position"] = kwargs.get("board_position")
+            return _Supply()
+
+        @staticmethod
+        def load_board_members(path):
+            return {"880001": {"name": "甲板块", "codes": ["000001"], "type": "industry_t"}}
+
+        @staticmethod
+        def save_supply_snapshot(supply, supply_dir):
+            return Path(supply_dir) / "x.json"
+
+    monkeypatch.setattr(module, "_load_defensive_supply", lambda: _StubSupply)
+    result = module.build_supply(
+        window=pd.DataFrame(
+            {"trade_date": ["2026-12-09"], "code": ["000001"], "source": ["efinance"]}
+        ),
+        as_of="2026-12-09",
+        constituents=tmp_path / "constituents.json",
+        supply_dir=tmp_path / "supply",
+        history_days=60,
+    )
+
+    assert seen["board_as_of"] == "2026-12-09"
+    assert seen["board_position"] == {
+        "880001": {"ma60_bias": 0.1, "ma60_bias_pct": 0.75}
+    }
+    assert result["board_position"] == 1
 
 
 def test_intraday_30m_factors_loads_by_file_path():

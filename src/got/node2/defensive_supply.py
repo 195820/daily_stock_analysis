@@ -29,6 +29,8 @@ import pandas as pd
 __all__ = [
     "DefensiveSupply",
     "prepare_panel",
+    "compute_daily_vol_surge_proxy",
+    "compute_board_position_ma60",
     "build_stock_hygiene",
     "build_sector_supply_table",
     "build_macro_context_readonly",
@@ -517,6 +519,97 @@ def prepare_panel(panel: pd.DataFrame, *, history_days: int = 60) -> pd.DataFram
     return frame
 
 
+def compute_daily_vol_surge_proxy(
+    panel: pd.DataFrame,
+    as_of: str | _date,
+    *,
+    lookback_days: int = 15,
+    min_days: int = 10,
+    top_fraction: float = 0.2,
+) -> tuple[dict[str, float | None], dict[str, Any]]:
+    """用日线 + 13:30 快照代理 ``vol_surge_ret_15d``（方案 B，不依赖 30m 库）。
+
+    口径：只取 ``trade_date <= as_of`` 的最近 ``lookback_days`` 个交易日；
+    单日收益优先 ``close_1330 / prev_close - 1``（``close_1330`` 缺失回退
+    ``close``；``prev_close`` 缺失/非正时回退按日排序的收盘 ``pct_change``）；
+    成交额优先 ``amount``（行内缺失回退 ``morning_amount``）。每只股票要求
+    至少 ``min_days`` 个有效日，取成交额最高的
+    ``max(1, ceil(top_fraction * n))`` 日收益均值。历史不足返回 ``None``，
+    绝不伪造 0。
+    """
+    asof = _as_of_str(as_of)
+    meta: dict[str, Any] = {
+        "basis": "missing",
+        "method": "top20_amount_days_mean_return_15d",
+        "lookback_days": int(lookback_days),
+        "min_days": int(min_days),
+        "n_codes": 0,
+        "resolved": 0,
+        "coverage": 0.0,
+        "value_date": asof,
+    }
+    if panel is None or not isinstance(panel, pd.DataFrame) or panel.empty:
+        return {}, meta
+    if "trade_date" not in panel.columns or "code" not in panel.columns:
+        raise ValueError("panel 缺少 trade_date/code 列")
+
+    frame = panel.copy()
+    frame["trade_date"] = frame["trade_date"].astype(str).str.slice(0, 10)
+    frame["code"] = frame["code"].map(_norm_code)
+    frame = frame.loc[frame["trade_date"] <= asof]
+    if frame.empty or lookback_days <= 0:
+        return {}, meta
+    keep_dates = sorted(frame["trade_date"].unique())[-int(lookback_days):]
+    frame = frame.loc[frame["trade_date"].isin(keep_dates)].copy()
+    frame = (
+        frame.sort_values(["code", "trade_date"], kind="mergesort")
+        .drop_duplicates(["code", "trade_date"], keep="last")
+        .reset_index(drop=True)
+    )
+    codes = sorted(frame["code"].astype(str).unique())
+    values: dict[str, float | None] = {code: None for code in codes}
+    meta["n_codes"] = len(codes)
+    if not codes:
+        return values, meta
+
+    price = _numeric(frame, "close_1330")
+    price = price.where(price.notna(), _numeric(frame, "close"))
+    amount = _numeric(frame, "amount")
+    amount = amount.where(amount.notna(), _numeric(frame, "morning_amount"))
+    prev_close = _numeric(frame, "prev_close")
+    explicit_mask = prev_close > 0.0
+    with np.errstate(divide="ignore", invalid="ignore"):
+        explicit = price / prev_close.where(prev_close > 0.0) - 1.0
+        pct = price.groupby(frame["code"], sort=False).pct_change(fill_method=None)
+        ret = explicit.where(explicit_mask, pct)
+    frame = frame.assign(
+        _ret=pd.to_numeric(ret, errors="coerce"),
+        _amount=pd.to_numeric(amount, errors="coerce"),
+    )
+
+    resolved = 0
+    for code in codes:
+        sub = frame.loc[frame["code"] == code, ["trade_date", "_ret", "_amount"]]
+        ret_values = sub["_ret"].to_numpy(dtype="float64")
+        amt_values = sub["_amount"].to_numpy(dtype="float64")
+        finite = np.isfinite(ret_values) & np.isfinite(amt_values)
+        valid = sub.loc[finite]
+        if len(valid) < int(min_days) or valid["trade_date"].nunique() < int(min_days):
+            continue
+        top_k = max(1, int(math.ceil(float(top_fraction) * len(valid))))
+        top = valid.sort_values("_amount", ascending=False, kind="mergesort").head(top_k)
+        value = float(top["_ret"].mean())
+        if not math.isfinite(value):
+            continue
+        values[code] = value
+        resolved += 1
+    meta["resolved"] = resolved
+    meta["coverage"] = float(resolved / len(codes)) if codes else 0.0
+    if resolved > 0:
+        meta["basis"] = "daily_proxy_1330"
+    return values, meta
+
+
 # ---------------------------------------------------------------------------
 # 个股卫生快照
 # ---------------------------------------------------------------------------
@@ -560,6 +653,37 @@ def build_stock_hygiene(
         return pd.DataFrame(columns=list(_STOCK_KEYS) + list(_HYGIENE_EXTRA_KEYS))
     filled, basis = _fill_float_shares_from_xdxr(sliced, as_of=asof, xdxr_path=xdxr_path)
     frame = prepare_panel(filled)
+    # 方案 B：当日缺失的 vol_surge_ret_15d 用日线 + 13:30 快照代理补齐，
+    # 已显式提供的观测值保持不变。
+    if not frame.empty:
+        if "vol_surge_ret_15d" not in frame.columns:
+            frame["vol_surge_ret_15d"] = np.nan
+        asof_mask = frame["trade_date"] == asof
+        vol_surge_values = _numeric(frame, "vol_surge_ret_15d").to_numpy(dtype="float64")
+        missing_mask = asof_mask & pd.Series(
+            ~np.isfinite(vol_surge_values), index=frame.index
+        )
+        if bool(missing_mask.any()):
+            proxy_values, _proxy_meta = compute_daily_vol_surge_proxy(frame, asof)
+            if "neg_vol_surge_ret_15d" not in frame.columns:
+                frame["neg_vol_surge_ret_15d"] = np.nan
+            fill_codes = frame.loc[missing_mask, "code"].astype(str)
+            filled_values = pd.Series(
+                [proxy_values.get(code) for code in fill_codes],
+                index=frame.index[missing_mask],
+                dtype="float64",
+            )
+            frame.loc[missing_mask, "vol_surge_ret_15d"] = filled_values
+            neg_values = _numeric(frame, "neg_vol_surge_ret_15d").to_numpy(
+                dtype="float64"
+            )
+            neg_missing = missing_mask & pd.Series(
+                ~np.isfinite(neg_values), index=frame.index
+            )
+            if bool(neg_missing.any()):
+                frame.loc[neg_missing, "neg_vol_surge_ret_15d"] = -frame.loc[
+                    neg_missing, "vol_surge_ret_15d"
+                ]
     snapshot = frame.loc[frame["trade_date"] == asof].copy()
     if snapshot.empty:
         return pd.DataFrame(columns=list(_STOCK_KEYS) + list(_HYGIENE_EXTRA_KEYS))
@@ -730,6 +854,88 @@ def _normalise_board_members(
             "name": name,
             "type": board_type,
             "codes": codes,
+        }
+    return out
+
+
+def compute_board_position_ma60(
+    panel: pd.DataFrame,
+    board_members: Mapping[str, Any] | None,
+    *,
+    as_of: str | _date,
+    lookback_days: int = 60,
+) -> dict[str, dict[str, float]]:
+    """由日线/13:30 快照现算板块 MA60 位置（纯计算、不看未来）。
+
+    对每个板块的每个成分股取 ``trade_date <= as_of`` 最近 ``lookback_days``
+    个交易日，收盘优先 ``close``（缺失回退 ``close_1330``），至少 20 个有限
+    收盘价才计算 ``bias = close / mean - 1``；板块偏差取成分股中位数，再对
+    全部有效板块用 :func:`_midrank` 求截面分位 ``ma60_bias_pct`` (0..1)。
+    数据不足的板块直接省略。
+    """
+    asof = _as_of_str(as_of)
+    if panel is None or not isinstance(panel, pd.DataFrame) or panel.empty:
+        return {}
+    if "trade_date" not in panel.columns or "code" not in panel.columns:
+        raise ValueError("panel 缺少 trade_date/code 列")
+    frame = panel.copy()
+    frame["trade_date"] = frame["trade_date"].astype(str).str.slice(0, 10)
+    frame["code"] = frame["code"].map(_norm_code)
+    frame = frame.loc[frame["trade_date"] <= asof]
+    if frame.empty or lookback_days <= 0:
+        return {}
+    price = _numeric(frame, "close")
+    price = price.where(price.notna(), _numeric(frame, "close_1330"))
+    frame = (
+        frame.assign(_price=price)
+        .sort_values(["code", "trade_date"], kind="mergesort")
+        .drop_duplicates(["code", "trade_date"], keep="last")
+    )
+    members = _normalise_board_members(board_members)
+    if not members:
+        return {}
+    price_by_code = {
+        str(code): group for code, group in frame.groupby("code", sort=False)
+    }
+    board_bias: dict[str, float] = {}
+    for board_code in sorted(members):
+        member_codes = members[board_code]["codes"]
+        biases: list[float] = []
+        for member in member_codes:
+            history = price_by_code.get(member)
+            if history is None:
+                continue
+            tail = history["_price"].iloc[-int(lookback_days):]
+            closes = pd.to_numeric(tail, errors="coerce").to_numpy(dtype="float64")
+            closes = closes[np.isfinite(closes) & (closes > 0.0)]
+            if closes.size < 20:
+                continue
+            mean = float(closes.mean())
+            if not math.isfinite(mean) or mean <= 0.0:
+                continue
+            bias = float(closes[-1]) / mean - 1.0
+            if math.isfinite(bias):
+                biases.append(bias)
+        if not biases:
+            continue
+        median_bias = float(np.median(np.asarray(biases, dtype="float64")))
+        if math.isfinite(median_bias):
+            board_bias[board_code] = median_bias
+    if not board_bias:
+        return {}
+    series = pd.Series(board_bias, dtype="float64")
+    if len(series) == 1:
+        percentile = pd.Series(0.5, index=series.index, dtype="float64")
+    else:
+        percentile = _midrank(series)
+    out: dict[str, dict[str, float]] = {}
+    for board_code, bias in board_bias.items():
+        pct = _finite_float(percentile.get(board_code))
+        if pct is None:
+            continue
+        out[board_code] = {
+            "ma60_bias": float(bias),
+            "ma60_bias_pct": float(min(max(pct, 0.0), 1.0)),
         }
     return out
 
@@ -1084,24 +1290,21 @@ def build_sector_supply_table(
                 table[board_code]["tier"] = "dormant"
 
     for board_code, row in table.items():
-        zscore = row["zscore_20d"]
-        streak = row["streak_days"]
         risk = row["distribution_risk"]
         if risk is None:
             risk_text = "派发占比:NA(缺失)"
         else:
             risk_label = "警戒" if risk >= _DISTRIBUTION_ALERT else "安全"
             risk_text = f"派发占比:{risk:.0%}({risk_label})"
-        streak_text = "NA" if streak is None else str(int(streak))
-        z_text = "NA" if zscore is None else f"{zscore:+.1f}"
         key = board_code if board_code in position_lookup else row["name"]
         position = position_lookup.get(key) if isinstance(position_lookup, Mapping) else None
         position_text = _position_label(position)
+        # 双卡并列职责正交：技术/供给卡只保留状态/位置/健康股/派发，
+        # 资金状态与 Z-Score 归口 Node 3 资金卡（避免同屏矛盾）。
         row["semantic_card"] = (
             f"状态:{row['tier']} | 位置:MA60{position_text} | "
             f"健康股:{row['healthy_tradeable_count']}/{row['n_members']} | "
-            f"{risk_text} | "
-            f"资金:{streak_text}日连流(Z={z_text})"
+            f"{risk_text}"
         )
     return table
 
@@ -1360,6 +1563,15 @@ def build_defensive_supply(
     history = _trim_history(history, history_days, asof)
 
     hygiene = build_stock_hygiene(sliced, as_of=asof, xdxr_path=xdxr_path)
+    if board_position is None:
+        board_position = (
+            compute_board_position_ma60(prepared, members, as_of=asof)
+            if prepared is not None and not prepared.empty
+            else {}
+        )
+        board_position_source = "daily_ma60" if board_position else "missing"
+    else:
+        board_position_source = "caller"
     sector_table = build_sector_supply_table(
         hygiene,
         members,
@@ -1381,10 +1593,19 @@ def build_defensive_supply(
     for row in sector_table.values():
         tier_counts[row["tier"]] = tier_counts.get(row["tier"], 0) + 1
 
+    if not hygiene.empty and "neg_vol_surge_ret_15d" in hygiene.columns:
+        neg_values = pd.to_numeric(
+            hygiene["neg_vol_surge_ret_15d"], errors="coerce"
+        ).to_numpy(dtype="float64")
+        vol_surge_resolved = int(np.isfinite(neg_values).sum())
+    else:
+        vol_surge_resolved = 0
+
     meta = {
         "as_of": asof,
         "module": "defensive_supply",
         "version": "v5_defensive_stage1",
+        "status": "ok",
         "history_days": int(history_days),
         "n_stocks": len(stocks),
         "n_sectors": len(sector_table),
@@ -1397,6 +1618,11 @@ def build_defensive_supply(
             else "flow_metrics 已提供：缺席板块仍标记 capital_missing=True"
         ),
         "board_flow_history_source": history_source,
+        "board_position_source": board_position_source,
+        "vol_surge_basis": (
+            "daily_proxy_1330" if vol_surge_resolved > 0 else "missing"
+        ),
+        "vol_surge_resolved": vol_surge_resolved,
     }
     if prepared is not None and not prepared.empty and "trade_date" in prepared:
         meta["panel_rows"] = int(len(prepared))
@@ -1416,6 +1642,7 @@ def build_supply_for_date(
     *,
     history_days: int = 120,
     flow_metrics: Any = None,
+    board_position: Any = None,
     xdxr_path: str | Path | None = None,
 ) -> DefensiveSupply:
     """按指定日期切片回看并总装（防未来函数入口）。"""
@@ -1428,6 +1655,7 @@ def build_supply_for_date(
         as_of=asof,
         history_days=history_days,
         flow_metrics=flow_metrics,
+        board_position=board_position,
         xdxr_path=xdxr_path,
     )
 
