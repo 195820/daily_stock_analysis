@@ -36,6 +36,9 @@ Usage
     # smoke check without writing
     python scripts/collect_intraday_1330_snapshot.py --dry-run
 
+    # explicit late capture / backfill after 13:35 (marks meta late_capture=true)
+    python scripts/collect_intraday_1330_snapshot.py --date YYYY-MM-DD --allow-late-capture --build-supply --run-got --verify-flow
+
 Discipline: no `.env` reads, no LLM in this script, no production DB writes.
 """
 
@@ -49,9 +52,11 @@ import shlex
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
+from urllib.parse import urlsplit, urlunsplit
 
 import pandas as pd
 
@@ -305,17 +310,81 @@ def normalize_spot_frame(
 # ---------------------------------------------------------------------------
 
 
+def _force_https_eastmoney_url(url: str) -> str:
+    """Force Eastmoney URLs onto HTTPS and canonicalize push2 edge hosts.
+
+    ECS outbound HTTP/80 to push2.eastmoney.com intermittently resets while
+    HTTPS works. efinance hardcodes http://push2.eastmoney.com/api/qt/clist/get,
+    so normalize requests issued inside both third-party fetchers.
+    """
+    raw = str(url)
+    parts = urlsplit(raw)
+    host = (parts.hostname or "").lower()
+    if host != "eastmoney.com" and not host.endswith(".eastmoney.com"):
+        return raw
+    if host == "push2.eastmoney.com" or host.endswith(".push2.eastmoney.com"):
+        netloc = "push2.eastmoney.com"
+    else:
+        netloc = host
+    if parts.port and parts.port not in (80, 443):
+        netloc = f"{netloc}:{parts.port}"
+    return urlunsplit(("https", netloc, parts.path, parts.query, parts.fragment))
+
+
+@contextmanager
+def _efinance_https_session():
+    from efinance.common import getter as ef_getter
+
+    original = ef_getter.session
+
+    class _HttpsProxy:
+        def __init__(self, session):
+            self._session = session
+
+        def get(self, url, *args, **kwargs):
+            return self._session.get(
+                _force_https_eastmoney_url(url), *args, **kwargs
+            )
+
+        def __getattr__(self, name):
+            return getattr(self._session, name)
+
+    ef_getter.session = _HttpsProxy(original)
+    try:
+        yield
+    finally:
+        ef_getter.session = original
+
+
+@contextmanager
+def _akshare_https_requests():
+    from akshare.utils import func as ak_func
+
+    original = ak_func.request_with_retry
+
+    def _request_with_retry(url, *args, **kwargs):
+        return original(_force_https_eastmoney_url(url), *args, **kwargs)
+
+    ak_func.request_with_retry = _request_with_retry
+    try:
+        yield
+    finally:
+        ak_func.request_with_retry = original
+
+
 def _fetch_efinance() -> tuple[pd.DataFrame, str]:
     import efinance as ef
 
-    frame = ef.stock.get_realtime_quotes()
+    with _efinance_https_session():
+        frame = ef.stock.get_realtime_quotes()
     return frame, "efinance.stock.get_realtime_quotes"
 
 
 def _fetch_akshare() -> tuple[pd.DataFrame, str]:
     import akshare as ak
 
-    frame = ak.stock_zh_a_spot_em()
+    with _akshare_https_requests():
+        frame = ak.stock_zh_a_spot_em()
     return frame, "akshare.stock_zh_a_spot_em"
 
 
@@ -872,6 +941,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--force", action="store_true", help="overwrite today's snapshot")
     parser.add_argument("--dry-run", action="store_true", help="fetch and normalize, do not write")
     parser.add_argument("--allow-after-close", action="store_true", help="bypass clock guard (smoke only)")
+    parser.add_argument(
+        "--allow-late-capture",
+        action="store_true",
+        help="explicit backfill after 13:35: bypass clock guard and record late_capture metadata",
+    )
     parser.add_argument("--max-delay-minutes", type=int, default=MAX_DELAY_MINUTES)
     parser.add_argument("--skip-fetch", action="store_true", help="use an existing snapshot")
     parser.add_argument("--build-supply", action="store_true", help="build data/defensive_supply/<date>.json")
@@ -907,12 +981,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     captured_at = datetime.now().isoformat(timespec="seconds")
 
     if not args.skip_fetch:
-        if not args.allow_after_close and not _clock_check(
-            datetime.now(), args.max_delay_minutes
+        if (
+            not args.allow_late_capture
+            and not args.allow_after_close
+            and not _clock_check(datetime.now(), args.max_delay_minutes)
         ):
             raise SystemExit(
                 "outside 13:30 capture window; schedule at 13:30 or pass "
-                "--allow-after-close for a smoke run"
+                "--allow-late-capture for an explicit backfill "
+                "(or --allow-after-close with --dry-run for smoke only)"
             )
         if args.allow_after_close and not args.dry_run:
             raise SystemExit(
@@ -945,6 +1022,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.dry_run:
             print(frame.head(3).to_string())
             return 0
+        extra_meta = vol_surge_meta_payload(vol_surge_meta)
+        if args.allow_late_capture:
+            extra_meta["late_capture"] = True
         parquet_path, meta_path = write_snapshot(
             frame,
             out_dir=args.out_dir,
@@ -952,7 +1032,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             source=source,
             captured_at=captured_at,
             force=args.force,
-            extra_meta=vol_surge_meta_payload(vol_surge_meta),
+            extra_meta=extra_meta,
         )
         print(f"[1330] wrote {parquet_path} / {meta_path}")
     elif args.dry_run:

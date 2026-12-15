@@ -40,7 +40,7 @@ ntfy 长连接期间掉线**不补发**：进程停掉的图片不会重投，�
 同步以本地 git 为准，用 `git diff` 文件清单经 Workbench 传输。
 
 - 脚本：`scripts/sync_server.py` —— `workbench upload` 逐文件（OSS 中转）→ 远端 `md5sum` 与本地逐文件比对 → `chown dsa:dsa` + 清受影响 `__pycache__` + 远端 `py_compile`
-- 清单：`git diff --name-status <base>..HEAD`，只同步运行时文件（`main.py`、`src/**/*.py`、`data_provider/**/*.py`）；删除项同步为远端 `rm`
+- 清单：`git diff --name-status <base>..HEAD`，同步运行时文件（`main.py`、`src/**/*.py`、`data_provider/**/*.py`）及 systemd 直接调用的 `scripts/collect_intraday_1330_snapshot.py`、`scripts/archive_pit_tdx_snapshot.py`；删除项同步为远端 `rm`
 - 基准：`.git/dsa_sync_state.json`（上次**成功**同步的 commit；失败不推进，下次提交自动重试，重复上传幂等）
 - 日志：`.git/dsa_sync.log`
 - hook：`.git/hooks/post-commit` **不入库**，每台克隆机需装一次（`chmod +x` 可选，Git for Windows 不查位）：
@@ -58,7 +58,7 @@ PY=".venv/Scripts/python.exe"
 
 - 首次/换机：确认服务器已与 HEAD 一致后执行 `python scripts/sync_server.py --init` 钉基准；日常 `--check` 只预览清单。
 - 环境变量：`DSA_ECS_INSTANCE_ID`（缺省 `i-uf6bi5wzzb9lqh27mkgf`）、`DSA_ECS_CODE_DIR`（缺省 `/opt/dsa/code`）、`DSA_ECS_PYTHON`（缺省 `/opt/dsa/venv/bin/python`）。
-- 边界：只同步 Python 运行时；`deploy/`、`tests/`、docs、`scripts/`、配置文件不进服务器，`.env` 从不覆盖。
+- 边界：同步运行时 Python 与上述两个 systemd 入口脚本；`deploy/`、`tests/`、docs、其他 `scripts/`、配置文件不进服务器，`.env` 从不覆盖。
 
 
 ## 必须做的一步：data 软链
@@ -135,10 +135,10 @@ cd /opt/dsa/code && sudo -u dsa /opt/dsa/venv/bin/python \
 `--run-got` 默认关闭，且要求当日 fresh 快照；每日定时走上面的 13:30 service 两步链，
 不要再启用旧 `dsa-got.timer`，避免重复归档/通知。
 
-> **已知网络风险（2026-12-15）**：collector 的 `efinance` / `akshare(EM)` 两个源都走
-> `push2.eastmoney.com`。ECS 出网对该域间歇性 RST（12-11 成功、12-14 双源失败、12-15 实测 curl 000），
-> 失败时 `&&` 会跳过当日 GOT。`qt.gtimg.cn` 与 `ak.stock_zh_a_spot()`（新浪）在 ECS 可用，
-> 后续若频繁失败需给 collector 增加非东财 fallback（需评估换手率/流通市值列完整性）。
+> **东财 HTTPS 加固（2026-12-15）**：ECS 对 `push2.eastmoney.com` 的 HTTP/80 连接间歇性 RST，而 HTTPS 可用；
+> collector 的 `efinance` / `akshare(EM)` 取数已强制改写为 HTTPS 并将 `*.push2.eastmoney.com` 归一到
+> `push2.eastmoney.com`，保留原有双源顺序与重试。仍失败时 `&&` 会跳过当日 GOT（避免陈旧 supply）。
+> 手工补跑/事后回填需显式传 `--allow-late-capture`（写入 `late_capture=true` 元数据，不关闭时钟保护）。
 
 ## 定时任务：dsa-news-collect.timer（新闻快照，零 LLM）
 

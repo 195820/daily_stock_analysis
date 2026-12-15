@@ -7,7 +7,9 @@
 机制：
 - 基准 = 上次成功同步的 commit（``.git/dsa_sync_state.json``）
 - 清单 = ``git diff --name-status <base>..HEAD``，仅保留运行时文件
-  （``main.py`` / ``src/**/*.py`` / ``data_provider/**/*.py``）；删除同步为远端 rm
+  （``main.py`` / ``src/**/*.py`` / ``data_provider/**/*.py`` +
+  systemd 单元直接调用的 ``scripts/collect_intraday_1330_snapshot.py`` /
+  ``scripts/archive_pit_tdx_snapshot.py``）；删除同步为远端 rm
 - 传输 = ``workbench upload``（OSS 中转，``--force`` 覆盖），逐文件
 - 校验 = 远端 ``md5sum`` 与本地 md5 逐文件比对，任一不符即中止且不推进基准
 - 收尾 = ``chown dsa:dsa`` + 清受影响 ``__pycache__`` + 远端 ``py_compile``
@@ -35,6 +37,10 @@ REMOTE_ROOT = os.getenv("DSA_ECS_CODE_DIR", "/opt/dsa/code")
 REMOTE_PY = os.getenv("DSA_ECS_PYTHON", "/opt/dsa/venv/bin/python")
 RUNTIME_DIRS = ("src/", "data_provider/")
 RUNTIME_FILES = {"main.py"}
+RUNTIME_SCRIPTS = {
+    "scripts/collect_intraday_1330_snapshot.py",
+    "scripts/archive_pit_tdx_snapshot.py",
+}
 
 
 def _run(cmd: list[str], timeout: int = 300) -> subprocess.CompletedProcess:
@@ -67,7 +73,11 @@ def save_base(commit: str) -> None:
 
 
 def is_runtime(path: str) -> bool:
-    return path in RUNTIME_FILES or (path.endswith(".py") and path.startswith(RUNTIME_DIRS))
+    return (
+        path in RUNTIME_FILES
+        or path in RUNTIME_SCRIPTS
+        or (path.endswith(".py") and path.startswith(RUNTIME_DIRS))
+    )
 
 
 def changed(base: str, head: str) -> tuple[list[str], list[str]]:

@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### 本地工作（GOT 及仓库自维护，非上游发布内容）
 
+- [fix] **13:30 collector 东财取数强制 HTTPS + 显式迟到回填（2026-12-15）**：`efinance` 固定使用 `http://push2.eastmoney.com`，ECS 出网 HTTP/80 间歇性 RST；collector 现对 `efinance`/`akshare` 请求统一强制 HTTPS 并归一 `*.push2.eastmoney.com` 到 `push2.eastmoney.com`，保留双源顺序与重试。新增 `--allow-late-capture` 显式回填开关（仅绕过 13:30–13:35 时钟保护并写入 `late_capture=true`）；`sync_server.py` 纳入两个 systemd 直接调用的 `scripts/` 入口。
+
 - [chore] **仓库与文档瘦身（2026-12-15）**：清理已退役/孤立的 GOT 研究模块与脚本（Node 6 fusion/recall、family_cluster、theme 研究模块、phase_model、backtest_data/portfolio_sim/tradability、v6 features/nav、v7 data/features/industry、v7_5 整包及关联测试脚本）、移除 `src/notification_capabilities.py`；归档只保留基础索引（`docs/got/archive/README.md`、`docs/archive/plans/README.md`），更新 `CLAUDE.md`、`docs/AGENTS.md`、`docs/got/{architecture,README,backlog,verification,RESEARCH_REDLINES_AND_ASSETS}.md`、`docs/INDEX.md` 为当前 Node 1–7 架构；历史失效架构与过程稿正文不再在现行文档披露。
 
 > 2026-12-15 前本地 GOT 历史变更条目已清理，不再披露；历史见 git 记录。

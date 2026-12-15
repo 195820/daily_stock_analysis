@@ -87,6 +87,47 @@ def test_normalize_spot_frame_units_and_a_share_filter():
     assert bool(halted["eligible"]) is False
 
 
+def test_force_https_eastmoney_url_rewrites_scheme_and_push2_edge():
+    assert (
+        module._force_https_eastmoney_url(
+            "http://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=200"
+        )
+        == "https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=200"
+    )
+    assert (
+        module._force_https_eastmoney_url(
+            "https://82.push2.eastmoney.com/api/qt/clist/get?pn=1"
+        )
+        == "https://push2.eastmoney.com/api/qt/clist/get?pn=1"
+    )
+    # Non-Eastmoney URLs are untouched.
+    assert (
+        module._force_https_eastmoney_url("http://example.com/api")
+        == "http://example.com/api"
+    )
+
+
+def test_allow_late_capture_bypasses_clock_guard(monkeypatch):
+    monkeypatch.setattr(module, "_clock_check", lambda *a, **k: False)
+    monkeypatch.setattr(
+        module, "fetch_spot", lambda *a, **k: (_ef_frame(), "efinance")
+    )
+    _stub_factors(monkeypatch)
+    assert (
+        module.main(
+            [
+                "--date",
+                "2026-12-15",
+                "--allow-late-capture",
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    with pytest.raises(SystemExit, match="outside 13:30 capture window"):
+        module.main(["--date", "2026-12-15", "--dry-run"])
+
+
 def test_normalize_akshare_without_market_type_keeps_rows():
     frame = pd.DataFrame(
         {
