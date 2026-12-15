@@ -1,5 +1,5 @@
 [Unit]
-Description=DSA fresh 13:30 full-market snapshot and 75-day supply
+Description=DSA 13:30 fresh snapshot + supply + full GOT (Phase 1 + Phase 2)
 After=network-online.target
 Wants=network-online.target
 
@@ -9,7 +9,10 @@ User=dsa
 Group=dsa
 WorkingDirectory=/opt/dsa/code
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/opt/dsa/venv/bin/python scripts/collect_intraday_1330_snapshot.py --build-supply
+# Two sequential processes (collector exits before GOT starts) so peak memory is
+# max(collector ~810M, GOT ~940M) instead of the sum. && skips GOT if the fresh
+# 13:30 snapshot/supply fails — stale supply must never back a daily GOT run.
+ExecStart=/bin/bash -c '/opt/dsa/venv/bin/python scripts/collect_intraday_1330_snapshot.py --build-supply && /opt/dsa/venv/bin/python main.py --got'
 SyslogIdentifier=dsa-intraday-1330
-TimeoutStartSec=1800
-MemoryMax=1200M
+TimeoutStartSec=3600
+MemoryMax=1400M

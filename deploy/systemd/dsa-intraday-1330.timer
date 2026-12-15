@@ -1,9 +1,9 @@
 [Unit]
-Description=DSA fresh 13:30 snapshot timer (weekdays 13:30 CST)
+Description=DSA 13:30 daily pipeline timer (snapshot + supply + GOT, weekdays 13:30 CST)
 
 [Timer]
-# Capture exactly at the 13:30 bar boundary. No Persistent: a missed 13:30
-# snapshot must not be backfilled with a later/after-close spot table.
+# Capture exactly at the 13:30 bar boundary; the service then runs supply + GOT.
+# No Persistent: a missed 13:30 snapshot must not be backfilled with a later/after-close spot table.
 OnCalendar=Mon..Fri 13:30
 AccuracySec=1s
 Unit=dsa-intraday-1330.service

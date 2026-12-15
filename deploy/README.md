@@ -16,9 +16,9 @@
 
 | 能力 | 状态 |
 |---|---|
-| 每工作日 13:20 跑完整 GOT（Phase 1+2）+ 写归档 | ✅ 已生效（`dsa-got.timer`，NEXT 见 `systemctl list-timers`） |
+| 每工作日 13:30 跑 fresh 快照 + supply + 完整 GOT（Phase 1+2）+ 写归档 | ✅ 已生效（2026-12-15 起 `dsa-intraday-1330.timer` → `dsa-intraday-1330.service` 两步链；旧 `dsa-got.timer`(13:20) 已 disabled） |
 | GOT 之外的新闻快照采集（每小时 5 个滚动新闻线，补读晚间/周末/当日已滚出条目） | ✅ 已上线（2026-10-27 14:01 起 `dsa-news-collect.timer` enabled，首跑 14:10 成功） |
-| GOT 报告推送到 IM | ✅ 已生效（ntfy 单通道）：13:20 跑完自动推送。2026-10-27 实测 journal `已配置 1 个通知渠道：ntfy` → `ntfy 消息发送成功`。正文 = 摘要块 + 当日 `reasoning.md` 全文（>3800 B 由 `NtfySender` 自动改「摘要 + 附件」，公共 ntfy.sh 附件 3 h 过期）。**2026-10-27 已同步 `main.py`/`notify_payload.py`/`ntfy_sender.py`/`archive.py` 到 ECS（md5 一致），次日 13:20 起按新正文推送** |
+| GOT 报告推送到 IM | ✅ 已生效（ntfy 单通道）：GOT 跑完自动推送（2026-12-15 起随 13:30 链）。2026-10-27 实测 journal `已配置 1 个通知渠道：ntfy` → `ntfy 消息发送成功`。正文 = 摘要块 + 当日 `reasoning.md` 全文（>3800 B 由 `NtfySender` 自动改「摘要 + 附件」，公共 ntfy.sh 附件 3 h 过期）。**2026-10-27 已同步 `main.py`/`notify_payload.py`/`ntfy_sender.py`/`archive.py` 到 ECS（md5 一致），次日 13:20 起按新正文推送** |
 | 消息里发持仓截图自动更新持仓 | ✅ 已接（ntfy 双向）：发图 → OCR/版面解析 → 调仓预览 → `/portfolio confirm` 落库。2026-10-28 实测两只持仓（天奇 2000/润建 700）一次确认写入；`dsa-bot` 常驻 |
 | 手动给一张截图得到识别结果 | ✅ 可用（`ingest_path`，默认只预览不改库） |
 
@@ -73,18 +73,19 @@ ln -s /opt/dsa/data /opt/dsa/code/data
 
 数据库走绝对路径，见 `.env` 的 `DATABASE_PATH`。
 
-## 定时任务：dsa-got.timer
+## 定时任务：dsa-got.timer（已废弃，2026-12-15）
+
+> **DEPRECATED**：ECS 已于 2026-12-15 `systemctl disable --now dsa-got.timer`。
+> 每日 13:30 由 `dsa-intraday-1330.service` 依次跑 fresh snapshot + supply + `main.py --got`。
+> 不要再启用本 timer，否则与 13:30 链重复归档/推送。`dsa-got.service` 保留作手动单跑入口。
 
 | 文件 | 作用 |
 |---|---|
-| `deploy/systemd/dsa-got.service` | `Type=oneshot`，`ExecStart=/opt/dsa/venv/bin/python main.py --got`，`TimeoutStartSec=3600`，`MemoryMax=1000M`（为将来 `dsa-bot` 常驻的 ~330 MB 预留） |
-| `deploy/systemd/dsa-got.timer` | `OnCalendar=Mon..Fri 13:20`（盘中快照，`bar_complete=false`），**不设 `Persistent`**（错过就跳过，避免开机补跑在任意时点用不完整 bar 出决策） |
+| `deploy/systemd/dsa-got.service` | `Type=oneshot`，`ExecStart=/opt/dsa/venv/bin/python main.py --got`，`TimeoutStartSec=3600`，`MemoryMax=1000M`（手动单跑用；定时链见 13:30 服务） |
+| `deploy/systemd/dsa-got.timer` | `OnCalendar=Mon..Fri 13:20`，**已废弃/不要启用** |
 
 ```bash
-install -m 644 deploy/systemd/dsa-got.service deploy/systemd/dsa-got.timer /etc/systemd/system/
-systemctl daemon-reload && systemctl enable --now dsa-got.timer
-systemctl list-timers dsa-got.timer          # 期望 NEXT = 下个工作日 13:20
-systemctl start dsa-got.service              # 立即跑一次（非交易日会正常跳过）
+systemctl list-timers dsa-got.timer          # 期望：无 NEXT（disabled）
 journalctl -u dsa-got.service -n 30 --no-pager
 ```
 
@@ -95,16 +96,17 @@ journalctl -u dsa-got.service -n 30 --no-pager
 - 15:30 前手动跑也能跑，只是归档标 `bar_complete=false`，被 P6 兑现追踪当盘中快照分组；要干净归档就收盘后跑。
 - 旧方案的 `main.py --schedule` 跑的是「选股 + 常规分析」链，**不含 GOT**，与本次目标不符，已下线。
 
-## 定时任务：Stage 3 fresh data（2026-12-07 上线）
+## 定时任务：Stage 3 fresh data + 13:30 GOT 链（2026-12-07 上线，2026-12-15 合并 GOT）
 
-Stage 3 不新增每日 `main.py --got` 定时；现有 `dsa-got.timer`（工作日 13:20）保持不动，避免重复归档/通知。
-新增两个纯数据 timer：
+2026-12-15 起每日 13:30 一条链：13:15 PIT → 13:30 fresh 快照 + supply → 同一 service 内
+`&&` 接 `main.py --got`（collector 先退出再起 GOT，峰值内存取两者较大值而非相加；
+collector 失败则 GOT 不跑，避免陈旧 supply 兜底）。旧 `dsa-got.timer`(13:20) 已 disable。
 
 | 文件 | 作用 |
 |---|---|
 | `deploy/systemd/dsa-pit-tdx.service` | `Type=oneshot`，`ExecStart=/opt/dsa/venv/bin/python scripts/archive_pit_tdx_snapshot.py --refresh`；按日归档 `block_gn.dat` 等 10 个 TDX 原始文件 + 派生成分表 |
 | `deploy/systemd/dsa-pit-tdx.timer` | `OnCalendar=Mon..Fri 13:15`，`AccuracySec=1s`，**不设 Persistent**（错过不补 stale 快照） |
-| `deploy/systemd/dsa-intraday-1330.service` | `Type=oneshot`，`ExecStart=/opt/dsa/venv/bin/python scripts/collect_intraday_1330_snapshot.py --build-supply`；写 fresh 13:30 快照 + 75 日 supply |
+| `deploy/systemd/dsa-intraday-1330.service` | `Type=oneshot`，两步链：`scripts/collect_intraday_1330_snapshot.py --build-supply && /opt/dsa/venv/bin/python main.py --got`；写 fresh 13:30 快照 + 75 日 supply，随后跑完整 GOT（Phase 1+2）；`TimeoutStartSec=3600`、`MemoryMax=1400M` |
 | `deploy/systemd/dsa-intraday-1330.timer` | `OnCalendar=Mon..Fri 13:30`，`AccuracySec=1s`，**不设 Persistent**（收盘后不得补 13:30 样本） |
 
 ```bash
@@ -122,20 +124,26 @@ systemctl list-timers dsa-pit-tdx.timer dsa-intraday-1330.timer
 - 服务器 venv 需 `pyarrow`（2026-12-07 已装 26.0.1）；
 - 当日 PIT 成分由 13:15 timer 生成；13:30 collector 默认只读 `data/pit/tdx/YYYY-MM-DD/tdx_board_constituents.json`，不回退静态表。
 
-首日 GOT 影子联调仍是**手工一次性**：
+手工补跑/联调（当日 fresh 快照已存在时）：
 
 ```bash
 cd /opt/dsa/code && sudo -u dsa /opt/dsa/venv/bin/python \
   scripts/collect_intraday_1330_snapshot.py --skip-fetch --build-supply \
-  --run-got --semantic-verify --verify-flow
+  --run-got --verify-flow
 ```
 
-`--run-got` 默认关闭，且要求当日 fresh 快照；不要把它加进每日 timer，避免与 13:20 生产 GOT 重复归档/通知。
+`--run-got` 默认关闭，且要求当日 fresh 快照；每日定时走上面的 13:30 service 两步链，
+不要再启用旧 `dsa-got.timer`，避免重复归档/通知。
+
+> **已知网络风险（2026-12-15）**：collector 的 `efinance` / `akshare(EM)` 两个源都走
+> `push2.eastmoney.com`。ECS 出网对该域间歇性 RST（12-11 成功、12-14 双源失败、12-15 实测 curl 000），
+> 失败时 `&&` 会跳过当日 GOT。`qt.gtimg.cn` 与 `ak.stock_zh_a_spot()`（新浪）在 ECS 可用，
+> 后续若频繁失败需给 collector 增加非东财 fallback（需评估换手率/流通市值列完整性）。
 
 ## 定时任务：dsa-news-collect.timer（新闻快照，零 LLM）
 
 Node 4 的滚动源保留窗口只有数小时（**CLS 电报 1–3h**、华尔街见闻/东财/NewsNow 数小时、新浪 21h 归档）。
-只在 13:20 GOT 时刻采集会整段丢掉：**13:20→次日 09:30（20h）** 与 **周日 21:00→周一 09:30（12.5h）**
+只在 13:30 GOT 时刻采集会整段丢掉：**13:30→次日 09:30（20h）** 与 **周日 21:00→周一 09:30（12.5h）**
 之间的晚间政策/外盘条目——新浪没转载的就永久丢失。
 该 timer **每小时整点后 10 分采一批（24/7）**，落 `node4_raw_news`（**零 LLM、不改任何决策产物、不写 `got_daily/`**），
 GOT 运行时由 `NewsAnalysisNode._load_unabsorbed_titles` 补读（前缀 `[今日早前]`/`[昨日]`/`[N日前]`，只标注自然日龄、不做数值衰减）。
@@ -157,9 +165,9 @@ journalctl -t dsa-news-collect -n 20 --no-pager
 - **间隔由实测源窗口决定**（2026-10-27 13:35 盘中实测）：CLS 单次只返回约 20 条 ≈ **35–40 分钟**（深度不可加深——请求 200 条只得 21 条唯一，分页在返回重复）、东财 30 条 ≈ **80 分钟**、华尔街见闻 30 条 ≈ **2.5 h**、新浪 159 条 ≈ **4.2 h**。因此 ≤1 h 能保住后三条线与新浪，CLS 峰值仍会漏约 20 分钟/小时；**2 h 会让 CLS/东财盘中成段丢**。每批约 17 个 HTTP（新浪 1 + CLS 1 + 见闻 1 + 东财 1 + NewsNow 8 等），24 批/日 ≈ 400 请求，约 0.3 请求/分钟。
 - **只采 5 个滚动新闻线**（新浪/CLS/华尔街见闻/东财/NewsNow），跳过 NGA 论坛、同花顺热榜与 Intelligence 热榜
   （`news_collector.SNAPSHOT_SKIP_SOURCES`）：后三者不是按小时失效的时效源，每小时抓论坛/热榜只会招反爬；
-  它们仍由每日 13:20 GOT 全量采集。单批实测 ~30 s。
+  它们仍由每日 13:30 GOT 全量采集。单批实测 ~30 s。
 - 采集进程**不做交易日 gate**：节假日落在工作日时照常采集（假日新闻对下一交易日有效）。
-- 与 13:20 GOT 错开 10 分钟；SQLite 已开 WAL + busy_timeout（`src/storage.py`），无写冲突。
+- 与 13:30 GOT 错开 20 分钟（:10 批早于 GOT 起跑）；SQLite 已开 WAL + busy_timeout（`src/storage.py`），无写冲突。
 - 同日重复采集只刷新 `last_seen_date`，`appearance_count` 仅跨日 +1——多批次快照不会给发酵计数灌水
   （`appearance_count_run_based` 是影子字段，会随批次数增长，属预期）。
 - 补读窗口缺省 3 自然日（`GOT_NEWS_CARRY_DAYS`），4 天以上连休调到 5；补读池上限 `GOT_NEWS_CARRY_MAX`（缺省 1500），
@@ -201,7 +209,7 @@ print('send ok =', get_notification_service().send(content='DSA 推送自测', s
 ```
 
 GOT 自身推送在 `main.py:1598-1635`：`GOT_NOTIFY_ENABLED`（缺省 1）且 Phase 2 `status != failed` 时发送，
-`dedup_key=got_daily_<日期>`。**去重是进程内的**（`src/notification_noise.py` 的 `_dedup_expires_at` 是模块级字典，注释写明 process-local），而每次 `main.py --got` 都是新进程 —— 所以「当天手动跑一次 + 13:20 timer 再跑一次」会收到**两条**推送；要只收一条就别在定时之外重跑。
+`dedup_key=got_daily_<日期>`。**去重是进程内的**（`src/notification_noise.py` 的 `_dedup_expires_at` 是模块级字典，注释写明 process-local），而每次 `main.py --got` 都是新进程 —— 所以「当天手动跑一次 + 13:30 timer 再跑一次」会收到**两条**推送；要只收一条就别在定时之外重跑。
 
 ## 持仓截图 OCR（已可用，2026-10-24 实测）
 
@@ -230,7 +238,7 @@ print(res.ok, len(res.holdings)); print(res.summary)
 DATABASE_PATH=/opt/dsa/data/stock_analysis.db
 LOG_DIR=/opt/dsa/logs
 SCHEDULE_ENABLED=true
-SCHEDULE_TIME=18:00   # 仅遗留 `--schedule` 路径使用；`dsa-schedule` 已下线，GOT 由 dsa-got.timer(13:20) 驱动
+SCHEDULE_TIME=18:00   # 仅遗留 `--schedule` 路径使用；`dsa-schedule` 已下线，GOT 由 dsa-intraday-1330.timer(13:30) 驱动
 SCHEDULE_RUN_IMMEDIATELY=false
 GOT_NOTIFY_ENABLED=1                      # GOT Phase 2 推送开关（缺省即 1）
 LITELLM_LOCAL_MODEL_COST_MAP=True         # GitHub 不可达，跳过 litellm 远程价格表重试（3 次 × ~2s）
