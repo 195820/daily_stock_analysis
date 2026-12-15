@@ -1,11 +1,13 @@
-# 非 GOT 已完结计划归档
+# 非 GOT 归档索引
 
-> 2026-09-17 文档结构重排建立本目录，收纳旧项目（非 GOT）线上**已实施或已终结**的计划/设计文档（原 `docs/custom/` 非 GOT 部分 + 原 `docs/CLAUDE.md` 正文历史）。GOT 线历史归档在 [`../../got/archive/`](../../got/archive/README.md)。
-> 本目录**不再更新**；现行文档入口见 [`docs/INDEX.md`](../../INDEX.md)。
+> 2026-12-15 清理：已实施或过期的非 GOT 计划/设计正文已移除，本目录只保留基础索引。
+> 当前文档入口：[`../../INDEX.md`](../../INDEX.md)。
 
-| 文档 | 性质 | 状态 |
+| 历史类别 | 原内容 | 处置 |
 | --- | --- | --- |
-| [`screener_design.md`](screener_design.md) | 个性化选股系统详细设计（NGA 舆情 → 板块形态 → 策略选股 → AI 挑选 → 推送） | ✅ 已实施（服务均在 `src/services/`） |
-| [`plan_portfolio_integration.md`](plan_portfolio_integration.md) | 持仓服务整合到选股流程 | ✅ 已实施（`_enrich_portfolio_context`，开关 `SCREENER_PORTFOLIO_ENABLED`） |
-| [`cloud_deployment_plan.md`](cloud_deployment_plan.md) | DSA 上云部署计划（阿里云轻量 2 核 2G） | ⚠️ 挂起待确认（2026-09-14 盘点里程碑全部未执行） |
-| [`screener_phase_devlog.md`](screener_phase_devlog.md) | 选股系统 Phase 1–5 实施记录（原 `docs/CLAUDE.md` 正文，含当时的 conda 环境与东财反爬配置） | 📜 历史记录（2026-06，开发规则以 `docs/AGENTS.md` 为唯一权威） |
+| 选股系统设计 | 个性化选股系统详细设计 | 已实施，正文移除（现行实现见 `src/services/stock_screener.py`） |
+| 持仓服务整合 | 选股流程整合持仓服务 | 已实施，正文移除 |
+| 云部署计划 | 早期上云部署计划 | 挂起/过期，正文移除 |
+| 选股系统 Phase 1–5 记录 | 旧开发日志 | 历史记录，正文移除 |
+
+> 归档正文可按需从 git 历史恢复；现行文档见 [`../../INDEX.md`](../../INDEX.md)。

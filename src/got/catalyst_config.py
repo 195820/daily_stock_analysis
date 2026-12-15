@@ -227,24 +227,10 @@ CATALYST_WINDOW_DAYS = 14           # 前瞻窗口（日历日，约 10 交易�
 CATALYST_DRIFT_TAIL_TRADE_DAYS = 3  # 缺陷②：drift 型（个股/全球传导类）到期尾巴
                                      # 压到 3 交易日（以首次入库日为锚），旧传导不再霸屏
 CATALYST_CONFIDENCE_GATE = 0.7      # TODO: 待校准 (当前样本量: 0) — 低于此值不入评分（只进日历展示标"参考"）
-# 2026-10-22 架构修正（docs/got/verification.md「2026-10-22 架构修正」）：ambush **准入**专用低档闸。
-# 依据（本地回测，已兑现 llm_narrative+global_map conf>=0.6，n=401）：conf>=0.6/0.65/0.7 三档的
-# 方向正确率 0.40/0.42/0.40、平均收益 +0.10%/+0.15%/+0.24%，Wilson95 区间全部重叠
-# → 自报置信度只具备 ordinal 排序能力，不支撑 cardinal 硬闸（"Ordinal Gates, Cardinal Bets", 2026）。
-# 本档**仅放宽准入**；B 公式里 confidence 仍是乘数（0.6 事件自然排 0.8 事件之后），
-# 确定性提升（_deterministic_catalyst_promotion）与蓄水池升格（_check_reservoir_promotion）
-# 仍用 0.7 —— 加重注的动作严一档。
-# 回滚：GOT_CATALYST_CONFIDENCE_GATE_LOW=0.7 逐字节回现状。
-CATALYST_CONFIDENCE_GATE_LOW = float(os.environ.get("GOT_CATALYST_CONFIDENCE_GATE_LOW", "0.6"))
 CATALYST_FULL_REFRESH_INTERVAL = 5  # 全量刷新间隔（交易日）
-CATALYST_MAX_POOL_SIZE = 10         # 正式池上限（宁缺毋滥）
-CATALYST_RESERVOIR_WEEKS = 4        # [遗留] 已被 RESERVOIR_EXPIRY_DAYS=10 替代，不再使用
 RESERVOIR_EXPIRY_DAYS = 10           # 蓄水池驻留 ≥N 交易日 → 自动除名（与催化前瞻窗口14日≈10交易日对齐）
 RESERVOIR_PROMOTION_MIN_DAYS = 2     # TODO: 待校准 — 升格最低驻留天数（太短无意义）
 RESERVOIR_MAX_SIZE = 15              # 蓄水池容量上限（超出按优先级驱逐最老条目）
-# Q3 (audit_20260922)：驱逐保护参数，与 RESERVOIR_PROMOTION_MIN_DAYS 一起校准
-RESERVOIR_NEW_ENTRY_PROTECTION_DAYS = 3  # 新入保护：days_in_reservoir < N 的条目容量驱逐豁免
-RESERVOIR_DAILY_NEW_ENTRY_MAX = 5        # TODO: 待校准 — 当日新入上限（实测日均新入 9-16 ≫ 容量，超出按入池强度降序截断）
 
 # D-P3: 正式池水位目标（用于归档落盘，使偏差可见；不改任何阈值）
 # 【2026-09-28 注】D-P3 已收口：本常量为唯一权威源，archive.py 读取落盘（不再硬编码 (2,6)）；
@@ -401,13 +387,8 @@ GOT_NEWS_TRACE_ROOT = os.environ.get("GOT_NEWS_TRACE_ROOT", "data/got_daily")
 
 # =============================================================================
 # 催化剂日历架构修正（2026-10-22，docs/got/verification.md「2026-10-22 架构修正」）
-# 三条独立开关，可分别回退；全 false 时逐字节回现状。
+# 两条独立开关，可分别回退；全 false 时逐字节回现状。
 # =============================================================================
-# 第 2 步：Node 4 当日事件直接进埋伏通道。此前 _build_ambush_channel 只读日历，
-# 实测 10-21 的 11 个产业级事件（稀土出口管制/厄尔尼诺/MLCC 交期/液氩涨价）对埋伏
-# 零贡献；59 个归档日里正式池 >0 仅 16 天（27%），均值 0.47 个/日。
-GOT_NODE4_AMBUSH_EVENTS_ENABLED = os.environ.get("GOT_NODE4_AMBUSH_EVENTS_ENABLED", "true").lower() == "true"
-
 # 第 6 步：跨日发酵原始新闻直入 llm_narrative prompt。复用 NewsAnalysisNode._detect_fermenting_events
 # （appearance_count>=3 且跨日>=2 天），该函数此前全仓零调用——唯一实现「跨日发酵」信号的
 # 机制却从未进入任何 prompt（厄尔尼诺×农业反例：8-24 起 37 条原始新闻只抽出 3 条事件）。
@@ -517,7 +498,7 @@ GOT_NODE4_PULL_MAX_BOARDS = _bounded_int(
 )
 
 # =============================================================================
-# Phase 6-1: 盘中 0→1 确认闸门（docs/got/plans/Phase6-1_盘中闸门影子期实施稿_20261015.md）
+# Phase 6-1: 盘中 0→1 确认闸门
 # =============================================================================
 # 旁挂节点（Node 8）：三时点（0926/1125/1445）纯规则判定当日 GOT 候选，
 # 产物落 data/got_daily/YYYYMMDD/intraday/，零决策影响、零 LLM 调用。
@@ -530,35 +511,10 @@ INTRADAY_GATE_SHADOW = os.environ.get("INTRADAY_GATE_SHADOW", "true").lower() ==
 INTRADAY_GATE_TOPN = int(os.environ.get("INTRADAY_GATE_TOPN", "8"))
 
 # =============================================================================
-# LLM 调用可观测性（docs/got/archive/agent_glue_plan_0903.md §6.3 R3/R5 + §7.3 C3）
+# LLM 调用可观测性
 # =============================================================================
 
-LLM_CALL_TIMEOUT_S = 60              # 单次 LLM 调用超时（秒）；glue 单次 max_tokens≈5000 需留足
-AGENT_SEMANTIC_GLUE_ENABLED = os.environ.get("AGENT_SEMANTIC_GLUE_ENABLED", "true").lower() == "true"
-# A6 阶段 1（2026-09-17）：SHADOW 默认翻为 false，glue 结果正式接入 _build_sector_intel 及下游消费路径。
-# ⚠️ 2026-10-12 复核更正：本行原写「回滚：GOT_A6_ENABLED=false 或 AGENT_SEMANTIC_GLUE_SHADOW=true
-# 均可回到影子期『归档不消费』行为」——**两条均不成立，切勿照原话操作**：
-#   · GOT_A6_ENABLED=false 会在 aggregator.run() 入口直接 raise RuntimeError（fail-fast，不是回退）；
-#   · AGENT_SEMANTIC_GLUE_SHADOW=true 只影响日志与 agent_glue.json 的 [SHADOW] 标记，
-#     不拦 Pass 1.5 的三件套替换（_apply_glue_override_to_raw_data 无条件被调用）；
-#   · AGENT_SEMANTIC_GLUE_ENABLED=false 同样 raise（glue 已是三件套唯一来源，关掉 = 让 Node 6 无数据可用）。
-# 规则侧三件套已随 A6 阶段 2（2026-09-26）退役 ⇒ 已无「影子期行为」可回；撤销 A6 只能 git revert 转正提交。
-# 详见 docs/got/backlog.md §4.3（已改写为真态）与 §8 #15。
-AGENT_SEMANTIC_GLUE_SHADOW = os.environ.get("AGENT_SEMANTIC_GLUE_SHADOW", "false").lower() == "true"
-# C-P3: replay_mode 下允许运行 glue（默认关闭，保持 0903 A1「不产生任何持久化副作用」契约）
-AGENT_SEMANTIC_GLUE_IN_REPLAY = os.environ.get("AGENT_SEMANTIC_GLUE_IN_REPLAY", "false").lower() == "true"
-# C-P12 prompt A/B（D-C6）：glue 回放变体文案选择——"a"=保守版（现行口径+澄清句）/ "b"=全量归属版 /
-# 其余值（默认空）= 现行生产 prompt。⚠️ 仅 replay_mode 下生效（aggregator 调用点强制），
-# 生产链路永远忽略该变量；与 GLUE_REPLAY_VARIANT（落盘目录隔离）双保险配套，防「以为跑 B 实际跑 A」。
-GLUE_PROMPT_VARIANT = os.environ.get("GLUE_PROMPT_VARIANT", "").strip().lower()
-# C-P12 配套：glue LLM 输出 max_tokens（默认 16000 = 现行生产值，不改行为）。
-# B 版（全量归属）输出体量更大，0902 实测撞 16000 顶被截断（finish_reason=length）；
-# 需要时仅对回放日临时调高，且 A/B 同侧重跑须用同一值以保对照公平。
-GLUE_MAX_TOKENS = int(os.environ.get("GLUE_MAX_TOKENS", "16000"))
-# A6 总开关：控制 4 个消费点（_build_sector_intel / refine_events_map / _llm_refine_sectors.adjustments /
-# _synthesize_mainline_endurance）是否走 glue 分支。⚠️ 缺省 true 且**不可热回退**：置 false 时 run() 直接
-# raise RuntimeError，它不是回滚键（见上方 2026-10-12 更正）；仓内保留该变量仅作 fail-fast 守卫与测试标。
-GOT_A6_ENABLED = os.environ.get("GOT_A6_ENABLED", "true").lower() == "true"
+LLM_CALL_TIMEOUT_S = 60              # 单次 LLM 调用超时（秒）
 
 # =============================================================================
 # 2026-10-30 语义运行时 / 窄 Agent / 只读复盘
@@ -629,7 +585,7 @@ GOT_NET_PREFLIGHT = os.environ.get("GOT_NET_PREFLIGHT", "true").lower() == "true
 
 # =============================================================================
 # C-P13 阶段1：事件→板块「接地式召回-验证」管线（L1 检索接地 + L2 逐事件生成 + L3 CoVe 剪枝）
-# 依据 docs/got/archive/cp13_grounding_pipeline_research_20260926.md §3/§5.3。
+# 接地管线默认配置（生产休眠）。
 # ⚠️ 仅 replay_mode 下生效（aggregator 调用点强制），生产链路永远忽略这些变量；
 # 落盘用 GLUE_REPLAY_VARIANT=pipeline_l1l3 隔离，与 variant_a/variant_b 互不覆盖。
 # =============================================================================
@@ -656,33 +612,6 @@ AGENT_REVIEW_TEMPERATURE = 0.2         # 审查专用温度（确定性输出）
 AGENT_REVIEW_TIMEOUT_S = 30            # 审查专用超时（秒）
 AGENT_REVIEW_TOOLS = ("get_realtime_quote", "get_daily_history", "search_stock_news")
 
-# =============================================================================
-# Agent 催化剂先行提名（0831 短剧案例修复，决策 21）
-# =============================================================================
-
-AMBUSH_NOMINATION_MAX = 2            # 单次运行提名候选/采纳上限（R7 成本预算）
-AMBUSH_NOMINATION_MIN_CONFIDENCE = 0.6  # Agent 提名采纳置信度下限
-AMBUSH_NOMINATION_MULTIPLIER = 0.6   # 提名条目催化分折扣（未确认吸筹的保守折扣）
-AMBUSH_NOMINATION_MIN_CONSECUTIVE = 2   # G3: 归档连续正流入下限（或 3 日均 >0 二选一）
-AMBUSH_NOMINATION_DISABLED = os.environ.get("AMBUSH_NOMINATION_DISABLED", "").lower() == "true"  # 紧急回滚开关
-ACCUMULATION_TOLERANCE = 0.5          # 吸筹闸噪声容忍度（亿）：净流出 < 0.5 亿视为持平，不算否决
-
-# ── 埋伏通道 relations 补挂（A/B 根因修复，2026-09-30）──
-# 事件名分桶查表落空时，用 glue.relations（board_code 键，对截断名/别名免疫）反查
-# 补挂当日日历事件。索引当日 in-memory glue 优先，前日归档仅作独立调用回退
-# （实测：埋伏名单日间轮换，前日 relations 对当日名单覆盖为 0）；事件回连后仍走
-# CATALYST_CONFIDENCE_GATE 与 ★★★利空线，glue 自报 confidence/direction 不作数。
-# 缺省 on，设 0 一键回滚。
-AMBUSH_RELATIONS_WIRING = os.environ.get("GOT_AMBUSH_RELATIONS_WIRING", "1") == "1"
-
-# ── 埋伏通道 G4 资金闸门冻结（工作流 A，2026-10-01）──
-# 缺省 "0"（关闭＝现行为完全不变，合入不改生产）；上线动作＝在 .env 显式置 1 开启，
-# 回滚置 0 或删变量即恢复。只做「无资金流数据(missing)」的冻结放行，坏信号(吸筹观察/净流出)照旧拒。
-AMBUSH_G4_FREEZE = os.environ.get("GOT_AMBUSH_G4_FREEZE", "0") == "1"
-
-# 吸筹档位→催化分乘数（防倒挂：missing 严格低于 weak，避免冻结放行条目反而高于有弱吸筹证据者）。
-# 主循环与升格支路共用此表，禁止各写各的；查表直接用真实 accum_strength，不做映射改写。
-AMBUSH_ACCUM_MULTIPLIER = {"strong": 1.0, "medium": 0.8, "weak": 0.6, "legacy": 1.0, "missing": 0.5}
 
 # =============================================================================
 # 埋伏道拆分（ambush-lane-split-revision v2）
@@ -691,12 +620,6 @@ AMBUSH_ACCUM_MULTIPLIER = {"strong": 1.0, "medium": 0.8, "weak": 0.6, "legacy": 
 # 注：运行时真消费点在 stock_screener.py（call-time 直读 env），本处为登记+测试直读。
 GOT_AMBUSH_SPLIT_ENABLED = os.environ.get("GOT_AMBUSH_SPLIT_ENABLED", "1") == "1"
 
-# =============================================================================
-# Step 0 裁决资料包——F1 埋伏道一致性校验影子
-# 缺省 1（影子开），零决策改动；=0 时对应观测逻辑跳过、零额外计算。
-# =============================================================================
-# F1 埋伏道一致性校验影子（三规则只产提案，埋伏池本体零改动）
-GOT_AMBUSH_VALIDATION_SHADOW = os.environ.get("GOT_AMBUSH_VALIDATION_SHADOW", "1") == "1"
 
 # =============================================================================
 # #14 ④ regime jump penalty（backlog §7 #14 拍板 2026-10-15：结构性删除确认层）
@@ -776,16 +699,11 @@ CATALYST_SOURCE_TIER = {
 }
 # 证据档默认（未知 source 回退）
 CATALYST_TIER_DEFAULT = "reported"
-# 档位序（防倒挂断言用：confirmed > reported > rumor）
-CATALYST_TIER_ORDER = ("confirmed", "reported", "rumor")
 # 一期未接 LLM 逐事件 tier 接地（source_index 回连会改变 Node 4 抽取 prompt 输入、影响非确定性输出），
 # 故默认**关**：关闭时抽取 prompt 与素材行逐字同改造前（零决策面变更），仅回连机制代码就位（source_index 缺失→自然 None）。
 # 置 true 启用 url/时间接地（影子期需先做同输入 golden 抽取对照回归确认 major_events 漂移可接受）。
 # 回滚：GOT_NEWS_EVIDENCE_GATING=false。
 GOT_NEWS_EVIDENCE_GATING = os.environ.get("GOT_NEWS_EVIDENCE_GATING", "false").lower() == "true"
-# A3——证据档→催化分乘数。一期 confirmed==reported==1.0（主力事件不变、不换池）；
-# rumor<1.0 仅为二期无源事件标注预留（一期无事件被标 rumor，故零行为变化）。
-EVIDENCE_TIER_MULTIPLIER = {"confirmed": 1.0, "reported": 1.0, "rumor": 0.8}
 
 # Q1 修复（2026-10-16 RCA，用户裁决直连）：low 事件板块级 LLM 救援。
 # 复审「全局 low 但板块 high」事件（affected_sectors 非空、非 negative），
@@ -797,13 +715,6 @@ GOT_LOW_SECTOR_RESCUE = os.environ.get("GOT_LOW_SECTOR_RESCUE", "1") == "1"
 # 复审 LLM 参数（对齐 T2 critic 惯例：低温、批量、一次调用）
 LOW_RESCUE_TEMPERATURE = 0.2
 LOW_RESCUE_MAX_TOKENS = 2000
-
-# 临近系数：事件距当前交易日的衰减
-# 3~10 交易日 = 1.0（正常窗口）
-# 1~2 交易日 = 0.6（anticipation 大半走完）
-ANTICIPATION_DECAY_NEAR = 0.6
-ANTICIPATION_DECAY_NORMAL = 1.0
-ANTICIPATION_THRESHOLD_DAYS = 2  # ≤2 交易日视为"临近"
 
 # 宏观日历规则（月度事件近似日期）
 # 【项一② 2026-10-11】affected_sectors 统一走 Node 2 口径真实板块名（旧值「周期/消费」为伪类目，

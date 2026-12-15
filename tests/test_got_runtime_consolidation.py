@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Consolidation behavior tests: shared relations and event identity."""
+"""Consolidation behavior tests: event identity and catalyst alignment."""
 
 from __future__ import annotations
 
@@ -8,16 +8,9 @@ import json
 from datetime import date
 from types import SimpleNamespace
 
-from src.got.glue_relations import apply_glue_relations
 from src.got.nodes.aggregator import AggregatorNode
 from src.got.nodes.news_analysis import NewsAnalysisNode
-from src.got.schemas import (
-    CatalystEvent,
-    CatalystCalendar,
-    GlueRelation,
-    NewsContext,
-    SemanticGlueResult,
-)
+from src.got.schemas import CatalystEvent
 
 
 def _major_event(title, event_id=None):
@@ -26,11 +19,6 @@ def _major_event(title, event_id=None):
         impact_level="high", sentiment="positive",
         affected_sectors=["半导体"], affected_stocks=[],
     )
-
-
-def _candidates():
-    detail = SimpleNamespace(code="TD_半导体", strength_score=70.0)
-    return [("半导体", detail, {"role": "mainline", "tier": "A"})]
 
 
 def test_major_event_id_prefers_persisted_identity():
@@ -54,55 +42,6 @@ def test_news_id_is_stable_and_rescue_independent():
     node._assign_stable_event_ids(events, as_of)
     assert events[0].event_id == node._generate_event_id("事件一", "cls", as_of)
     assert events[1].event_id == "keep"
-
-
-def test_apply_glue_relations_keeps_direction_and_unmapped():
-    event = CatalystEvent(
-        event_id="e1", event_date=date(2026, 10, 30), event_type="narrative",
-        title="t", sector="半导体", source="llm_narrative",
-        affected_sectors=["半导体"],
-    )
-    other = CatalystEvent(
-        event_id="e2", event_date=date(2026, 10, 30), event_type="narrative",
-        title="t2", sector="银行", source="global_map", affected_sectors=["银行"],
-    )
-    macro = CatalystEvent(
-        event_id="m1", event_date=date(2026, 10, 30), event_type="macro",
-        title="PMI", sector="有色", source="macro_rule", affected_sectors=["有色"],
-    )
-    news = NewsContext(
-        overall_impact="neutral", impact_score=0.0,
-        catalyst_calendar=CatalystCalendar(target_date=date(2026, 10, 29), events=[event, other, macro]),
-    )
-    glue = SemanticGlueResult(relations=[
-        GlueRelation(event_id="e1", board_code="TD_半导体", strength=0.7,
-                     direction="negative", propagation_path=["x"], confidence=0.8),
-        GlueRelation(event_id="e2", board_code="TD_未知", strength=0.9,
-                     direction="positive", propagation_path=["y"], confidence=0.9),
-    ])
-    stats = apply_glue_relations(news, glue, _candidates(), replay=True)
-    assert event.affected_sectors == ["半导体"]
-    assert event.direction == "positive"  # A6 不改事件方向语义
-    assert other.affected_sectors == ["银行"]  # 无合法 relation → 保留原扇出
-    assert macro.affected_sectors == ["有色"]
-    assert stats["unmapped_relations"] == 1
-
-
-def test_apply_glue_relations_writes_mapped_sector():
-    event = CatalystEvent(
-        event_id="e1", event_date=date(2026, 10, 30), event_type="narrative",
-        title="t", sector="半导体", source="llm_narrative", affected_sectors=[],
-    )
-    news = NewsContext(
-        overall_impact="neutral", impact_score=0.0,
-        catalyst_calendar=CatalystCalendar(target_date=date(2026, 10, 29), events=[event]),
-    )
-    glue = SemanticGlueResult(relations=[
-        GlueRelation(event_id="e1", board_code="TD_半导体", strength=0.7,
-                     propagation_path=["x"], confidence=0.8),
-    ])
-    apply_glue_relations(news, glue, _candidates(), replay=True)
-    assert event.affected_sectors == ["半导体"]
 
 
 def test_node4_analysis_has_no_concept_or_risk_llm(monkeypatch):
@@ -181,33 +120,3 @@ def test_screener_uses_relations_and_flags_missing(monkeypatch):
     assert avail["1"] is True and avail["2"] is True
     assert avail["3"] is False
     assert candidates[2]["news_relation_missing"] is True
-
-
-def test_reasoning_renders_a6_shared_semantics():
-    from src.got.archive import _render_a6_glue_formal
-
-    glue = {
-        "status": "ok",
-        "strengths": [{"board_code": "880471", "strength": 0.78, "news_read": "medium",
-                        "capital_read": "high", "sentiment_read": "high"}],
-        "relations": [{
-            "event_id": "e1", "board_code": "880471", "direction": "neutral",
-            "strength": 0.45, "confidence": 0.55,
-            "propagation_path": ["金融法", "银行"], "evidence_ids": ["ev_1", "ev_2"],
-        }],
-        "families": [{"board_code": "880471", "family": "金融"}],
-        "narrative": "银行资金面最强",
-        "concept_suggestions": [{"concept_name": "算力用电", "evidence": "能源局", "mention_frequency": 3}],
-        "key_risks": ["合规成本上升"],
-        "cross_sector_risks": ["题材持续性风险"],
-        "hot_topics": ["算力用电"],
-    }
-    lines = _render_a6_glue_formal(
-        glue, glue_consumed=True, glue_status="ok",
-        code_to_name={"880471": "银行"}, event_titles={"e1": "金融法草案二审"},
-    )
-    text = "\n".join(lines)
-    assert "A6 事件→板块关系" in text and "金融法草案二审" in text
-    assert "9/9" not in text and "1/1 条 relation 带 evidence_ids" in text
-    assert "A6 共享语义产物" in text and "算力用电" in text
-    assert "合规成本上升" in text and "题材持续性风险" in text

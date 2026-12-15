@@ -57,7 +57,6 @@ def _allocation(**overrides) -> SimpleNamespace:
         target_quantity=100,
         target_value=150000.0,
         price_range=[1500.0, 1520.0],
-        blocked_reason="",
         is_ambush_entry=False,
     )
     fields.update(overrides)

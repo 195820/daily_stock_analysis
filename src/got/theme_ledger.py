@@ -636,32 +636,6 @@ def _item_name(item: Any) -> str:
     return str(_item_get(item, "name", "sector_name", "group_name") or "").strip()
 
 
-def _item_state(item: Any) -> str:
-    return str(_item_get(item, "state", "board_state") or "").strip()
-
-
-def _iter_items(items: Iterable[Any]) -> Iterable[Any]:
-    """展开 MainlineGroup.members（主线组把板块藏在 members 里）。"""
-    for item in items or []:
-        members = _item_get(item, "members") or []
-        if members and not _item_code(item):
-            for member in members:
-                yield member
-        else:
-            yield item
-
-
-def _bucket_codes(items: Iterable[Any]) -> Dict[str, bool]:
-    out: Dict[str, bool] = {}
-    for item in _iter_items(items):
-        code = _item_code(item)
-        name = _item_name(item)
-        if code:
-            out[code] = True
-        if name:
-            out[name] = True
-    return out
-
 
 def membership_from_sector_ctx(sector_ctx: Any) -> Dict[str, Dict[str, bool]]:
     if sector_ctx is None:

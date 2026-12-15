@@ -206,7 +206,7 @@ def assemble(
                         tranches=None,  # 本版不分批
                         execution_status='pending',
                         source_composite=source_composite,
-                        blocked_reason=alloc.blocked_reason or '',
+                        blocked_reason='',
                     )
                     session.add(record)
                     written.append(record)

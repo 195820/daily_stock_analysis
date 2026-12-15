@@ -91,10 +91,6 @@ class AuditFinding(BaseModel):
     recurrence: int = 1
 
 
-class AuditDraftBatch(BaseModel):
-    findings: list[AuditFinding] = Field(default_factory=list)
-
-
 def _read_json(path: Path) -> Any:
     if not path.exists():
         return None

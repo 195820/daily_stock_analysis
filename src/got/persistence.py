@@ -40,30 +40,6 @@ def _filepath_for(trading_date: date) -> Path:
     return _CONTEXTS_DIR / f"previous_context_{date_str}.json"
 
 
-def load_previous_context(trading_date: date) -> Optional[dict[str, Any]]:
-    """加载前一交易日的聚合输出
-
-    Args:
-        trading_date: 前一交易日（调用方已通过交易日历确定）
-
-    Returns:
-        前一交易日的 unified_context dict；不存在时返回 None
-    """
-    filepath = _filepath_for(trading_date)
-    if not filepath.exists():
-        logger.info(f"[persistence] 无历史上下文文件: {filepath.name}")
-        return None
-
-    try:
-        with open(filepath, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        logger.info(f"[persistence] 已加载历史上下文: {filepath.name}")
-        return data
-    except (json.JSONDecodeError, OSError) as e:
-        logger.warning(f"[persistence] 读取失败: {filepath.name}, 错误: {e}")
-        return None
-
-
 def save_current_context(context: dict[str, Any], trading_date: date) -> Path:
     """保存当前交易日的聚合输出
 
@@ -81,27 +57,6 @@ def save_current_context(context: dict[str, Any], trading_date: date) -> Path:
 
     logger.info(f"[persistence] 已保存上下文: {filepath.name}")
     return filepath
-
-
-def list_saved_contexts() -> list[tuple[date, Path]]:
-    """列出所有已保存的上下文文件（用于调试）
-
-    Returns:
-        [(日期, 文件路径), ...] 按日期降序排列
-    """
-    if not _CONTEXTS_DIR.exists():
-        return []
-
-    results = []
-    for filepath in _CONTEXTS_DIR.glob("previous_context_*.json"):
-        date_str = filepath.stem.replace("previous_context_", "")
-        try:
-            trading_date = datetime.strptime(date_str, "%Y%m%d").date()
-            results.append((trading_date, filepath))
-        except ValueError:
-            continue
-
-    return sorted(results, key=lambda x: x[0], reverse=True)
 
 
 # =============================================================================
@@ -163,9 +118,6 @@ _EMA_BASELINE_FILE = _CONTEXTS_DIR / "ema_baseline.json"
 
 # EMA 平滑系数 α=0.3（近期权重 30%，历史权重 70%）
 EMA_ALPHA = 0.3
-
-# 最小样本数：低于此值时使用宽松阈值（避免冷启动误报）
-EMA_WARMUP_SAMPLES = 5
 
 # EMA 计算与落盘保留的最大交易日数（超过则丢弃最旧样本，防止 daily_scores 无界增长）
 EMA_MAX_DAYS = 60

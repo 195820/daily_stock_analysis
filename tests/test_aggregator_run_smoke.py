@@ -137,18 +137,14 @@ def test_run_replay_builds_v5_unified_context(monkeypatch):
     assert unified.ambush_pool == []
     assert unified.ambush_reservoir == []
     assert unified.ambush_veto_log == []
-    assert unified.ambush_lane_validation is None
     assert unified.ambush_gate_funnel is None
     assert unified.ambush_reservoir_overflow is None
     assert unified.crowded_families == []
     assert unified.mainline_endurance == []
     assert unified.family_suppression == []
-    assert unified.family_cluster_shadow is None
     assert unified.cross_node_signals == []
     assert unified.capital_divergence is None
-    assert unified.market_theme_shadow is None
     assert unified.market_theme is None
-    assert unified.conflict_summary_shadow is None
 
     # A6 已退役，语义关系保持空。
     assert node._semantic_relations == {}

@@ -931,21 +931,6 @@ class SentimentContext(BaseModel):
 # Node 6: 聚合节点
 # =============================================================================
 
-class Contradiction(BaseModel):
-    """矛盾（v2：新增 conflict_type 分类 + T3 仲裁字段）"""
-    pair: str
-    timeframe: str
-    description: str
-    severity: str = Field(..., description="high / medium / low")
-    conflict_type: str = Field(default="opinion", description="factual / temporal / opinion（参考 ConflictRAG）")
-    resolution: Optional[str] = None
-    confidence_adjustment: float = Field(default=0.0)
-    # T3 仲裁字段
-    arbitration_verdict: Optional[str] = Field(default=None, description="upgrade / downgrade / keep / None")
-    arbitration_reasoning: str = Field(default="", description="仲裁理由")
-    arbitration_confidence: float = Field(default=0.0, ge=0.0, le=1.0, description="仲裁置信度")
-
-
 class NewsOverride(BaseModel):
     """消息面覆盖"""
     override: bool = False
@@ -1488,12 +1473,6 @@ class UnifiedContext(BaseModel):
         default_factory=list,
         description="矛盾否决记录（★★★利空 / 拥挤黑名单等否决理由）",
     )
-    # ── F1 埋伏道一致性校验（2026-10-15，影子观测）──
-    ambush_lane_validation: Optional[list[dict[str, Any]]] = Field(
-        default=None,
-        description="埋伏道交叉校验提案（三规则：stagnation_ambush/catalyst_expiry_watch/family_divergence），"
-                    "只产提案不改 ambush_pool/ambush_reservoir 本体（GOT_AMBUSH_VALIDATION_SHADOW 开关控制）",
-    )
     # ── 过热降权（Part 1: 家族拥挤信号透传）──
     crowded_families: list[str] = Field(
         default_factory=list,
@@ -1510,13 +1489,6 @@ class UnifiedContext(BaseModel):
         default_factory=list,
         description="被压制家族台账（topping_risk + 跨日 latch）；缺省 GOT_FAMILY_TOPPING_GATE_ENABLED=0 时为空",
     )
-    # ── 家族簇观测/复核（K 线聚类 → 家族 identity，2026-11-03）──
-    family_cluster_shadow: Optional[dict] = Field(
-        None,
-        description="家族簇观测/复核（GOT_FAMILY_CLUSTER_ENABLED=1 时产出：clusters/review_stats/"
-                    "coverage；REVIEW=shadow 时含 would_rewrite 但不回写）",
-    )
-
     # ── 跨节点时间线共振（v2.1 Phase 6）──
     cross_node_signals: list[CrossNodeTemporalSignal] = Field(
         default_factory=list,
@@ -1542,13 +1514,6 @@ class UnifiedContext(BaseModel):
     )
 
     # ── Phase 4b / MarketThemeContext Step 2 观测留痕（批次 5 §2，2026-09-28）──
-    market_theme_shadow: Optional[dict] = Field(
-        default=None,
-        description="市场结构（题材阶段）影子观测留痕（历史字段）: {status, source, "
-                    "top5_concepts:[{name,rank,change_pct}], breadth, note}。"
-                    "Phase 4b 已于 2026-12-09 Node 6 v2.0 退役；新运行恒为 None，"
-                    "仅保留归档只读兼容，不参与判定。",
-    )
     market_theme: Optional[MarketThemeContext] = Field(
         default=None,
         description="市场结构上下文真值（仅 GOT_MARKET_THEME_ENABLED=1 生效时填）；"
@@ -1565,15 +1530,6 @@ class UnifiedContext(BaseModel):
                     "只读展示/复评提醒，**不参与任何评分、候选资格或仓位**；不得映射为 buy。",
     )
 
-    # ── Phase 3b / 分歧摘要观测留痕（批次 5 §3.2，2026-09-28）──
-    conflict_summary_shadow: Optional[dict] = Field(
-        default=None,
-        description="分歧摘要观测留痕（remote §8.2 build_agent_disagreement_summary 形状）: "
-                    "{conflict_type, decision_path_hint, bullish/bearish/neutral_agents, "
-                    "consensus, risk_control, risk_override_present, weights_equal}。"
-                    "Node 6 侧 3b 已于 2026-12-09 v2.0 退役；字段仅保留归档兼容，"
-                    "新运行恒为 None，不参与判定。",
-    )
 
 
 # ── Phase 2: 统一决策节点 Schema ──
@@ -1771,16 +1727,6 @@ class TradeAllocation(BaseModel):
         default=False,
         description="Q4 audit: True if based on intraday data (bar_complete=false)",
     )
-    # ── GATE-1: 卖出侧可成交性投影层（shadow 打标不改决策 / enabled 转顺延）──
-    pending_exit: bool = Field(
-        default=False,
-        description="GATE-1: True=卖单被可成交性拦截（跌停封板/T+1），待顺延复核；"
-                    "shadow 模式仅打标不改数量，enabled 模式不进当日成交集合",
-    )
-    blocked_reason: Optional[str] = Field(
-        default=None,
-        description="GATE-1 拦截/降级原因: limit_down/t_plus_1/limit_up/quote_unavailable",
-    )
 
 
 class PortfolioDecision(BaseModel):
@@ -1836,127 +1782,12 @@ class PortfolioDecision(BaseModel):
         description="候选池归零率基线观测: {actionable_sector_count, picked_sector_count, "
                     "zero_pick_sectors, zero_pick_rate, round_survival_counts}（仅留痕，不进判定）",
     )
-    # ── P1-4 / OPEN-1 W2 卖出来源观测留痕（排期批 4.1，2026-09-28）──
-    sell_source_shadow: Optional[dict] = Field(
-        default=None,
-        description="组合层超限减仓观测留痕: {mode, excess_value, target_position_value, "
-                    "projected_trim_value, planned_trims, grace_skipped_symbols, note}。"
-                    "mode=shadow 时不落任何决策（仅记录超限将削谁/是否撞家族宽限）；"
-                    "mode=enabled 时同步已写入 allocation。仅留痕，不参与判定。"
-                    "【按 #5a 先例：新增观测字段应移出 R-B8/幂等不变组，按设计 SKIP】",
-    )
-    # ── Phase 3b / RiskOverridePlan 观测留痕（批次 5 §3.3，2026-09-28）──
-    risk_override_shadow: Optional[dict] = Field(
-        default=None,
-        description="风控覆盖计划留痕: {mode, conflict_type, plan, note}（plan=RiskOverridePlan "
-                    "{veto_buy, adjustment, target_signal, reason}）。"
-                    "mode=shadow 时只算不落决策（buy_budget 不变）；mode=enabled 且 veto_buy 时"
-                    "与 over_limit_forced 并列把 buy_budget 归零（风控优先于既有降级规则）。"
-                    "仅留痕，不参与判定。【按 #5a 先例：不进 R-B8/幂等不变组，按设计 SKIP】",
-    )
-    # ── GATE-1 卖出侧可成交性投影留痕（实施报告 2026-09-29）──
-    tradability_shadow: Optional[dict] = Field(
-        default=None,
-        description="可成交性投影留痕: {mode, checked_exits, pending_exits, note}。checked_exits "
-                    "记录本次所有卖出意图的可成交性判定（分母）；pending_exits 只记被拦截/顺延项。"
-                    "mode=shadow 时仅打标（pending_exit/blocked_reason 落 allocation，不改数量）；"
-                    "mode=enabled 时被拦截卖单不进当日成交集合（顺延复核）。"
-                    "【按 #5a 先例：不进 R-B8/幂等不变组，按设计 SKIP】",
-    )
-    # ── WI-P0-3 敞口执行接线 shadow 留痕（实施报告 2026-09-29）──
-    exposure_enforce_shadow: Optional[dict] = Field(
-        default=None,
-        description="敞口截断观测留痕: {mode, would_truncate_count, would_truncate_total_value, "
-                    "checks, note}。仅记录若强制会截断多少，shadow 下决策逐字节不变；"
-                    "enabled 前置条件=conf_w 经 ECE 校准达标（P0-5）。"
-                    "【按 #5a 先例：不进 R-B8/幂等不变组，按设计 SKIP】",
-    )
-    # ── WI-P0-4 信号强度连续缩放 shadow 留痕（实施报告 2026-09-29）──
-    signal_size_shadow: Optional[dict] = Field(
-        default=None,
-        description="信号加权仓位差观测留痕: {mode, gamma, items, max_abs_delta, note}。"
-                    "对比等分 vs score^γ 加权的仓位差，shadow 不改任何仓位。"
-                    "【按 #5a 先例：不进 R-B8/幂等不变组，按设计 SKIP】",
-    )
-    # ── C-B2 启用前盘点 shadow 留痕（【总计划】§4.2，2026-10-06；2026-10-12 A1 #3 改三态 dict）──
-    mature_reduce_shadow: Optional[dict] = Field(
-        default=None,
-        description="若 GOT_MATURE_REDUCE_DAY 切 14 本应触发 reduce 的盘点观测："
-                    "{hits: [{symbol, sector, lifecycle_day, action_kept}], holdings_seen: int, "
-                    "skipped_reason: Optional[str]}，窗口 (14, 现阈值]。"
-                    "三态语义（定稿于 docs/got/verification.md 影子五线表）："
-                    "null=本次未调 _score_holdings；skipped_reason=no_accounts/no_holdings ⇒ 跑了但无可观测对象"
-                    "（hits 必空，不得读作「没有到期持仓」）；holdings_seen>0 且 hits 空 ⇒ 真读数。"
-                    "纯观测不参与任何判定；持仓模块大改时须返工（持仓文档 WI-P-6）。"
-                    "【按 #5a 先例：不进 R-B8/幂等不变组，按设计 SKIP】"
-                    "【形状变更：2026-10-12 前为裸 list，旧归档（1008/1009 的 []）不得与新 dict 直接对拍】",
-    )
-    # ── 埋伏道拆分 v2 拦点#5：screener 侧埋伏道产物透传 ──
-    ambush_lane_shadow: Optional[dict] = Field(
-        default=None,
-        description="埋伏道拆分 v2 产物: {mode, lane_finalists, limit_up_filtered, note}"
-                    "（screener 侧埋伏道过闸名单 + G-A0 涨停剔除留痕）。"
-                    "纯观测，不参与判定。"
-                    "【按 #5a 先例：不进 R-B8/幂等不变组，按设计 SKIP】",
-    )
-    ambush_lane_trace: Optional[dict] = Field(
-        default=None,
-        description="埋伏道拆分 v2 拦点追踪: {g_a0_limit_up, g_a1_pass, g_a1_soft_pass, g_a1_flow_negative, "
-                    "g_a1_dde_degraded, g_a2_pool_pass, g_a2_no_catalyst, g_a2_low_confidence, "
-                    "g_a2_position_unsafe, "
-                    "g_a3_knife, g_a4_selected, cross_lane_collision, lane_overflow_n, lane_error, "
-                    "action_gate_lifted, action_gate_watch, bear_gate_watch, capital_gate_watch, "
-                    "sector_verify_miss, meg_fts_overheat_triggers}（Node 7 侧拦点命中统计）。"
-                    "纯观测，不参与判定。"
-                    "【按 #5a 先例：不进 R-B8/幂等不变组，按设计 SKIP】",
-    )
-    # ── C4 分道预算影子 trace（三问裁决 WI-P-7，2026-10-15）──
-    lane_budget_split_shadow: Optional[list[dict]] = Field(
-        default=None,
-        description="分道预算观测留痕: [{lane, allocated_value, allocated_weight, role_budget_m, "
-                    "n_positions, formula_version, would_be_split, "
-                    "catalyst_supply_by_lane}]。只读现状，零决策改动；GOT_LANE_BUDGET_SHADOW=0 时 None。"
-                    "D4 增强（2026-10-15）：would_be_split=若 D3 生效各道假想预算比（纯计算）；"
-                    "catalyst_supply_by_lane=该道板块当日 confidence≥0.7 催化剂事件数（与 P5 同门槛）。"
-                    "【按 #5a 先例：不进 R-B8/幂等不变组，按设计 SKIP】",
-    )
-    # ── E1 T3 verdict 路由影子（三问裁决 WI-P-7，2026-10-15）──
-    t3_routing_shadow: Optional[list[dict]] = Field(
-        default=None,
-        description="T3 仲裁路由留痕: [{contradiction_id, rule_verdict, t3_verdict, routed_signal, action_taken}]。"
-                    "action_taken 恒 'shadow_none'（零数值调制，O3 纪律）；GOT_T3_ROUTING_SHADOW=0 时 None。"
-                    "【按 #5a 先例：不进 R-B8/幂等不变组，按设计 SKIP】",
-    )
-    # ── E2 cross_node_signals 路由影子（三问裁决 WI-P-7，2026-10-15）──
-    cross_node_signals_shadow: Optional[list[dict]] = Field(
-        default=None,
-        description="跨节点信号路由留痕: [{signal_type, source_signal, strength, routing_mode, blocked_by, action_taken}]。"
-                    "routing_mode ∈ {strong_alignment_pass, divergence_escalate, weak_signal_hold, bull_confirmation}；"
-                    "bull_confirmation 行带 blocked_by='regime_pin_#14_pending'（#14 未拍板前零样本休眠）；"
-                    "GOT_XNODE_ROUTING_SHADOW=0 时 None。"
-                    "【按 #5a 先例：不进 R-B8/幂等不变组，按设计 SKIP】",
-    )
     # ── 决策编排层输出留痕（C2 日志透传，2026-10-20）──
     trade_plan_log: list[str] = Field(
         default_factory=list,
         description="决策编排层（decision_plan.py）输出：run() 开头 reconcile 昨日对账回填 + "
                     "run() 末尾 assemble 当日计划装配，逐条人读行；渲染进 reasoning.md Node 7 段。"
                     "失败也记一行（不阻断）。空列表时 reasoning.md 不渲染该段。",
-    )
-    # ── H2/H3 持仓模块接线影子（2026-10-27）──
-    holdings_verdict_shadow: Optional[dict] = Field(
-        default=None,
-        description="（H2）持仓裁决搬迁对拍留痕: {mode, holdings_seen, changed_count, rows:[{symbol, name, "
-                    "sector, legacy_action, v2_action, applied_action, changed, reason_code_legacy, "
-                    "reason_code_v2, sector_confirmed_guard, capital_data_missing}]}。"
-                    "legacy=搬迁后同一逻辑在 guard 关闭下的行为（搬家不重写），v2=guard 开启。"
-                    "GOT_HOLDINGS_VERDICT_V2=off 时不产（None）。仅留痕，不参与判定。"
-                    "【按 #5a 先例：不进 R-B8/幂等不变组，按设计 SKIP】",
-    )
-    holdings_history_shadow: Optional[dict] = Field(
-        default=None,
-        description="历史字段（H3 已随 Node 7 v2.0 退役）：旧历史回查喂入留痕。"
-                    "保留空默认仅为归档反序列化兼容。",
     )
     # ── Node 7 v2.0：局部 LLM 持仓复核影子（2026-12-09）──
     holdings_llm_review_shadow: Optional[dict] = Field(
@@ -1972,7 +1803,7 @@ class PortfolioDecision(BaseModel):
 
 
 # =============================================================================
-# Agent 语义粘合层输出（docs/got/archive/agent_glue_plan_0903.md §5.3）
+# Agent 语义粘合层输出
 # =============================================================================
 
 # 受控家族词表（§5.3.3）— 已迁移至 src.got.family_keywords（B2 词表同源修复）
@@ -2014,7 +1845,7 @@ class GlueFamily(BaseModel):
 
 
 class SemanticGlueResult(BaseModel):
-    """Agent 语义粘合层输出（docs/got/archive/agent_glue_plan_0903.md §5.3 / §7.2）
+    """Agent 语义粘合层输出
 
     包含三类结构化输出：关系图 + 板块强度 + 家族归属。
     `degraded=True` 时表示 F1 降级（全量或逐板块）。
@@ -2044,7 +1875,7 @@ class SemanticGlueResult(BaseModel):
 
 
 # =====================================================================
-# Phase 6-1: 盘中 0→1 确认闸门（docs/got/plans/Phase6-1_盘中闸门影子期实施稿_20261015.md）
+# Phase 6-1: 盘中 0→1 确认闸门
 # 旁挂节点产物，不进 Node 1-7 决策面（影子期）。
 # =====================================================================
 

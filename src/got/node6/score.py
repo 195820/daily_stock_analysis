@@ -57,7 +57,3 @@ def score_evidence(
         missing_terms=tuple(missing),
         denominator=denominator,
     )
-
-
-def score_board(board: "BoardEvidence") -> ScoreResult:
-    return score_evidence(board.terms, mode=board.mode)

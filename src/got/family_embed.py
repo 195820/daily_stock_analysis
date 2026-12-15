@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """WI-P1-7(b)：「其他」板块的 embedding 最近家族兜底（生产侧独立开关）。
 
-依据 docs/got/plans/architecture_optimization_implementation_20260929.md §6 WI-P1-7：
+兜底口径（WI-P1-7）：
 - b) 关键词表未命中（落 "其他"）的板块，用 embedding 找最近家族作兜底；
   **复用 glue_pipeline 的 L1 检索接地能力（embed_texts / retrieve_topk /
   _cache_key / _load_embed_cache / L1_EMBED_CACHE_ROOT），但接进生产路径**；

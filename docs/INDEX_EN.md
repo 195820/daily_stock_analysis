@@ -1,6 +1,6 @@
 # English Documentation Index
 
-> Docs were reorganized on 2026-09-17 into three zones: `guide/` (base project, non-GOT, all implemented), `got/` (GOT active plans/checklists), `archive/` + `got/archive/` (completed history). Chinese index: [docs/INDEX.md](INDEX.md).
+> Docs are organized into `guide/` (base project), `got/` (GOT current docs and active plans), and archive index-only pages (`got/archive/`, `archive/plans/`). Old obsolete architecture/history content is no longer retained. Chinese index: [docs/INDEX.md](INDEX.md).
 
 This is the entry point for project documentation. The README covers the project overview and quick start; detailed setup, configuration, deployment, feature usage, and troubleshooting docs are linked below.
 
@@ -69,10 +69,13 @@ This is the entry point for project documentation. The README covers the project
 
 | Document | Contents |
 | --- | --- |
-| [GOT docs navigation](got/README.md) | Zone map and ordering of GOT work items |
-| [GOT architecture](got/architecture.md) | Current architecture v2.0 (based on actual code) |
-| [GOT backlog](got/backlog.md) | Not-yet-implemented items, dispositions, and pending rulings |
-| [GOT verification](got/verification.md) | Shadow-period / to-be-verified redlines with measured values |
+| [GOT docs navigation](got/README.md) | Current GOT document navigation |
+| [GOT architecture](got/architecture.md) | Current Node 1–7 architecture, data supply, archive and switches |
+| [GOT backlog](got/backlog.md) | Current open items only |
+| [GOT verification](got/verification.md) | Active shadow/verification items and 2026-12-10 baseline |
+| [GOT research redlines](got/RESEARCH_REDLINES_AND_ASSETS.md) | Research redlines and retained data assets |
+| [GOT archive index](got/archive/README.md) | Index only; historical content removed |
+| [Non-GOT archive index](archive/plans/README.md) | Index only; historical content removed |
 
 ## Languages
 

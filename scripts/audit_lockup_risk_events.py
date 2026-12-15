@@ -1,8 +1,8 @@
 #!/usr/bin/env python
 """P2-4 · 解禁（lockup）利空事件 risk_events 通道：解冻前置取证（离线只读）。
 
-来源：docs/got/plans/architecture_optimization_implementation_20260929.md §6 WI-P2-4
-（O3b「利空事件 risk_events 接入退出」）+ §11.2（本轮不启动：依赖 GATE-1/P0-1）。
+来源：WI-P2-4 解禁风险事件审计
+（利空事件 risk_events 通道只读审计）。
 现状代码事实：`catalyst_calendar.py` 解禁被抓取（`_fetch_lockup_calendar`）却在
 `_full_build`/`_build_structured_events` 明确丢弃，注释写「未来由独立 risk_events 通道
 消费」，而该通道不存在。

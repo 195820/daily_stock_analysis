@@ -1,22 +1,12 @@
 # GOT 下一阶段工程计划：Node 2 只读供数反指化 + Node 6 防御/唤醒中枢（v5-defensive）
 
-> **文档状态**：Draft Plan (`v5-defensive`)；2026-12-07 代码落地（Stage 0–2），**Stage 2 的 10 归档日验收仍待补证**，Stage 3 fresh 前瞻未启动（BLOCKED）；新增 13:30 快照 + PIT 成分归档两条采集管道。
->
-> **2026-12-08 裁决**：Node2 本地定稿 `Ind-1+Con-A2`（`src/got/node2/sector_tiers.py` + `SectorAnalysisNode` 接线），服务器端暂不动；Node6 仍待按新分级重接/重设计。11-09 读数 203（59+144），超 120–200 门禁 3 个，登记放行。
->
-> **实施状态（2026-12-06）**：`src/got/node2/defensive_supply.py`、`src/got/node6/v5_defensive.py`、`scripts/{census_node2_sector_tiers,build_defensive_supply}.py` 已落；`GOT_NODE6_CORE=v5_defensive` + `GOT_NODE6_SHADOW=1`（缺省）只写 `shadow_node6_v5_defensive.json`，默认 v2 零侵入；`GOT_NODE6_SHADOW=0` 才生效。Stage 0 零标签普查结果见脚本输出 `data/_replay/node2_sector_tier_census_120d.json`（data 产物，不入库；120 日含 2026 Locked OOS，仅工程容量计数，不作收益验证/调参）；Stage 3 需 fresh ≥15–20 个真实交易日，不在 2026 OOS 上调参；当前缺口：`data/_replay/v7_panel.parquet` 与 `data/_intraday_30m/` 仍截止 **2026-11-09**；13:30 快照与每日 PIT 成分归档脚本已于 2026-12-07 落地，但首日 13:30 快照尚未写入，因此不能把 stale 面板当前瞻样本。
-
-> **Stage 2/3 证据分层（2026-12-07）**：
-> - **Stage 0**：普查已跑，`data/_replay/node2_sector_tier_census_120d.json`。
-> - **Stage 1**：代码与单日影子已验证；只见到 `data/_replay/v5_shadow_20261103/20261103/shadow_node6_v5_defensive.json`，尚无连续多日。
-> - **Stage 2**：代码已落（`src/got/node6/semantic_verify.py` + `recall.py strict=True`），但 **连续 10 归档日 dry-run / `S2_parse_failed+max_tokens` 截断率 `<5%` / `evidence_ids` 闭包 100%** 的报告尚未落盘；Stage 3 前必须补证，不能把“代码落地”记为“验收通过”。
-> - **Stage 3**：只有 `data/_replay/v5_shadow_20261103/` 单日影子，不是 fresh 前瞻；需 `≥15–20` 个真实交易日。
+> **文档状态**：已实施（2026-12-09）；Node 2 供数于 2026-12-07/08 落地，`v5_defensive` 于 2026-12-09 成为 Node 6 唯一核心；运行期验收见 [`../verification.md`](../verification.md)。
 >
 > **创建日期**：2026-12-06
 >
 > **前置约束**：`docs/got/RESEARCH_REDLINES_AND_ASSETS.md`
 >
-> **运行边界**：全程影子旁路（`GOT_NODE6_CORE=v5_defensive` + `GOT_NODE6_SHADOW=1`），默认生产 `v2` 严格零侵入
+> **运行边界**：当前生产缺省使用 Node 2 Ind-1+Con-A2 供数与 Node 6 `v5_defensive`；20 日/新鲜窗口验收以 `verification.md` 为准。
 
 ---
 
@@ -52,15 +42,15 @@
 ### 全程不可突破的四条红线
 1. **禁止收益回测调参**：本计划中“成交额 $\ge 1$ 亿、健康成分股 $\ge 3$ 只、底部 $30\%$ 冷门休眠”均为工程流动性与容量常识，**只做无标签的分布盘点**（统计每日各分层板块数量），严禁拿 2026 OOS 收益率网格搜索阈值。
 2. **严防反指方向做反**：禁止拿 `ma60_bias` 高位或板块成分股 `vol_20d` 均值硬杀板块（会误杀主升浪龙头）；板块硬删仅限空壳/数据异常与实质利空，派发与拥挤仅作软降权。
-3. **只增不删，生产 `v2` 零侵入**：不删除 `PRE_RANK_K`、`shortlist_rank` 等任何 `v2` 默认路径符号；新流程全程通过开关 `GOT_NODE6_CORE=v5_defensive` 与 `GOT_NODE6_SHADOW=1` 写旁路产物。
-4. **战略放弃无消息冷门起爆**：明确接受“Node 4 抓不到的突发冷门拉升直接放过”，不回退到 `T3` 单日脉冲补捞。
+3. **当前生产链路**：Node 2 Ind-1+Con-A2 供数与 Node 6 `v5_defensive` 已直接接入生产路径，不再保留旧核心切换开关；回放/前瞻验收见 `../verification.md`。
+4. **战略放弃无消息冷门起爆**：明确接受“Node 4 抓不到的突发冷门拉升直接放过”，不靠单日脉冲补捞。
 
 ---
 
 ## 2. Node 2 $\to$ Node 6 四通道数据契约
 
 ### 2.1 个股清洗与三维排雷输出（`stock_hygiene_snapshot`）
-每只个股在当日 `13:30` / `15:05` 输出确定性状态（复用 `src/got/v6/xdxr.py` 与 `src/got/v7_5/veto.py`）：
+每只个股在当日 `13:30` / `15:05` 输出确定性状态（复用 `src/got/v6/xdxr.py` 与 `src/got/node2/defensive_supply.py`）：
 * **硬过滤标记**：`is_st`、`is_suspended`、`listed_days < 60`、`avg_amt_20d < 1e8`、`intraday_chasing`（`13:30` 涨幅 $\ge 0.7 \times \text{limit\_pct}$）。
 * **三维排雷分（`veto_score`）**：冻结公式
   $$\text{veto\_score} = 0.50 \times \text{midrank}(\text{vol\_20d}) + 0.25 \times \text{midrank}(\text{abn\_turn\_5\_60}) + 0.25 \times \text{midrank}(\text{neg\_vol\_surge\_ret\_15d})$$
@@ -80,7 +70,7 @@
 | **`semantic_card`** | 确定性生成的 1 行文本，例：`状态:常规活跃 \| 位置:MA60中位(P52) \| 健康股:18/26 \| 派发占比:12%(安全) \| 资金:3日连流(Z=+1.8)` | 仅供小池 LLM 核验逻辑背离，绝不喂原始浮点矩阵 |
 
 ### 2.3 全市场只读环境上下文（`macro_context_readonly`）
-复用 `v7_5` 的 `13:30` 宽度读数（涨跌停比、昨日涨停溢价、成交额 60 日分位、站上 MA20 占比），打标 `readonly_context_only=True`，在冰点环境提示 Node 6 抬高新开仓证据门槛、允许输出 `0` 个 `actionable`。
+复用 `13:30` 快照的宽度读数（涨跌停比、昨日涨停溢价、成交额 60 日分位、站上 MA20 占比），打标 `readonly_context_only=True`，在冰点环境提示 Node 6 抬高新开仓证据门槛、允许输出 `0` 个 `actionable`。
 
 ---
 

@@ -65,10 +65,6 @@ class BucketExtractionResult:
     stats: dict[str, Any] = field(default_factory=dict)
 
 
-def _item_text(item: dict) -> str:
-    return f"{item.get('title') or ''} {item.get('snippet') or item.get('summary') or ''}"
-
-
 def _item_id(item: dict, index: int) -> str:
     """稳定输入 ID：优先复用采集层 ID，否则 ``news:<source>_<序号>``。"""
     for key in ("id", "news_id", "event_id", "url"):

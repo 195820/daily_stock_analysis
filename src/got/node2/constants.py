@@ -232,17 +232,6 @@ STRENGTH_WEIGHTS: dict[str, float] = {
 # 四维强度因子顺序 = 输出契约（截面排名的维度；与 STRENGTH_WEIGHTS 键一致）
 STRENGTH_FACTORS: tuple[str, ...] = tuple(STRENGTH_WEIGHTS)
 
-# Node 6 短名单融合因子（消费契约冻结）：`strength_score` 已含 turnover_expansion，
-# 此处不重复计权。换因子只改本常量，Node 6 `_pre_rank_features` 逻辑零改动。
-# 2026-11-18 起默认主键改为 `ma60_bias`（审计键 c_ma60_bias），
-# `GOT_NODE2_MA60_RANKING=0` 时回退本旧融合。
-PRE_RANK_PRIMARY_FACTOR: str = "ma60_bias"
-PRE_RANK_FACTORS: tuple[str, ...] = (
-    "price_momentum",
-    "breadth_health",
-    "relative_strength",
-)
-
 _LIFECYCLE_ACTION_MAP: dict[str, str] = {
     "launch": "aggressive_buy",
     "acceleration": "buy",

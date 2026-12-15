@@ -75,7 +75,6 @@ CAPITAL_PHASE_ZH = {
 
 VERIFY_RESONANCE = "resonance_confirm"
 VERIFY_INSUFFICIENT = "insufficient_evidence_watch"
-VERIFY_CAUTION = frozenset({"logic_divergence_downgrade", "mystic_reject"})
 
 
 @dataclass

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Phase 6-1 盘中 0→1 确认闸门：规则判定 + 产物卫生 + 归档存活测试。
 
-docs/got/plans/Phase6-1_盘中闸门影子期实施稿_20261015.md §4 #10
+Phase 6-1 盘中 0→1 确认闸门（#10）
 """
 
 import json

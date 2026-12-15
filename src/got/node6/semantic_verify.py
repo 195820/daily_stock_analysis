@@ -29,11 +29,6 @@ VERIFY_LABELS: tuple[str, ...] = (
     "insufficient_evidence_watch",
 )
 
-#: 需要降级的标签（标注为 caution）
-CAUTION_LABELS: frozenset[str] = frozenset(
-    {"logic_divergence_downgrade", "mystic_reject"}
-)
-
 #: reason 最大字符数
 REASON_MAX_CHARS = 40
 
@@ -241,20 +236,6 @@ def _only_non_confirming_capital(
     if len(metas) < len(ids):
         return False
     return not _cap_only_allowed(index, code)
-
-
-def _filter_evidence_ids(
-    value: Any,
-    allowed: set[str],
-    *,
-    strict: bool,
-) -> tuple[list[str], int]:
-    """按白名单过滤 evidence_ids；`strict=False` 表示调用方未提供闭包上下文。"""
-    normalized = _normalize_evidence_ids(value)
-    if not strict:
-        return normalized, 0
-    valid = [evidence_id for evidence_id in normalized if evidence_id in allowed]
-    return valid, len(normalized) - len(valid)
 
 
 def _loads_json(raw: str) -> tuple[dict, str]:

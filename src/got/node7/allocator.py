@@ -249,7 +249,6 @@ def _buy_allocation(
             "branch": "equal_weight",
         },
         intraday_snapshot=not bar_complete,
-        blocked_reason=None,
     )
 
 

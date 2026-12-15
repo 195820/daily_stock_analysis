@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """Node 4 v2.5：AI 新闻→短名单板块归属（Phase 1）。
 
-计划：`docs/got/archive/node2_node6/GOT_NODE6_V3_PLAN_20261118.md` §2.2 / §4。
 定位：**证据供数**，不改变 Node 4 全局 12+8 通道。机械聚簇（`news_retrieval`）后，
 把「簇 × K=30 板块白名单」交给 LLM 做粗归属，再按板块批细审；输出
 `NewsContext.board_news_evidence` 供 A6（开关 `GOT_A6_BOARD_NEWS`）消费。

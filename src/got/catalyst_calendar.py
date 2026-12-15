@@ -1145,8 +1145,8 @@ class CatalystCalendarBuilder:
     ) -> List[CatalystEvent]:
         """只对 macro_rule 执行既有规则扇出；不解释叙事/全球事件（A6 负责）。
 
-        叙事/global_map 的 affected_sectors 由 A6 relations 在 Node 6 内共享回填
-        （apply_glue_relations），此处不得再用 LLM 二次解释同一事件。
+        叙事/global_map 的 affected_sectors 由 Node 4/Node 6 共享证据回填；
+        此处不得再用 LLM 二次解释同一事件。
         """
         from src.got.catalyst_config import (
             GOT_MACRO_FANOUT_ENABLED,

@@ -4,8 +4,6 @@
 IntradayConfirmNode - 盘中 0→1 确认闸门 (Phase 6-1)
 ======================================
 
-docs/got/plans/Phase6-1_盘中闸门影子期实施稿_20261015.md
-docs/got/archive/intraday_gate_plan_0907.md §4/§5
 
 旁挂节点：不进 Node 1-7 决策面、不进 screener 漏斗、不进通知推送。
 三时点（0926 竞价后 / 1125 午前 / 1445 尾盘）对当日 GOT 候选跑纯规则判定，
@@ -49,7 +47,6 @@ INTRADAY_SESSIONS = {
 GAP_THRESHOLD_PCT = float(os.environ.get("INTRADAY_GAP_THRESHOLD_PCT", "3.0"))   # θ_gap 高开幅
 PULLBACK_THRESHOLD_PCT = float(os.environ.get("INTRADAY_PULLBACK_THRESHOLD_PCT", "2.0"))  # θ_pull 冲高回落
 IMBALANCE_THRESHOLD = float(os.environ.get("INTRADAY_IMBALANCE_THRESHOLD", "0.15"))  # 委比阈值（买量-卖量)/(买量+卖量)
-SEAL_DECAY_THRESHOLD = float(os.environ.get("INTRADAY_SEAL_DECAY_THRESHOLD", "0.5"))  # 封单衰减比例（观测用）
 
 GOT_DAILY_ROOT = Path("data/got_daily")
 

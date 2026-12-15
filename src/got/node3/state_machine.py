@@ -241,11 +241,6 @@ def _phase_decision(
     return "silent", None
 
 
-def _phase_from_fields(l1: Dict[str, Any], l2: Dict[str, Any], l3: Dict[str, Any]) -> str:
-    """兼容旧调用：返回 ``_phase_decision`` 的 phase 部分。"""
-    return _phase_decision(l1, l2, l3)[0]
-
-
 # --------------------------------------------------------------------------- #
 # 语义卡
 # --------------------------------------------------------------------------- #

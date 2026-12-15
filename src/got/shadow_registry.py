@@ -43,7 +43,6 @@ from typing import Mapping
 
 # 读取 shadow 语义的 mode 型开关（布尔型 ``*_SHADOW`` 由名称自动发现）。
 MODE_KEYS = {
-    "GOT_FAMILY_CLUSTER_REVIEW",
     "GOT_FAMILY_EMBED_FALLBACK",
     "GOT_AUDIT_ENABLED",
     "GOT_NEWS_SHORTLIST_QUOTA",
@@ -92,7 +91,7 @@ SHADOW_REGISTRY: dict[str, ShadowRecord] = {
         default="true",
         kind="gate",
         data_basis="backtestable",
-        status="retire_pending",
+        status="off",
         artifact="shadow_t1.json",
         metric="reject T+3/T+5 vs keep-side 同窗收益",
         min_samples=50,
@@ -104,8 +103,8 @@ SHADOW_REGISTRY: dict[str, ShadowRecord] = {
             "T+3 亦不占优；raw precision 未控 beta"
         ),
         note=(
-            "T1 veto 无增量证据：被拒票好于被推荐票，不得 enable。"
-            "保留 shadow 仅日志；候选 retire，生产 AGENT_STOCK_REVIEW_SHADOW 未改。"
+            "2026-12-15 到期按治理默认退役：T1 veto 无增量证据，被拒票好于被推荐票，不得 enable；"
+            "T1 缺省未启用，开关保留仅作日志语义，不再计影子时钟。"
         ),
     ),
     "INTRADAY_GATE_SHADOW": ShadowRecord(
@@ -159,16 +158,6 @@ SHADOW_REGISTRY: dict[str, ShadowRecord] = {
     ),
 
     # ── trace：永久观测，不设转正时钟 ──
-    "GOT_AMBUSH_VALIDATION_SHADOW": ShadowRecord(
-        env="GOT_AMBUSH_VALIDATION_SHADOW",
-        default="1",
-        kind="trace",
-        data_basis="backtestable",
-        status="trace",
-        artifact="ambush_lane_validation",
-        metric="rule-2 early 离开率 vs 对照组",
-        note="三规则只产提案；回测已显示区分度仅 +4.1pp。",
-    ),
     "GOT_ATTENTION_SHADOW": ShadowRecord(
         env="GOT_ATTENTION_SHADOW",
         default="true",
@@ -199,17 +188,6 @@ SHADOW_REGISTRY: dict[str, ShadowRecord] = {
         metric="audit status / findings",
         note="只读审计工具，不是决策 gate；建议按需跑，不每日跑。",
     ),
-    "GOT_FAMILY_CLUSTER_REVIEW": ShadowRecord(
-        env="GOT_FAMILY_CLUSTER_REVIEW",
-        default="off",
-        kind="gate",
-        data_basis="backtestable",
-        status="off",
-        artifact="family_cluster_shadow",
-        metric="纯度 / 覆盖 / 跨日 ID",
-        expiry="2026-11-30",
-        note="19 日回测已结案；live/off 是规则开关，不是影子期。",
-    ),
     "GOT_FAMILY_EMBED_FALLBACK": ShadowRecord(
         env="GOT_FAMILY_EMBED_FALLBACK",
         default="off",
@@ -234,17 +212,6 @@ SHADOW_REGISTRY: dict[str, ShadowRecord] = {
     ),
 
     # ── dead：已转正/删除，保留仅防复活 ──
-    "AGENT_SEMANTIC_GLUE_SHADOW": ShadowRecord(
-        env="AGENT_SEMANTIC_GLUE_SHADOW",
-        default="false",
-        kind="dead",
-        data_basis="n/a",
-        status="converted",
-        note=(
-            "A6 已转正；SHADOW 只影响日志，置 false 不会回退；回退只能 git revert。"
-            "存量名称保留（legacy 不强制改名），语义以登记表 dead 为准；新增 trace 不得再叫 shadow。"
-        ),
-    ),
     "SECTOR_ALIGN_SHADOW": ShadowRecord(
         env="SECTOR_ALIGN_SHADOW",
         default="false",
@@ -252,8 +219,7 @@ SHADOW_REGISTRY: dict[str, ShadowRecord] = {
         data_basis="n/a",
         status="converted",
         note=(
-            "T5 已转正，代码无读取点；仅存于 .env(.example) 作为历史回滚档案，"
-            "docs/got/flowchart.md 仍记载其回滚语义。不删除，避免破坏回滚文档链；"
+            "T5 已转正，代码无读取点；仅存于 .env(.example) 作为历史回滚档案；"
             "存量名称保留（legacy 不强制改名），新增 trace 不得再叫 shadow。"
         ),
     ),

@@ -659,22 +659,6 @@ def _merge_all(
     return deduped, pool
 
 
-def merge_news(
-    sina: List[Dict],
-    cls_news: List[Dict],
-    wallstreetcn: List[Dict],
-    eastmoney: List[Dict],
-    newsnow: List[Dict],
-    nga_forum: Optional[List[Dict]] = None,
-    ths_hot: Optional[List[Dict]] = None,
-) -> List[Dict]:
-    """7 源合并 + 去重 + 跨源标记 + 权重排序（截断到 MAX_MERGED_NEWS，LLM 输入口径）。"""
-    merged, _ = _merge_all(
-        sina, cls_news, wallstreetcn, eastmoney, newsnow, nga_forum, ths_hot,
-    )
-    return merged
-
-
 # =============================================================================
 # 粗筛池降噪：娱乐/社会热榜不进 LLM 泛读（2026-10-29）
 # =============================================================================

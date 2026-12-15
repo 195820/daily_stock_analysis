@@ -205,17 +205,14 @@ class AggregatorNode:
             ambush_pool=[],
             ambush_reservoir=[],
             ambush_veto_log=[],
-            ambush_lane_validation=None,
             ambush_gate_funnel=None,
             ambush_reservoir_overflow=None,
             crowded_families=[],
             mainline_endurance=[],
             family_suppression=[],
-            family_cluster_shadow=None,
             cross_node_signals=[],
             capital_divergence=None,
             market_theme=None,
-            conflict_summary_shadow=None,
         )
 
         if replay_mode:
@@ -602,7 +599,7 @@ class AggregatorNode:
 
     @staticmethod
     def _pct_rank(values: dict[str, float]) -> dict[str, float]:
-        """同日横截面百分位（0-1，中点口径 `(k+0.5)/n`；node6.recall 仍消费）。"""
+        """同日横截面百分位（0-1，中点口径 `(k+0.5)/n`）。"""
         ordered = sorted(values.items(), key=lambda kv: kv[1])
         n = len(ordered)
         if n == 0:
@@ -668,8 +665,8 @@ class AggregatorNode:
     def _build_relations_index(glue) -> dict[str, list[dict]]:
         """当日 in-memory glue → {board_code: [{event_id, direction}]} 索引。
 
-        与 _load_prev_glue_relations_index 消费端同构；glue 缺失/degraded/无 relations
-        时返回空索引（补挂恒 no-op）。护栏不变：direction 预筛、日历原值过闸。
+        与当日 glue 索引消费端同构；glue 缺失/degraded/无 relations 时返回空索引
+        （补挂恒 no-op）。护栏不变：direction 预筛、日历原值过闸。
         """
         index: dict[str, list[dict]] = {}
         for r in (getattr(glue, "relations", None) or []):

@@ -30,8 +30,8 @@
 ### 文档治理规范（2026-10-10 新增，防目录再漂移）
 
 - **计划文档单一落点**：实施/待批准计划一律写 `docs/got/plans/<描述性名称>_YYYYMMDD.md`（GOT 外的事写 `docs/archive/plans/`）；**仓库根目录不得存放 PLAN/审核稿/审查报告/执行报告类 .md**，根目录只保留 `README.md`/`CLAUDE.md`/`SKILL.md` 三个长期入口。
-- **过程稿完结即归档**：审计报告、决策简报、回测/矩阵读数、review 留痕等一次性产物完结后移入 `docs/got/archive/`，并在 [`docs/got/archive/README.md`](got/archive/README.md) 登记「原位置 / 性质 / 被什么取代」；正文不删（保留节号供代码注释引用），但**带路径的引用必须同步改指**。
-- **待拍板件例外**：结论未落档的决策简报可留在 `docs/got/` 顶层，拍板后当场入 archive 并回写 `backlog.md`。
+- **失效文档不保留正文**：旧架构、已作废过程稿、已封存研究稿不再保留正文，也不在现行文档中披露；只在 [`docs/got/archive/README.md`](got/archive/README.md) 登记分类索引（历史类别 / 原内容 / 处置摘要）。归档目录只保留基础索引，不存放历史正文。
+- **待拍板件例外**：结论未落档的决策简报可留在 `docs/got/` 顶层，拍板后从顶层移除并回写 `backlog.md` / `verification.md` 的现行结论（历史正文不保留）。
 - **状态头强制**：每份计划/分析/归档文档首屏必须有状态头（现行 / 已实施 / 待批准 / 已作废 / 史料）；写“已作废/已取代”时必须点名被谁取代与日期，**不得只写“已废弃”**。
 - **索引同步义务**：新增、改名、移动文档必须同批改 [`docs/INDEX.md`](INDEX.md) 与 [`docs/got/README.md`](got/README.md)；`docs/INDEX.md` 是全量索引，漏登记视为改动未完成。
 - **影子线必登判据**：新增任何影子模式开关/闸门，必须先在 `src/got/shadow_registry.py` 登记（缺省值、artifact、metric、样本门槛、expiry 全在表内）；[`docs/got/verification.md`](got/verification.md) 只登记人工判读/跨日结论，不重复逐键字段；**只写 CHANGELOG 不算登记**。
@@ -56,11 +56,11 @@
 
 ### GOT 运行规范
 
-- **影子模式输出总结**：当 GOT 运行包含影子模式内容（如 4.1 超限减仓 `sell_source_shadow`、4b 市场结构、3b 分歧摘要、T1/T1-H 审查层）时，运行完成后必须在终端输出总结，包括：
+- **影子模式输出总结**：当 GOT 运行包含当前生效的影子/观测线（如 `GOT_HOLDINGS_LLM_REVIEW_SHADOW`、`GOT_THEME_LEDGER` trace）时，运行完成后必须在终端输出总结，包括：
   - Phase 1 各节点核心结论（大盘/板块/资金/消息/情绪/聚合）
-  - 影子模式输出内容（`reasoning.md` 末尾「🧪 影子模式观测」段承载五条线：4b/3b/4.1/T1/T1-H；A6 glue 已转正，其关系/强度/家族统计改在 Node 6 正文「🧬 A6 语义粘合（已转正）」子块展示）
+  - 生效影子/观测输出（`reasoning.md` 末尾「🧪 影子模式观测」段；只渲染当前生效线：主题观察提醒、持仓数据供给、Node 7 持仓 LLM 复核影子）
   - Phase 2 交易建议（持仓分析/候选股/操作建议）
-  - 关键风险提示和主线续航评估
+  - 关键风险提示与当前约束
 
 ## 1.1 PR 标题规范（非阻断建议）
 
@@ -80,7 +80,7 @@
 ## 2. AI 协作资产治理
 
 - `AGENTS.md` 是仓库内 AI 协作规则的唯一真源。
-- `CLAUDE.md` 必须是指向 `AGENTS.md` 的软链接，用于兼容 Claude 生态。
+- `CLAUDE.md` 为 Claude 生态兼容入口（项目架构速览）；治理规则冲突时以 `docs/AGENTS.md` 为准。
 - `.github/copilot-instructions.md` 与 `.github/instructions/*.instructions.md` 是 GitHub Copilot / Coding Agent 的镜像或分层补充；若与本文件冲突，以 `AGENTS.md` 为准。
 - 仓库协作 skill 存放在 `.claude/skills/`，分析产物存放在 `.claude/reviews/`；前者可以入库，后者默认视为本地产物。
 - 根目录 `SKILL.md` 与 `docs/openclaw-skill-integration.md` 属于产品或外部集成说明，不是仓库协作规则真源。

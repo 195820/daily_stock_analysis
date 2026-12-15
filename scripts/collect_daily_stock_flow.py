@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """GOT v5 Stage 2：个股资金流日快照采集器（同花顺批量接口）。
 
-上游可行性：`docs/got/plans/GOT_V5_STAGE2_FEASIBILITY_20261202.md`
+上游可行性：同花顺批量资金流可行性验证
 （`akshare.stock_fund_flow_individual(symbol="即时")`：~12.6s / ~5,218 行 / 10 列，
 字段粒度为金额口径，`field_grade="net_amount_only"`）。
 

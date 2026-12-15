@@ -1,6 +1,6 @@
 # 本地每日 GOT Phase 1 串联运行器
 
-> 对应实施计划：[`got_node_6_v2_0.md`](../../../got_node_6_v2_0.md) Step 3「新增本地每日串联运行脚本」。
+> 对应实施计划：[`GOT_NODE6_V2_0_20261208.md`](GOT_NODE6_V2_0_20261208.md) Step 3「新增本地每日串联运行脚本」。
 > 脚本：`scripts/run_local_daily_got.py` · 测试：`tests/test_run_local_daily_got.py`
 
 ## 1. 用途

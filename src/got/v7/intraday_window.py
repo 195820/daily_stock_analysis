@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
 """冻结的 13:30 30m 窗口特征（v7 口径，唯一实现）。
 
-本模块从 :mod:`src.got.v7.data` 原样抽出，供离线面板（``build_panel``）与
-线上 30m 因子（:mod:`src.got.node2.intraday_30m_factors`）共用，**不存在第二份
-公式**。窗口定义：截至 ``CUTOFF``（13:30）的最近 ``WINDOW_BARS``（117）根 30m
+本模块供线上 30m 因子（:mod:`src.got.node2.intraday_30m_factors`）使用，**不存在
+第二份公式**。窗口定义：截至 ``CUTOFF``（13:30）的最近 ``WINDOW_BARS``（117）根 30m
 bar，至少 ``MIN_WINDOW_BARS``（80）根且覆盖 ``MIN_WINDOW_DATES``（10）个交易日。
 
 口径约定：
