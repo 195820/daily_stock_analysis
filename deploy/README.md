@@ -139,6 +139,16 @@ cd /opt/dsa/code && sudo -u dsa /opt/dsa/venv/bin/python \
 > collector 的 `efinance` / `akshare(EM)` 取数已强制改写为 HTTPS 并将 `*.push2.eastmoney.com` 归一到
 > `push2.eastmoney.com`，保留原有双源顺序与重试。仍失败时 `&&` 会跳过当日 GOT（避免陈旧 supply）。
 > 手工补跑/事后回填需显式传 `--allow-late-capture`（写入 `late_capture=true` 元数据，不关闭时钟保护）。
+>
+> **取数源切换（2026-12-16）**：ECS 对 `push2.eastmoney.com` / `82.push2.eastmoney.com` 的 HTTPS 批量分页
+> 仍被对端 `RemoteDisconnected` / `SSL unexpected eof`（ECS 单请求也不稳定，本机可通；12-14/15/16 连续 3 个
+> 交易日 13:30 失败），而新浪、腾讯从 ECS 可达。collector 默认 `--source auto` 现优先走新浪
+> `Market_Center.getHQNodeData` 全市场分页（约 56 页、`num=100`、每页间隔 0.2s、逐页重试），失败再回退
+> `efinance` / `akshare`；`--source sina` 可显式指定。新浪分页空页/非法页重试耗尽直接抛错，合并后要求
+> `rows ≥ max(5000, ceil(total×98%))` 才允许落盘；随后按当日 PIT `tdx_board_constituents.json` 补漏缺失
+> 活跃成分（腾讯行情，如 CDR `689009`），停牌行 `close_1330`/`ret_1330`/`float_shares` 置空。腾讯补漏失败降级为
+> Python stderr warning + `meta.supplement_error`，不阻断主快照；Node 2 `prepare_panel`/`compute_daily_vol_surge_proxy`
+> 对非正价格再次置 NaN，历史停牌零价不会在复牌日产生 `-1.0`/`inf`。
 
 ## 定时任务：dsa-news-collect.timer（新闻快照，零 LLM）
 

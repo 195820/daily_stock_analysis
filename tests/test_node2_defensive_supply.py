@@ -381,6 +381,36 @@ def test_prepare_panel_adds_columns_without_mutating() -> None:
     assert prepared["vol_20d"].iloc[-1] == pytest.approx(0.0)
 
 
+def test_prepare_panel_masks_non_positive_close_and_resume_gap() -> None:
+    dates = [
+        day.strftime("%Y-%m-%d") for day in pd.bdate_range("2026-11-02", periods=15)
+    ]
+    rows = []
+    for index, day in enumerate(dates):
+        close = 10.0
+        if index == 12:
+            close = 0.0
+        elif index >= 13:
+            close = 11.0
+        rows.append(
+            {
+                "trade_date": day,
+                "code": "000001",
+                "close": close,
+                "ret_1330": -1.0 if close == 0.0 else 0.0,
+                "amount": 200_000_000.0,
+                "turnover": 2.0,
+            }
+        )
+    prepared = prepare_panel(pd.DataFrame(rows))
+    zero_row = prepared.loc[prepared["trade_date"] == dates[12]].iloc[0]
+    assert pd.isna(zero_row["close"])
+    assert pd.isna(zero_row["ret_1330"])
+    vol = prepared["vol_20d"].dropna()
+    assert all(not math.isinf(float(value)) for value in vol.to_numpy())
+    assert math.isfinite(float(prepared["vol_20d"].iloc[-1]))
+
+
 def test_limit_pct_inference() -> None:
     panel = pd.DataFrame(
         [
@@ -653,6 +683,43 @@ def test_compute_daily_vol_surge_proxy_and_insufficient_history() -> None:
     assert short_values["000001"] is None
     assert short_meta["basis"] == "missing"
     assert short_meta["resolved"] == 0
+
+
+def test_compute_daily_vol_surge_proxy_masks_zero_price_and_resume_gap() -> None:
+    dates = [
+        day.strftime("%Y-%m-%d") for day in pd.bdate_range("2026-12-01", periods=15)
+    ]
+    rows = []
+    for index, day in enumerate(dates):
+        if index < 13:
+            row = {
+                "trade_date": day,
+                "code": "000003",
+                "close_1330": 10.0,
+                "prev_close": 10.0,
+                "amount": 1.0e8,
+            }
+        elif index == 13:
+            row = {
+                "trade_date": day,
+                "code": "000003",
+                "close_1330": 0.0,
+                "prev_close": 10.0,
+                "amount": 1.0e9,
+            }
+        else:
+            row = {
+                "trade_date": day,
+                "code": "000003",
+                "close_1330": 11.0,
+                "prev_close": float("nan"),
+                "amount": 2.0e8,
+            }
+        rows.append(row)
+    values, meta = compute_daily_vol_surge_proxy(pd.DataFrame(rows), dates[-1])
+    assert values["000003"] == pytest.approx(0.0)
+    assert meta["resolved"] == 1
+    assert meta["basis"] == "daily_proxy_1330"
 
 
 def test_compute_daily_vol_surge_proxy_fallback_close_pct_change() -> None:

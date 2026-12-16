@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 
 import pandas as pd
@@ -105,6 +106,305 @@ def test_force_https_eastmoney_url_rewrites_scheme_and_push2_edge():
         module._force_https_eastmoney_url("http://example.com/api")
         == "http://example.com/api"
     )
+
+
+def test_sina_frame_units_and_normalization():
+    raw = module._sina_rows_frame(
+        [
+            {
+                "symbol": "bj920000",
+                "code": "920000",
+                "name": "安徽凤凰",
+                "trade": "9.690",
+                "settlement": "9.750",
+                "volume": 342246,
+                "amount": 3318673,
+                "turnoverratio": 0.59424,
+                "nmc": 55808.513325,
+                "open": "9.690",
+                "high": "9.790",
+                "low": "9.600",
+            }
+        ]
+    )
+    out = module.normalize_spot_frame(
+        raw,
+        trade_date="2026-12-16",
+        captured_at="2026-12-16T14:00:00",
+        source=module.SINA_SOURCE,
+    )
+    assert list(out["code"]) == ["920000"]
+    row = out.iloc[0]
+    assert row["source"] == module.SINA_SOURCE
+    assert row["morning_volume"] == pytest.approx(342246.0)
+    assert row["morning_amount"] == pytest.approx(3318673.0)
+    assert row["turnover_1330"] == pytest.approx(0.0059424)
+    assert row["float_shares"] == pytest.approx(55808.513325 * 10000.0 / 9.69)
+    assert row["turnover_full"] == pytest.approx(
+        342246.0 / (55808.513325 * 10000.0 / 9.69), rel=1e-5
+    )
+    assert row["ret_1330"] == pytest.approx(9.69 / 9.75 - 1.0)
+
+
+def test_fetch_sina_spot_paginates_count_and_reports_source(monkeypatch):
+    requested: list[tuple[str, int | None]] = []
+    expect_list_values: list[bool] = []
+
+    def fake_get_json(url, params=None, **kwargs):
+        if url == module.SINA_SPOT_COUNT_URL:
+            requested.append(("count", None))
+            return "250"
+        assert url == module.SINA_SPOT_URL
+        assert params["num"] == module.SINA_PAGE_SIZE
+        assert params["node"] == "hs_a"
+        expect_list_values.append(bool(kwargs.get("expect_list")))
+        page = int(params["page"])
+        requested.append(("page", page))
+        count = 100 if page < 3 else 50
+        start = (page - 1) * 100
+        return [
+            {
+                "symbol": f"sh{600000 + i:06d}",
+                "code": f"{600000 + i:06d}",
+                "name": f"股票{i}",
+                "trade": "10.0",
+                "settlement": "9.5",
+                "volume": 100000,
+                "amount": 1000000,
+                "turnoverratio": 1.0,
+                "nmc": 100000.0,
+                "open": "9.8",
+                "high": "10.2",
+                "low": "9.7",
+            }
+            for i in range(start, start + count)
+        ]
+
+    monkeypatch.setattr(module, "_sina_get_json", fake_get_json)
+    monkeypatch.setattr(module, "SINA_PAGE_DELAY", 0)
+    monkeypatch.setattr(module, "SINA_MIN_ROWS", 0)
+    raw, source = module._fetch_sina_spot()
+
+    assert source == module.SINA_SOURCE
+    assert requested == [("count", None), ("page", 1), ("page", 2), ("page", 3)]
+    assert expect_list_values == [True, True, True]
+    assert len(raw) == 250
+    assert raw.iloc[0]["成交量"] == pytest.approx(1000.0)
+
+
+def test_fetch_sina_spot_rejects_incomplete_pagination(monkeypatch):
+    def fake_get_json(url, params=None, **kwargs):
+        if url == module.SINA_SPOT_COUNT_URL:
+            return "250"
+        page = int(params["page"])
+        count = 100 if page == 1 else 5
+        return [{"code": f"{600000 + i:06d}"} for i in range(count)]
+
+    monkeypatch.setattr(module, "_sina_get_json", fake_get_json)
+    monkeypatch.setattr(module, "SINA_PAGE_DELAY", 0)
+    monkeypatch.setattr(module, "SINA_MIN_ROWS", 0)
+    with pytest.raises(RuntimeError, match="sina spot incomplete"):
+        module._fetch_sina_spot()
+
+
+def test_fetch_sina_spot_rejects_duplicate_pages(monkeypatch):
+    def fake_get_json(url, params=None, **kwargs):
+        if url == module.SINA_SPOT_COUNT_URL:
+            return "250"
+        return [
+            {"code": f"{600000 + i:06d}"} for i in range(min(100, 250))
+        ]
+
+    monkeypatch.setattr(module, "_sina_get_json", fake_get_json)
+    monkeypatch.setattr(module, "SINA_PAGE_DELAY", 0)
+    monkeypatch.setattr(module, "SINA_MIN_ROWS", 0)
+    with pytest.raises(RuntimeError, match="sina spot incomplete"):
+        module._fetch_sina_spot()
+
+
+def test_fetch_sina_spot_empty_page_raises_instead_of_skipping(monkeypatch):
+    def fake_get_json(url, params=None, **kwargs):
+        if url == module.SINA_SPOT_COUNT_URL:
+            return "300"
+        page = int(params["page"])
+        if page == 2:
+            return []
+        return [{}, {}]
+
+    monkeypatch.setattr(module, "_sina_get_json", fake_get_json)
+    monkeypatch.setattr(module, "SINA_PAGE_DELAY", 0)
+    monkeypatch.setattr(module, "SINA_MIN_ROWS", 0)
+    with pytest.raises(RuntimeError, match="sina spot page 2 is empty"):
+        module._fetch_sina_spot()
+
+
+def test_normalize_masks_suspended_price_ret_and_float_shares():
+    raw = _ef_frame().copy()
+    mask = raw["股票代码"] == "000003"
+    raw.loc[mask, "最新价"] = 0.0
+    raw.loc[mask, "昨日收盘"] = 8.0
+    raw.loc[mask, "成交量"] = 0.0
+    raw.loc[mask, "成交额"] = 0.0
+    out = module.normalize_spot_frame(
+        raw,
+        trade_date="2026-12-16",
+        captured_at="2026-12-16T13:30:00",
+        source="sina.market_center_hs_a",
+    )
+    row = out.loc[out["code"] == "000003"].iloc[0]
+    assert bool(row["is_suspended"]) is True
+    assert pd.isna(row["close_1330"])
+    assert pd.isna(row["ret_1330"])
+    assert pd.isna(row["float_shares"])
+    assert row["morning_volume"] == 0.0
+
+
+def _tencent_payload(
+    *,
+    code: str = "689009",
+    name: str = "九号公司-WD",
+    close: float = 34.82,
+    prev_close: float = 35.94,
+    open_: float = 35.72,
+    high: float = 36.04,
+    low: float = 34.62,
+    amount_wan: float = 54484.0,
+    turnover_pct: float = 2.77,
+    nmc_yi: float = 195.74,
+) -> str:
+    fields = [""] * 50
+    fields[1] = name
+    fields[2] = code
+    fields[3] = str(close)
+    fields[4] = str(prev_close)
+    fields[5] = str(open_)
+    fields[33] = str(high)
+    fields[34] = str(low)
+    fields[37] = str(amount_wan)
+    fields[38] = str(turnover_pct)
+    fields[44] = str(nmc_yi)
+    return "~".join(fields)
+
+
+def test_tencent_quote_row_derives_star_cdr_units():
+    row = module._tencent_quote_row("689009", _tencent_payload())
+    assert row is not None
+    assert row["代码"] == "689009"
+    assert row["流通市值"] == pytest.approx(195.74e8)
+    assert row["成交额"] == pytest.approx(54484.0 * 10000.0)
+    expected_float = 195.74e8 / 34.82
+    assert row["成交量"] == pytest.approx(2.77 / 100.0 * expected_float / 100.0)
+
+    out = module.normalize_spot_frame(
+        pd.DataFrame([row]),
+        trade_date="2026-12-16",
+        captured_at="2026-12-16T13:30:00",
+        source=module.TENCENT_SOURCE,
+    )
+    normalized = out.iloc[0]
+    assert normalized["source"] == module.TENCENT_SOURCE
+    assert normalized["morning_volume"] == pytest.approx(
+        2.77 / 100.0 * expected_float
+    )
+    assert normalized["turnover_full"] == pytest.approx(0.0277)
+    assert normalized["float_shares"] == pytest.approx(expected_float)
+    assert normalized["ret_1330"] == pytest.approx(34.82 / 35.94 - 1.0)
+
+
+def test_fetch_tencent_spot_parses_batch_and_ignores_unknown(monkeypatch):
+    seen_urls: list[str] = []
+
+    def fake_get_text(url):
+        seen_urls.append(url)
+        return f'v_sh689009="{_tencent_payload()}";'
+
+    monkeypatch.setattr(module, "_tencent_get_text", fake_get_text)
+    raw = module._fetch_tencent_spot(["689009", "920000"])
+    assert len(seen_urls) == 1
+    assert "sh689009" in seen_urls[0]
+    assert "bj920000" in seen_urls[0]
+    assert list(raw["代码"]) == ["689009"]
+
+
+def test_supplement_missing_constituents_adds_active_tencent_row(monkeypatch):
+    base = module.normalize_spot_frame(
+        _ef_frame(),
+        trade_date="2026-12-16",
+        captured_at="2026-12-16T13:30:00",
+        source=module.SINA_SOURCE,
+    )
+    requested: list[list[str]] = []
+
+    def fake_fetch(codes):
+        requested.append(list(codes))
+        return pd.DataFrame(
+            [module._tencent_quote_row("689009", _tencent_payload())]
+        )
+
+    monkeypatch.setattr(module, "_fetch_tencent_spot", fake_fetch)
+    merged, added = module._supplement_missing_constituents(
+        base,
+        {"000001", "600000", "689009"},
+        trade_date="2026-12-16",
+        captured_at="2026-12-16T13:30:00",
+    )
+    assert requested == [["689009"]]
+    assert added == ["689009"]
+    row = merged.loc[merged["code"] == "689009"].iloc[0]
+    assert row["source"] == module.TENCENT_SOURCE
+    assert bool(row["eligible"]) is True
+    assert module._tencent_symbol("689009") == "sh689009"
+    assert module._tencent_symbol("920000") == "bj920000"
+    assert module._tencent_symbol("300750") == "sz300750"
+
+
+def test_constituent_codes_reads_pit_boards(tmp_path: Path):
+    path = tmp_path / "tdx_board_constituents.json"
+    path.write_text(
+        json.dumps(
+            {
+                "boards": {
+                    "880390": {"name": "汽车类", "codes": ["689009", "000001"]},
+                    "880001": {"name": "测试", "codes": ["510300"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert module._constituent_codes(path) == {"000001", "689009"}
+    assert module._constituent_codes(tmp_path / "missing.json") == set()
+
+
+def test_fetch_spot_auto_prefers_sina(monkeypatch):
+    monkeypatch.setattr(
+        module,
+        "_fetch_sina_spot",
+        lambda: (pd.DataFrame({"代码": ["000001"]}), module.SINA_SOURCE),
+    )
+    monkeypatch.setattr(
+        module,
+        "_fetch_efinance",
+        lambda: (_ for _ in ()).throw(AssertionError("eastmoney should be skipped")),
+    )
+    frame, source = module.fetch_spot("auto", attempts=1)
+    assert source == module.SINA_SOURCE
+    assert len(frame) == 1
+
+
+def test_fetch_spot_auto_falls_back_to_eastmoney(monkeypatch):
+    monkeypatch.setattr(
+        module,
+        "_fetch_sina_spot",
+        lambda: (_ for _ in ()).throw(RuntimeError("sina blocked")),
+    )
+    monkeypatch.setattr(
+        module,
+        "_fetch_efinance",
+        lambda: (_ef_frame(), "efinance.stock.get_realtime_quotes"),
+    )
+    frame, source = module.fetch_spot("auto", attempts=1)
+    assert source == "efinance.stock.get_realtime_quotes"
+    assert not frame.empty
 
 
 def test_allow_late_capture_bypasses_clock_guard(monkeypatch):
@@ -455,6 +755,7 @@ def test_build_parser_defaults_vol_surge_mode_to_daily_proxy():
     assert args.vol_surge_mode == "daily_proxy"
     explicit = module.build_parser().parse_args(["--vol-surge-mode", "30m"])
     assert explicit.vol_surge_mode == "30m"
+    assert module.build_parser().parse_args(["--source", "sina"]).source == "sina"
 
 
 def test_build_supply_passes_no_flow_metrics(monkeypatch, tmp_path: Path):

@@ -540,6 +540,14 @@ def prepare_panel(panel: pd.DataFrame, *, history_days: int = 60) -> pd.DataFram
             frame["close"].notna(),
             pd.to_numeric(frame["close_1330"], errors="coerce"),
         )
+    # 停牌占位零价/负价不参与收益与波动率计算，避免历史快照里的 0 在
+    # 复牌日被 pct_change 放大成 inf 或 -100%。
+    frame["close"] = pd.to_numeric(frame["close"], errors="coerce")
+    frame["close"] = frame["close"].where(frame["close"] > 0.0)
+    if "ret_1330" in frame.columns:
+        frame["ret_1330"] = pd.to_numeric(frame["ret_1330"], errors="coerce").where(
+            frame["close"] > 0.0
+        )
 
     # 涨跌停比例：显式列优先，缺失行用代码前缀 + ST 推断补齐。
     inferred = _inferred_limit_pct(frame)
@@ -645,6 +653,7 @@ def compute_daily_vol_surge_proxy(
 
     price = _numeric(frame, "close_1330")
     price = price.where(price.notna(), _numeric(frame, "close"))
+    price = price.where(price > 0.0)
     amount = _numeric(frame, "amount")
     amount = amount.where(amount.notna(), _numeric(frame, "morning_amount"))
     prev_close = _numeric(frame, "prev_close")

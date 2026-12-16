@@ -41,6 +41,9 @@ Usage
     # smoke check without writing
     python scripts/collect_intraday_1330_snapshot.py --dry-run
 
+    # explicit source selection (auto: sina -> efinance -> akshare)
+    python scripts/collect_intraday_1330_snapshot.py --source sina --build-supply
+
     # explicit late capture / backfill after 13:35 (marks meta late_capture=true)
     python scripts/collect_intraday_1330_snapshot.py --date YYYY-MM-DD --allow-late-capture --build-supply --run-got --verify-flow
 
@@ -53,10 +56,12 @@ import argparse
 import json
 import math
 import os
+import re
 import shlex
 import subprocess
 import sys
 import tempfile
+import time as _time
 from contextlib import contextmanager
 from datetime import date, datetime, time
 from pathlib import Path
@@ -78,6 +83,24 @@ DEFAULT_STATIC_CONSTITUENTS = ROOT / "data" / "_replay" / "tdx_board_constituent
 DEFAULT_HISTORY_DAYS = 75
 CUTOFF = time(13, 30)
 MAX_DELAY_MINUTES = 5
+SINA_SPOT_URL = (
+    "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+    "Market_Center.getHQNodeData"
+)
+SINA_SPOT_COUNT_URL = (
+    "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+    "Market_Center.getHQNodeStockCount?node=hs_a"
+)
+SINA_PAGE_SIZE = 100
+SINA_PAGE_DELAY = 0.2
+SINA_TIMEOUT = 15
+SINA_SOURCE = "sina.market_center_hs_a"
+SINA_MIN_ROWS = 5000
+SINA_MIN_COVERAGE = 0.98
+TENCENT_SPOT_URL = "https://qt.gtimg.cn/q="
+TENCENT_TIMEOUT = 15
+TENCENT_BATCH_SIZE = 60
+TENCENT_SOURCE = "tencent.qt_gtimg_supplement"
 A_SHARE_PREFIXES = (
     "600", "601", "603", "605", "688", "689",
     "000", "001", "002", "003", "300", "301",
@@ -265,14 +288,18 @@ def normalize_spot_frame(
         | (amount <= 0.0)
     )
     eligible = (~is_suspended) & (close > 0.0)
+    # Match Eastmoney's suspended-row contract: no trade price, no returns and
+    # no float-share-derived volatility input. Otherwise Sina's trade=0 becomes
+    # a fake -100% return in downstream rolling vol_20d.
+    close = close.mask(is_suspended)
     float_shares = circ_mv / close.where(close > 0.0)
     turnover = (turnover_pct / 100.0).where(turnover_pct.notna())
     turnover_full = (volume / float_shares.where(float_shares > 0.0)).where(
         float_shares > 0.0, turnover
     )
-    ret_1330 = (close / prev_close.where(prev_close > 0.0) - 1.0).where(
-        prev_close > 0.0
-    )
+    ret_1330 = (
+        close.where(close > 0.0) / prev_close.where(prev_close > 0.0) - 1.0
+    ).where((close > 0.0) & (prev_close > 0.0) & (~is_suspended))
 
     result = pd.DataFrame(
         {
@@ -395,20 +422,369 @@ def _fetch_akshare() -> tuple[pd.DataFrame, str]:
     return frame, "akshare.stock_zh_a_spot_em"
 
 
+def _sina_rows_frame(rows: Sequence[Mapping[str, Any]]) -> pd.DataFrame:
+    """Map Sina Market_Center rows into the collector's raw spot columns.
+
+    Sina reports `volume` in shares and `nmc` (float market cap) in 10k CNY,
+    while ``normalize_spot_frame`` expects lots and CNY respectively.
+    """
+    if not rows:
+        return pd.DataFrame()
+    raw = pd.DataFrame(rows)
+
+    def _col(name: str) -> pd.Series:
+        if name in raw.columns:
+            return raw[name]
+        return pd.Series([None] * len(raw), index=raw.index, dtype="object")
+
+    def _num(name: str) -> pd.Series:
+        return pd.to_numeric(_col(name), errors="coerce")
+
+    if "code" in raw.columns:
+        code = _col("code")
+    elif "symbol" in raw.columns:
+        code = _col("symbol").astype(str).str[2:]
+    else:
+        code = pd.Series([None] * len(raw), index=raw.index, dtype="object")
+
+    return pd.DataFrame(
+        {
+            "代码": code,
+            "名称": _col("name"),
+            "最新价": _col("trade"),
+            "昨收": _col("settlement"),
+            # Sina volume is shares; normalize_spot_frame multiplies lots by 100.
+            "成交量": _num("volume") / 100.0,
+            "成交额": _col("amount"),
+            "换手率": _col("turnoverratio"),
+            # Sina nmc is 流通市值 (万元); normalize expects 元.
+            "流通市值": _num("nmc") * 10000.0,
+            "今开": _col("open"),
+            "最高": _col("high"),
+            "最低": _col("low"),
+        }
+    )
+
+
+def _sina_get_json(
+    url: str,
+    params: Optional[Mapping[str, Any]] = None,
+    *,
+    expect_list: bool = False,
+) -> Any:
+    """GET a Sina JSON payload with fresh connections and bounded retries."""
+    import requests
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Referer": "https://finance.sina.com.cn/",
+    }
+    last_exc: Optional[Exception] = None
+    for attempt in range(1, 4):
+        try:
+            with requests.Session() as session:
+                session.headers.update(headers)
+                response = session.get(
+                    url, params=dict(params or {}), timeout=SINA_TIMEOUT
+                )
+                response.raise_for_status()
+                payload = response.json()
+                if expect_list and (
+                    not isinstance(payload, list) or not payload
+                ):
+                    raise ValueError(
+                        "expected non-empty list, got "
+                        f"{type(payload).__name__}"
+                    )
+                return payload
+        except Exception as exc:  # noqa: BLE001 - retry transport/parse errors
+            last_exc = exc
+        if attempt < 3:
+            _time.sleep(0.5 * attempt)
+    raise RuntimeError(
+        f"sina request failed: {url}: {type(last_exc).__name__}: {last_exc}"
+    ) from last_exc
+
+
+def _fetch_sina_spot() -> tuple[pd.DataFrame, str]:
+    """Fetch full-market A-share spot table from Sina Market_Center.
+
+    Eastmoney push2 is blocked/reset from the ECS egress IP (both HTTPS edge
+    hosts), while Sina and Tencent remain reachable. Sina serves at most 100
+    rows per page; page sequentially with a small gap to avoid triggering the
+    public endpoint's temporary IP throttle.
+    """
+    count_payload = _sina_get_json(SINA_SPOT_COUNT_URL)
+    match = re.search(r"\d+", str(count_payload))
+    if not match:
+        raise RuntimeError(f"sina spot count unavailable: {count_payload!r}")
+    total = int(match.group(0))
+    if total <= 0:
+        raise RuntimeError(f"sina spot count invalid: {total}")
+
+    pages = math.ceil(total / SINA_PAGE_SIZE)
+    rows: list[Mapping[str, Any]] = []
+    for page in range(1, pages + 1):
+        payload = _sina_get_json(
+            SINA_SPOT_URL,
+            {
+                "page": page,
+                "num": SINA_PAGE_SIZE,
+                "sort": "symbol",
+                "asc": 1,
+                "node": "hs_a",
+                "symbol": "",
+                "_s_r_a": "page",
+            },
+            expect_list=True,
+        )
+        if not isinstance(payload, list):
+            raise RuntimeError(
+                f"sina spot page {page} is not a list: {type(payload).__name__}"
+            )
+        if not payload:
+            raise RuntimeError(f"sina spot page {page} is empty")
+        rows.extend(payload)
+        if page < pages:
+            _time.sleep(SINA_PAGE_DELAY)
+
+    min_rows = max(SINA_MIN_ROWS, math.ceil(total * SINA_MIN_COVERAGE))
+    unique_codes: set[str] = set()
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        raw_code = row.get("code")
+        if raw_code is None:
+            raw_code = str(row.get("symbol", ""))[2:]
+        code = _code(raw_code)
+        if code:
+            unique_codes.add(code)
+    if len(rows) < min_rows or len(unique_codes) < min_rows:
+        raise RuntimeError(
+            f"sina spot incomplete: rows={len(rows)} unique={len(unique_codes)} "
+            f"total={total} min_required={min_rows}"
+        )
+    frame = _sina_rows_frame(rows)
+    if frame.empty:
+        raise RuntimeError("sina spot returned no rows")
+    return frame, SINA_SOURCE
+
+
+def _tencent_symbol(code: str) -> Optional[str]:
+    code = _code(code)
+    if not _a_share(code):
+        return None
+    if code.startswith(("4", "8", "92")):
+        return f"bj{code}"
+    if code.startswith("6"):
+        return f"sh{code}"
+    if code.startswith(("0", "3")):
+        return f"sz{code}"
+    return None
+
+
+def _tencent_get_text(url: str) -> str:
+    import requests
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Referer": "https://web.sqt.gtimg.cn/",
+    }
+    last_exc: Optional[Exception] = None
+    for attempt in range(1, 4):
+        try:
+            with requests.Session() as session:
+                session.headers.update(headers)
+                response = session.get(url, timeout=TENCENT_TIMEOUT)
+                response.raise_for_status()
+                return response.content.decode("gbk", errors="ignore")
+        except Exception as exc:  # noqa: BLE001 - retry transport errors
+            last_exc = exc
+        if attempt < 3:
+            _time.sleep(0.5 * attempt)
+    raise RuntimeError(
+        f"tencent request failed: {url}: {type(last_exc).__name__}: {last_exc}"
+    ) from last_exc
+
+
+def _tencent_quote_row(code: str, payload: str) -> Optional[dict[str, Any]]:
+    """Parse one Tencent quote into collector raw columns.
+
+    Tencent reports volume in lots for main/SZ/BJ boards but in shares for
+    STAR (688/689); do not infer units from the code prefix. Derive volume
+    from turnover * float_shares instead so all markets share one formula.
+    """
+    fields = payload.split("~")
+    if len(fields) < 45:
+        return None
+
+    def _f(idx: int) -> float:
+        try:
+            return float(str(fields[idx]).strip())
+        except (TypeError, ValueError):
+            return float("nan")
+
+    close = _f(3)
+    prev_close = _f(4)
+    day_open = _f(5)
+    high = _f(33)
+    low = _f(34)
+    amount_wan = _f(37)
+    turnover_pct = _f(38)
+    nmc_yi = _f(44)
+    if not all(
+        math.isfinite(value)
+        for value in (close, prev_close, amount_wan, turnover_pct, nmc_yi)
+    ):
+        return None
+    if (
+        close <= 0.0
+        or prev_close <= 0.0
+        or amount_wan <= 0.0
+        or turnover_pct <= 0.0
+        or nmc_yi <= 0.0
+    ):
+        return None
+    circ_mv = nmc_yi * 1e8
+    float_shares = circ_mv / close
+    if not math.isfinite(float_shares) or float_shares <= 0.0:
+        return None
+    volume_lots = (turnover_pct / 100.0 * float_shares) / 100.0
+    return {
+        "代码": _code(code),
+        "名称": str(fields[1]).strip() or _code(code),
+        "最新价": close,
+        "昨收": prev_close,
+        "成交量": volume_lots,
+        "成交额": amount_wan * 10000.0,
+        "换手率": turnover_pct,
+        "流通市值": circ_mv,
+        "今开": day_open if math.isfinite(day_open) else close,
+        "最高": high if math.isfinite(high) else close,
+        "最低": low if math.isfinite(low) else close,
+    }
+
+
+def _fetch_tencent_spot(codes: Sequence[str]) -> pd.DataFrame:
+    pairs: list[tuple[str, str]] = []
+    for raw_code in codes:
+        code = _code(raw_code)
+        symbol = _tencent_symbol(code)
+        if symbol:
+            pairs.append((symbol, code))
+    if not pairs:
+        return pd.DataFrame()
+    rows: list[dict[str, Any]] = []
+    for start in range(0, len(pairs), TENCENT_BATCH_SIZE):
+        chunk = pairs[start : start + TENCENT_BATCH_SIZE]
+        text = _tencent_get_text(
+            TENCENT_SPOT_URL + ",".join(symbol for symbol, _ in chunk)
+        )
+        mapping = dict(chunk)
+        for line in text.split(";"):
+            line = line.strip()
+            if not line:
+                continue
+            match = re.match(r'v_([a-z]{2}\d{6})="([^"]*)"', line)
+            if not match:
+                continue
+            symbol, payload = match.group(1), match.group(2)
+            code = mapping.get(symbol)
+            if not code:
+                continue
+            row = _tencent_quote_row(code, payload)
+            if row:
+                rows.append(row)
+        if start + TENCENT_BATCH_SIZE < len(pairs):
+            _time.sleep(0.2)
+    return pd.DataFrame(rows)
+
+
+def _constituent_codes(path: Path) -> set[str]:
+    """Read all A-share codes from a PIT/static board-constituents JSON."""
+    source = Path(path)
+    if not source.exists():
+        return set()
+    try:
+        payload = json.loads(source.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return set()
+    boards = payload.get("boards", payload) if isinstance(payload, Mapping) else {}
+    if not isinstance(boards, Mapping):
+        return set()
+    codes: set[str] = set()
+    for info in boards.values():
+        if not isinstance(info, Mapping):
+            continue
+        for raw_code in info.get("codes") or info.get("constituents") or []:
+            code = _code(raw_code)
+            if _a_share(code):
+                codes.add(code)
+    return codes
+
+
+def _supplement_missing_constituents(
+    frame: pd.DataFrame,
+    required_codes: set[str],
+    *,
+    trade_date: str,
+    captured_at: str,
+) -> tuple[pd.DataFrame, list[str]]:
+    """Fill active PIT constituents missing from the primary spot source.
+
+    Sina ``node=hs_a`` excludes CDRs such as 689009; Tencent quote coverage
+    keeps those active board members in the snapshot while skipping
+    suspended/no-trade quotes.
+    """
+    if frame is None or frame.empty or not required_codes:
+        return frame, []
+    present = set(frame["code"].astype(str))
+    missing = sorted(set(required_codes) - present)
+    if not missing:
+        return frame, []
+    extra_raw = _fetch_tencent_spot(missing)
+    if extra_raw is None or extra_raw.empty:
+        return frame, []
+    extra = normalize_spot_frame(
+        extra_raw,
+        trade_date=trade_date,
+        captured_at=captured_at,
+        source=TENCENT_SOURCE,
+    )
+    if extra.empty:
+        return frame, []
+    merged = pd.concat([frame, extra], ignore_index=True)
+    merged = (
+        merged.drop_duplicates("code", keep="last")
+        .sort_values("code", kind="mergesort")
+        .reset_index(drop=True)
+    )
+    return merged, sorted(extra["code"].astype(str).unique().tolist())
+
+
 def fetch_spot(source: str = "auto", *, attempts: int = 2) -> tuple[pd.DataFrame, str]:
     """Fetch full-market A-share spot table. No `.env` keys are read.
 
-    A 13:30 pipeline has no second chance later in the day, so each source gets
-    a small bounded retry before falling back to the other public endpoint.
+    Auto order prefers Sina because Eastmoney push2 is reset from the ECS
+    egress IP; efinance/akshare remain fallbacks for environments where
+    Eastmoney is reachable. Each source gets a small bounded retry.
     """
-    import time as _time
-
     errors: list[str] = []
-    choices = ("efinance", "akshare") if source == "auto" else (source,)
+    choices = ("sina", "efinance", "akshare") if source == "auto" else (source,)
     for name in choices:
         for attempt in range(1, max(1, int(attempts)) + 1):
             try:
-                if name == "efinance":
+                if name == "sina":
+                    frame, source_name = _fetch_sina_spot()
+                elif name == "efinance":
                     frame, source_name = _fetch_efinance()
                 elif name == "akshare":
                     frame, source_name = _fetch_akshare()
@@ -1016,7 +1392,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--date", default=date.today().isoformat(), help="trade date YYYY-MM-DD")
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT, help="daily snapshot root")
-    parser.add_argument("--source", choices=("auto", "efinance", "akshare"), default="auto")
+    parser.add_argument(
+        "--source",
+        choices=("auto", "sina", "efinance", "akshare"),
+        default="auto",
+        help="spot source; auto tries sina, then efinance/akshare",
+    )
     parser.add_argument("--force", action="store_true", help="overwrite today's snapshot")
     parser.add_argument("--dry-run", action="store_true", help="fetch and normalize, do not write")
     parser.add_argument("--allow-after-close", action="store_true", help="bypass clock guard (smoke only)")
@@ -1067,6 +1448,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     as_of = str(args.date)[:10]
     captured_at = datetime.now().isoformat(timespec="seconds")
+    supplemented: list[str] = []
+    supplement_error: Optional[str] = None
 
     if not args.skip_fetch:
         if (
@@ -1096,10 +1479,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 raise SystemExit(
                     f"spot data is for {latest}, not requested {as_of}; refusing stale snapshot"
                 )
+        constituents_for_coverage = _constituents_path(
+            as_of,
+            args.constituents_root,
+            args.static_constituents,
+            allow_static=args.allow_static_constituents,
+        )
+        try:
+            frame, supplemented = _supplement_missing_constituents(
+                frame,
+                _constituent_codes(constituents_for_coverage),
+                trade_date=as_of,
+                captured_at=captured_at,
+            )
+        except Exception as exc:  # noqa: BLE001 - supplemental source must not kill primary snapshot
+            supplement_error = f"{type(exc).__name__}: {exc}"
+            supplemented = []
+            print(
+                f"[1330] WARNING tencent supplement failed: {supplement_error}; "
+                "continuing with primary spot snapshot",
+                file=sys.stderr,
+            )
         print(
             f"[1330] {as_of} source={source} raw={len(raw)} kept={len(frame)} "
             f"amount={frame['morning_amount'].sum():.0f}"
         )
+        if supplemented:
+            print(
+                f"[1330] supplemented={len(supplemented)} "
+                f"source={TENCENT_SOURCE} codes={','.join(supplemented)}"
+            )
         if args.vol_surge_mode == "30m":
             frame, vol_surge_meta = attach_vol_surge(
                 frame, as_of=as_of, factor_path=args.factor_path
@@ -1128,6 +1537,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         extra_meta = vol_surge_meta_payload(vol_surge_meta)
         if args.allow_late_capture:
             extra_meta["late_capture"] = True
+        if supplemented:
+            extra_meta["supplement_source"] = TENCENT_SOURCE
+            extra_meta["supplement_codes"] = supplemented
+        if supplement_error:
+            extra_meta["supplement_error"] = supplement_error
         parquet_path, meta_path = write_snapshot(
             frame,
             out_dir=args.out_dir,
