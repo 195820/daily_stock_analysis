@@ -12,10 +12,12 @@ Instance <TradePlanRecord …> is not bound to a Session」。
 from __future__ import annotations
 
 import os
+import sqlite3
 from datetime import date, timedelta
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import text
 
 from src.config import Config
 from src.got.decision_plan import (
@@ -98,9 +100,7 @@ def test_reconcile_records_readable_after_session_close(isolated_db) -> None:
             target_quantity=100.0,
             target_value=150000.0,
             execution_status="pending",
-            # valid_until 相对「今天」而非固定 plan_date：reconcile 的过期判据读
-            # date.today()，固定日期会在若干天后把本用例变成恒 expired（2026-11-02 实锤）。
-            valid_until=date.today() + timedelta(days=3),
+            valid_until=yesterday + timedelta(days=3),
         )
     )
     session.commit()
@@ -135,7 +135,7 @@ def test_reconcile_cancelled_buy_closes_open_anchors(isolated_db) -> None:
             target_quantity=100.0,
             target_value=1000.0,
             execution_status="pending",
-            valid_until=date.today() + timedelta(days=3),
+            valid_until=yesterday + timedelta(days=3),
         ),
         HoldingThesisRecord(
             symbol="002741",
@@ -216,6 +216,10 @@ def test_assemble_sell_writes_action_quantity_and_notional(isolated_db) -> None:
         assert exit_row.target_quantity == pytest.approx(4200.0)
         assert exit_row.target_value == pytest.approx(29022.0)
         assert exit_row.trigger_price is None
+        assert exit_row.execution_mode == "immediate"
+        assert exit_row.valid_until == plan_date
+        assert exit_row.fill_price is None
+        assert exit_row.executed_at is None
         reduce_row = (
             session.query(TradePlanRecord)
             .filter_by(symbol="600002")
@@ -225,6 +229,8 @@ def test_assemble_sell_writes_action_quantity_and_notional(isolated_db) -> None:
         assert reduce_row.target_quantity == pytest.approx(300.0)
         assert reduce_row.target_value == pytest.approx(3000.0)
         assert reduce_row.trigger_price == pytest.approx(9.8)
+        assert reduce_row.execution_mode == "conditional"
+        assert reduce_row.valid_until > plan_date
 
 
 @pytest.mark.parametrize(
@@ -251,7 +257,8 @@ def test_reconcile_immediate_exit_uses_holdings_snapshot(
             target_value=29022.0,
             trigger_price=None,
             execution_status="pending",
-            valid_until=date.today() + timedelta(days=3),
+            # 即使 valid_until 已早于 as_of，holding_exit 也不得被过期，仍按持仓评估
+            valid_until=yesterday - timedelta(days=1),
         )
     )
     session.commit()
@@ -262,3 +269,163 @@ def test_reconcile_immediate_exit_uses_holdings_snapshot(
     assert updated[0].execution_status == expected_status
     with isolated_db.get_session() as check:
         assert check.query(TradePlanRecord).one().execution_status == expected_status
+
+
+def test_assemble_writes_execution_mode_and_immediate_valid_until(isolated_db) -> None:
+    buy_alloc = _allocation()
+    plan_date = date(2026, 10, 27)
+    written = assemble(_decision([buy_alloc]), SimpleNamespace(), plan_date)
+    assert len(written) == 1
+    assert written[0].execution_mode == "conditional"
+    assert written[0].valid_until > plan_date
+
+    # 同日重跑更新路径也必须写入 execution_mode / valid_until（旧行原为 NULL/远期）
+    session = isolated_db.get_session()
+    session.add(
+        TradePlanRecord(
+            plan_date=plan_date,
+            symbol="600519",
+            name="贵州茅台",
+            lane="holding_exit",
+            action="sell",
+            target_quantity=100.0,
+            target_value=150000.0,
+            execution_status="pending",
+            valid_until=plan_date + timedelta(days=5),
+        )
+    )
+    session.commit()
+    session.close()
+    exit_alloc = _allocation(
+        symbol="600519",
+        action="sell",
+        current_quantity=100,
+        target_quantity=0,
+        quantity_delta=-100,
+        target_value=0.0,
+        price_range=(1500.0, 1520.0),
+    )
+    updated_written = assemble(_decision([exit_alloc]), SimpleNamespace(), plan_date)
+    assert len(updated_written) == 1
+    assert updated_written[0].execution_mode == "immediate"
+    assert updated_written[0].valid_until == plan_date
+
+
+def test_reconcile_conditional_expired_before_holdings_evaluation(isolated_db) -> None:
+    """plan_date 早于昨日且 valid_until < as_of 的 pending 条件计划 → expired（不先看持仓）。"""
+    as_of = date(2026, 10, 26)
+    old_plan_date = date(2026, 10, 20)
+    session = isolated_db.get_session()
+    session.add(
+        TradePlanRecord(
+            plan_date=old_plan_date,
+            symbol="600519",
+            name="贵州茅台",
+            lane="mainline",
+            action="buy",
+            target_quantity=100.0,
+            target_value=150000.0,
+            execution_status="pending",
+            execution_mode="conditional",
+            valid_until=as_of - timedelta(days=1),
+        )
+    )
+    session.commit()
+    session.close()
+
+    # 持仓已满足买入条件，但过期判据必须先于持仓评估
+    updated = reconcile(as_of, {"600519": 100})
+    assert len(updated) == 1
+    assert updated[0].execution_status == "expired"
+    with isolated_db.get_session() as check:
+        assert check.query(TradePlanRecord).one().execution_status == "expired"
+
+
+def test_reconcile_scans_older_pending_plans_still_valid(isolated_db) -> None:
+    """plan_date 早于昨日但 valid_until >= as_of 的 pending 计划仍会被对账。"""
+    as_of = date(2026, 10, 26)
+    session = isolated_db.get_session()
+    session.add(
+        TradePlanRecord(
+            plan_date=as_of - timedelta(days=5),
+            symbol="600519",
+            name="贵州茅台",
+            lane="mainline",
+            action="buy",
+            target_quantity=100.0,
+            target_value=150000.0,
+            execution_status="pending",
+            execution_mode="conditional",
+            valid_until=as_of + timedelta(days=1),
+        )
+    )
+    session.commit()
+    session.close()
+
+    updated = reconcile(as_of, {"600519": 100})
+    assert len(updated) == 1
+    assert updated[0].execution_status == "executed"
+    with isolated_db.get_session() as check:
+        assert check.query(TradePlanRecord).one().execution_status == "executed"
+
+
+def test_migration_adds_trade_plan_timing_columns_idempotently(tmp_path) -> None:
+    """旧库 trade_plans 缺 execution_mode/fill_price/executed_at 时初始化自动补列且可重跑。"""
+    db_path = tmp_path / "legacy_trade_plans.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE trade_plans ("
+        "id INTEGER PRIMARY KEY, "
+        "plan_date DATE NOT NULL, "
+        "symbol VARCHAR(16) NOT NULL, "
+        "action VARCHAR(16), "
+        "execution_status VARCHAR(20)"
+        ")"
+    )
+    conn.execute(
+        "INSERT INTO trade_plans (plan_date, symbol, action, execution_status) "
+        "VALUES ('2026-10-20', '600519', 'buy', 'pending')"
+    )
+    conn.commit()
+    conn.close()
+
+    old_database_path = os.environ.get("DATABASE_PATH")
+    os.environ["DATABASE_PATH"] = str(db_path)
+    Config.reset_instance()
+    DatabaseManager.reset_instance()
+    try:
+        db = DatabaseManager.get_instance()
+        with db.get_session() as session:
+            columns = {
+                row[1]
+                for row in session.execute(
+                    text("PRAGMA table_info(trade_plans)")
+                ).fetchall()
+            }
+        assert {"execution_mode", "fill_price", "executed_at"} <= columns
+
+        # 幂等：再次执行迁移不报错、不破坏存量行
+        db._migrate_trade_plan_timing_columns()
+        with db.get_session() as session:
+            columns_again = {
+                row[1]
+                for row in session.execute(
+                    text("PRAGMA table_info(trade_plans)")
+                ).fetchall()
+            }
+            legacy_row = session.execute(
+                text(
+                    "SELECT symbol, execution_mode FROM trade_plans "
+                    "WHERE plan_date = '2026-10-20'"
+                )
+            ).one()
+        assert columns_again == columns
+        assert legacy_row.symbol == "600519"
+        assert legacy_row.execution_mode is None
+    finally:
+        DatabaseManager.reset_instance()
+        Config.reset_instance()
+        if old_database_path is None:
+            os.environ.pop("DATABASE_PATH", None)
+        else:
+            os.environ["DATABASE_PATH"] = old_database_path

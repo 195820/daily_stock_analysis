@@ -57,11 +57,18 @@ __all__ = [
     "V5Result",
     "build_artifact_payload",
     "build_v5_defensive",
+    "load_previous_board_memory",
     "render_defensive_summary",
     "write_defensive_artifact",
 ]
 
 DEFENSIVE_ARTIFACT_NAME = "node6_v5_defensive.json"
+WAKE_EPISODE_MAX_NO_FOLLOWUP_DAYS = 3
+WAKE_FOLLOWUP_PHASES = frozenset({"probing", "confirming", "climax"})
+LEAD_LAG_TAG_PRICED_IN = "price_ahead_priced_in"
+LEAD_LAG_TAG_NEWS_FIRST = "news_first_early"
+LEAD_LAG_TAG_CAPITAL_FIRST = "capital_first_confirm"
+LEAD_LAG_TAG_UNCLEAR = "unclear"
 UNKNOWN_FAMILIES = frozenset({"", "其他", "无归属"})
 
 CAPITAL_OFF_PHASES = frozenset({"fading", "silent"})
@@ -85,6 +92,7 @@ class V5Result:
     watch_alerts: list[dict] = field(default_factory=list)
     meta: dict = field(default_factory=dict)
     position_limit: float = 0.0
+    board_memory: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -750,6 +758,40 @@ def _position_limit(market: Any, regime: Any, policy: Node6V5Policy) -> float:
     return clip(pos, 0.0, 1.0)
 
 
+def _ma60_position_text(sector: Any) -> str:
+    """板块 MA60 位置文案：优先结构化 ma60_position，其次 ma60_bias_pct/bias。"""
+    if not sector:
+        return "NA"
+    raw = _get(sector, "ma60_position")
+    if raw is not None:
+        text = str(raw).strip()
+        if text and text.upper() != "NA":
+            return text[4:].strip() if text.upper().startswith("MA60") else text
+    pct = _num(_get(sector, "ma60_bias_pct"))
+    if pct is not None:
+        if 1.0 < pct <= 100.0:
+            pct = pct / 100.0
+        pct = clip(pct, 0.0, 1.0)
+        band = "低位" if pct <= 0.33 else ("高位" if pct >= 0.67 else "中位")
+        return f"{band}(P{round(pct * 100):d})"
+    bias = _num(_get(sector, "ma60_bias"))
+    if bias is not None:
+        return f"{bias:+.1%}"
+    return "NA"
+
+
+def _ma60_position_from_card(card: Any) -> Optional[str]:
+    """从技术供给卡解析 MA60 位置（用于证据索引导出）。"""
+    for segment in str(card or "").split("|"):
+        text = segment.strip()
+        if not text.startswith("位置:MA60"):
+            continue
+        value = text[len("位置:MA60"):].strip()
+        if value and value.upper() not in {"NA", "MA60NA"}:
+            return value
+    return None
+
+
 def _semantic_card(
     sector: Any,
     code: str,
@@ -770,8 +812,7 @@ def _semantic_card(
     if existing:
         segments = [seg.strip() for seg in existing.split("|") if seg.strip()]
     else:
-        position = _get(sector, "ma60_position") if sector else None
-        position_text = "NA" if position is None else str(position)
+        position_text = _ma60_position_text(sector)
         healthy = _get(sector, "healthy_tradeable_count") if sector else None
         members = _get(sector, "n_members") if sector else None
         streak = _get(sector, "streak_days") if sector else None
@@ -1020,6 +1061,8 @@ def _board_evidence_index(
     as_of: Any = None,
     *,
     woken: bool = False,
+    lead_lag: Optional[str] = None,
+    ma60_position: Optional[str] = None,
 ) -> dict[str, dict[str, str]]:
     """单板块富证据索引：`{id: {board_code, kind, title, source, date, summary, phase?, status?}}`。
 
@@ -1112,7 +1155,12 @@ def _board_evidence_index(
         f"资金:{CAPITAL_PHASE_ZH.get(phase, phase)} | "
         f"宽度:{width_text} | {delta_label}:{delta_text}"
     )
-    index[f"cap:{sector_code}"] = {
+    position_text = str(ma60_position or "").strip()
+    if position_text.upper().startswith("MA60"):
+        position_text = position_text[4:].strip()
+    if position_text and position_text.upper() != "NA":
+        cap_title += f" | 位置:MA60{position_text}"
+    cap_entry = {
         "board_code": sector_code,
         "kind": "capital",
         "title": cap_title,
@@ -1121,6 +1169,13 @@ def _board_evidence_index(
         "summary": cap_title,
         "phase": phase,
     }
+    if isinstance(lead_lag, Mapping):
+        tag = str(lead_lag.get("tag") or "").strip()
+    else:
+        tag = str(lead_lag or "").strip()
+    if tag:
+        cap_entry["lead_lag"] = tag
+    index[f"cap:{sector_code}"] = cap_entry
     if woken:
         index[f"cap:{sector_code}"]["status"] = "dormant_woken"
     return index
@@ -1148,6 +1203,7 @@ def _build_intel(
     composite_score: float,
     confidence: float,
     evidence_score: float,
+    lead_lag: Optional[Mapping[str, Any]] = None,
 ) -> SectorIntel:
     detail = board.detail
     confidence = clip(float(confidence), 0.0, 1.0)
@@ -1173,6 +1229,14 @@ def _build_intel(
     reason_text += f" | tech: {tech_card} | capital: {capital_card}"
     if crowding:
         reason_text += f" | 热榜热度: {crowding}"
+    lead_lag_dict = dict(lead_lag) if isinstance(lead_lag, Mapping) else None
+    lead_lag_tag = (
+        str(lead_lag_dict.get("tag") or "").strip()
+        if lead_lag_dict is not None
+        else ""
+    )
+    if lead_lag_tag:
+        reason_text += f" | 时序:{lead_lag_tag}"
 
     lifecycle = _get(detail, "lifecycle")
     indicators = _get(detail, "indicators") or {}
@@ -1236,6 +1300,7 @@ def _build_intel(
         tech_supply_card=tech_card,
         capital_game_card=capital_card,
         crowding_tag=crowding,
+        lead_lag=lead_lag_dict,
     )
 
 
@@ -1423,6 +1488,424 @@ def _build_watch_alerts(
 # ---------------------------------------------------------------------------
 
 
+def _iso_date_text(value: Any) -> Optional[str]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text[:10]).isoformat()
+    except ValueError:
+        return None
+
+
+def _clean_int(value: Any) -> Any:
+    number = _num(value)
+    if number is None:
+        return None
+    return int(number) if float(number).is_integer() else number
+
+
+def _opt_bool(value: Any) -> Optional[bool]:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in {"true", "1", "yes", "y", "是"}:
+        return True
+    if text in {"false", "0", "no", "n", "否"}:
+        return False
+    return None
+
+
+def _previous_board_map(previous_memory: Any) -> dict[str, dict]:
+    """归一化跨日 memory：支持 board_memory 本体/完整 payload/嵌套 board_memory。"""
+    if not isinstance(previous_memory, Mapping):
+        return {}
+    memory: Any = previous_memory
+    nested = memory.get("board_memory")
+    if isinstance(nested, Mapping):
+        memory = nested
+    boards = memory.get("boards")
+    if not isinstance(boards, Mapping):
+        return {}
+    out: dict[str, dict] = {}
+    for code, entry in boards.items():
+        key = str(code or "").strip()
+        if key and isinstance(entry, Mapping):
+            out[key] = dict(entry)
+    return out
+
+
+def _previous_episode(prev_board: Any) -> dict:
+    if not isinstance(prev_board, Mapping):
+        return {}
+    episode = prev_board.get("wake_episode")
+    return dict(episode) if isinstance(episode, Mapping) else {}
+
+
+def _update_wake_episode(
+    prev_episode: Any,
+    *,
+    woken: bool,
+    phase: str,
+    today: date,
+) -> dict:
+    """更新唤醒回合：news/confirming 开启或续期；无跟随 3 日自动到期。"""
+    prev = prev_episode if isinstance(prev_episode, Mapping) else {}
+    prev_active = bool(prev.get("active"))
+    prev_start = _iso_date_text(prev.get("start_date"))
+    prev_no_raw = _clean_int(prev.get("no_followup_days"))
+    prev_no = max(0, int(prev_no_raw)) if isinstance(prev_no_raw, (int, float)) else 0
+    followup = phase in WAKE_FOLLOWUP_PHASES
+    trigger = bool(woken) or phase == "confirming"
+
+    if prev_active:
+        active = True
+        start = prev_start or today.isoformat()
+        no_followup = 0 if followup else prev_no + 1
+    elif trigger:
+        active = True
+        start = today.isoformat()
+        no_followup = 0 if followup else 1
+    else:
+        no_followup = 0 if followup else (prev_no if prev else 0)
+        return {
+            "active": False,
+            "start_date": None,
+            "no_followup_days": int(no_followup),
+        }
+
+    if no_followup >= WAKE_EPISODE_MAX_NO_FOLLOWUP_DAYS:
+        active = False
+        start = None
+    return {
+        "active": bool(active),
+        "start_date": start,
+        "no_followup_days": int(no_followup),
+    }
+
+
+def _wake_suppressed_by_expired(
+    prev_episode: Any,
+    episode: Any,
+    *,
+    woken: bool,
+    phase: str,
+) -> bool:
+    """仅当上一日已有活跃回合、今日刚过期且只剩消息唤醒时抑制。"""
+    if not isinstance(prev_episode, Mapping) or not bool(prev_episode.get("active")):
+        return False
+    if isinstance(episode, Mapping) and bool(episode.get("active")):
+        return False
+    if not woken:
+        return False
+    if phase in WAKE_FOLLOWUP_PHASES:
+        return False
+    return True
+
+
+def _episode_payload(episode: Any) -> dict:
+    ep = episode if isinstance(episode, Mapping) else {}
+    no_followup = _clean_int(ep.get("no_followup_days"))
+    return {
+        "active": bool(ep.get("active")),
+        "start_date": _iso_date_text(ep.get("start_date")),
+        "no_followup_days": int(no_followup) if isinstance(no_followup, (int, float)) else 0,
+    }
+
+
+def _board_memory_entry(
+    classification: str,
+    group: str,
+    phase: str,
+    lead_lag_tag: Optional[str],
+    episode: Any,
+) -> dict:
+    return {
+        "classification": str(classification or ""),
+        "group": str(group or ""),
+        "capital_phase": str(phase or ""),
+        "lead_lag_tag": str(lead_lag_tag) if lead_lag_tag else None,
+        "wake_episode": _episode_payload(episode),
+    }
+
+
+def _lookup_text(row: Any, *keys: str) -> str:
+    for key in keys:
+        value = _get(row, key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _phase_from_days(days: Any) -> Optional[str]:
+    value = _clean_int(days)
+    if not isinstance(value, (int, float)):
+        return None
+    if 1 <= value <= 5:
+        return "pre_run"
+    if -1 <= value <= 0:
+        return "landing"
+    if value > 5:
+        return "far"
+    return "past"
+
+
+def _extract_phase_transition(state: Any) -> Optional[str]:
+    if state is None:
+        return None
+    for key in ("phase_transition", "transition", "transition_type"):
+        raw = _get(state, key)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    path = _get(state, "phase_path")
+    if isinstance(path, (list, tuple)) and len(path) >= 2:
+        def _path_phase(item: Any) -> str:
+            if isinstance(item, Mapping):
+                return str(
+                    item.get("phase") or item.get("capital_phase") or ""
+                ).strip()
+            if isinstance(item, str):
+                return item.strip()
+            return str(getattr(item, "phase", "") or "").strip()
+
+        prev = _path_phase(path[-2])
+        cur = _path_phase(path[-1])
+        if prev and cur and prev != cur:
+            return f"{prev}→{cur}"
+    return None
+
+
+def _extract_game_realization_status(state: Any) -> Optional[str]:
+    raw = _get(state, "game_realization_status")
+    if raw is None:
+        raw = _get(state, "game_realization")
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return "realized" if raw else "unrealized"
+    if isinstance(raw, Mapping):
+        for key in (
+            "status",
+            "realization_status",
+            "state",
+            "label",
+            "tag",
+            "verdict",
+            "mode",
+            "result",
+        ):
+            value = raw.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+            if isinstance(value, bool):
+                return "realized" if value else "unrealized"
+        realized = raw.get("realized")
+        if isinstance(realized, bool):
+            return "realized" if realized else "unrealized"
+        return None
+    text = str(raw).strip()
+    return text or None
+
+
+def _node2_phase_values(feature: Any, sector: Any) -> tuple[Any, Any]:
+    lifecycle = None
+    for source in (feature, sector):
+        if source is None:
+            continue
+        candidate = _get(source, "lifecycle")
+        if candidate is not None:
+            lifecycle = candidate
+            break
+    age = _clean_int(_get(lifecycle, "phase_age")) if lifecycle is not None else None
+    if age is None and lifecycle is not None:
+        age = _clean_int(_get(lifecycle, "days_since_launch"))
+    if age is None:
+        age = _clean_int(_get(feature, "phase_age"))
+    dwell = _clean_int(_get(lifecycle, "phase_dwell")) if lifecycle is not None else None
+    if dwell is None:
+        dwell = _clean_int(_get(feature, "phase_dwell"))
+    return age, dwell
+
+
+def _lead_lag_rows(
+    news: Any,
+    sector_code: str,
+    identity: Optional[IdentityIndex],
+) -> list[Any]:
+    rows: list[Any] = []
+    for key in ("board_ledger_evidence", "board_news_evidence", "board_events"):
+        rows.extend(_rows_for_board(_get(news, key) or {}, sector_code, identity))
+    for event in _calendar_events(news):
+        if str(_get(event, "board_code") or "").strip() == sector_code:
+            rows.append(event)
+        elif _names_match_board(_event_names(event), sector_code, identity):
+            rows.append(event)
+    return rows
+
+
+def _is_confirm_transition(transition: Optional[str]) -> bool:
+    text = str(transition or "").strip().lower()
+    if not text:
+        return False
+    if any(
+        token in text
+        for token in ("startup", "start_up", "reaccel", "re_accel", "启动", "再加速")
+    ):
+        return True
+    compact = text.replace(" ", "").replace("→", "->")
+    if "->" in compact:
+        left, right = compact.split("->", 1)
+        if any(token in right for token in ("confirming", "climax")) and any(
+            token in left for token in ("silent", "probing")
+        ):
+            return True
+    if "_to_" in compact:
+        left, right = compact.split("_to_", 1)
+        if any(token in right for token in ("confirming", "climax")) and any(
+            token in left for token in ("silent", "probing")
+        ):
+            return True
+    return False
+
+
+def _lead_lag(
+    sector: Any,
+    state: Any,
+    news: Any,
+    sector_code: str,
+    identity: Optional[IdentityIndex] = None,
+    as_of: Any = None,
+    *,
+    feature: Any = None,
+) -> dict:
+    """结构化时序证据：价格领先/资金先确认/消息先早期/不明（确定性规则）。
+
+    优先级（文档化、单义）：price_ahead_priced_in > news_first_early >
+    capital_first_confirm > unclear：
+    - price_ahead_priced_in：priced_in=true，或 excess>=8% 且 news_age>=3，
+      或事件落地（landing）时资金 climax/fading；
+    - news_first_early：新鲜消息（age<=1）/日历 pre_run/ferment/正向证据，
+      且资金仍 silent/probing（或缺失）、未 priced_in；
+    - capital_first_confirm：资金 confirming/climax 且 dwell>=2 或
+      startup/reacceleration 迁移（非纯消息驱动）；
+    - unclear：其余。
+    """
+    phase = _capital_phase(state)
+    dwell_raw = _get(state, "phase_dwell_days")
+    if dwell_raw is None:
+        dwell_raw = _get(state, "phase_dwell")
+    if dwell_raw is None:
+        dwell_raw = _get(state, "dwell_days")
+    dwell = _clean_int(dwell_raw)
+    transition = _extract_phase_transition(state)
+    game_status = _extract_game_realization_status(state)
+    node2_age, node2_dwell = _node2_phase_values(feature, sector)
+
+    news_ages: list[float] = []
+    excess_values: list[float] = []
+    priced_flags: list[bool] = []
+    event_candidates: list[tuple[float, Any, Optional[str]]] = []
+    early_positive = False
+
+    for row in _lead_lag_rows(news, sector_code, identity):
+        age = _num(_get(row, "trading_days_since_first_seen"))
+        if age is None:
+            age = _num(_get(row, "days_since_first_seen"))
+        if age is not None:
+            news_ages.append(age)
+        excess = _num(_get(row, "sector_excess_return_pct"))
+        if excess is not None:
+            excess_values.append(excess)
+        priced = _opt_bool(_get(row, "priced_in"))
+        if priced is not None:
+            priced_flags.append(priced)
+        days = _clean_int(_get(row, "days_to_event"))
+        event_phase = _lookup_text(row, "event_phase")
+        if not event_phase and isinstance(days, (int, float)):
+            event_phase = _phase_from_days(days)
+        if isinstance(days, (int, float)) or event_phase:
+            abs_days = abs(float(days)) if isinstance(days, (int, float)) else 1e9
+            event_candidates.append((abs_days, days, event_phase or None))
+        direction = _lookup_text(row, "direction", "sentiment").lower()
+        if direction in {"positive", "bullish"}:
+            early_positive = True
+
+    news_age = _clean_int(min(news_ages)) if news_ages else None
+    excess = max(excess_values) if excess_values else None
+    if any(priced_flags):
+        priced_in: Optional[bool] = True
+    elif priced_flags:
+        priced_in = False
+    else:
+        priced_in = None
+
+    days_to_event = None
+    event_phase_value: Optional[str] = None
+    if event_candidates:
+        event_candidates.sort(key=lambda item: item[0])
+        _, days_to_event, event_phase_value = event_candidates[0]
+
+    early_calendar_phase = any(
+        (phase_text or "") in {"pre_run", "ferment", "positive"}
+        for _, _, phase_text in event_candidates
+    )
+    fresh_news = news_age is not None and news_age <= 1
+    early_news = fresh_news or early_calendar_phase or early_positive
+    non_confirm_capital = phase in {"", "silent", "probing"}
+    capital_confirm = (
+        phase in {"confirming", "climax"}
+        and (
+            (isinstance(dwell, (int, float)) and dwell >= 2)
+            or _is_confirm_transition(transition)
+        )
+    )
+    price_ahead = (
+        priced_in is True
+        or (
+            excess is not None
+            and news_age is not None
+            and excess >= 8.0
+            and news_age >= 3
+        )
+        or (event_phase_value == "landing" and phase in {"climax", "fading"})
+    )
+
+    if price_ahead:
+        tag = LEAD_LAG_TAG_PRICED_IN
+    elif early_news and non_confirm_capital and priced_in is not True:
+        tag = LEAD_LAG_TAG_NEWS_FIRST
+    elif capital_confirm:
+        # 纯 fresh-news 不满足 capital_confirm（需资金自身确认），避免误标。
+        tag = LEAD_LAG_TAG_CAPITAL_FIRST
+    else:
+        tag = LEAD_LAG_TAG_UNCLEAR
+
+    return {
+        "tag": tag,
+        "news_age_days": news_age,
+        "priced_in": priced_in,
+        "sector_excess_return_pct": excess,
+        "days_to_event": days_to_event,
+        "event_phase": event_phase_value,
+        "capital_phase": phase or None,
+        "phase_dwell_days": dwell,
+        "phase_transition": transition,
+        "game_realization_status": game_status,
+        "node2_phase_age": node2_age,
+        "node2_phase_dwell": node2_dwell,
+    }
+
+
 def _counts(intels: Iterable[SectorIntel], excluded: Mapping[str, str]) -> dict[str, int]:
     counts = {"actionable": 0, "caution": 0, "watch": 0, "exclude": len(excluded)}
     for intel in intels:
@@ -1446,6 +1929,7 @@ def _build_core(
     as_of: Any,
     policy: Optional[Node6V5Policy],
     pull_ledger: bool = False,
+    previous_memory: Optional[Mapping[str, Any]] = None,
 ) -> tuple[V5Result, Optional[IdentityIndex]]:
     as_of_date = _coerce_date(as_of)
     if not isinstance(policy, Node6V5Policy):
@@ -1453,6 +1937,7 @@ def _build_core(
     position_limit = _position_limit(market, regime, policy)
     feature_rows = _normalize_rows(features)
     holding_specs = _holding_specs(holdings)
+    previous_boards = _previous_board_map(previous_memory)
 
     if supply is None:
         watch_alerts = _build_watch_alerts(
@@ -1486,7 +1971,13 @@ def _build_core(
             "watch_alerts": len(watch_alerts),
             "position_limit": position_limit,
         }
-        return V5Result(intels=[], watch_alerts=watch_alerts, meta=meta, position_limit=position_limit), None
+        return V5Result(
+            intels=[],
+            watch_alerts=watch_alerts,
+            meta=meta,
+            position_limit=position_limit,
+            board_memory={"as_of": as_of_date.isoformat(), "boards": {}},
+        ), None
 
     sector_rows = _sector_rows(supply)
     sectors_by_code = {
@@ -1541,6 +2032,9 @@ def _build_core(
     tier2_rows: list[_AdmissionRow] = []
     active_total = 0
     active_covered = 0
+    episodes: dict[str, dict] = {}
+    memory_phase: dict[str, str] = {}
+    lead_lag_tags: dict[str, Optional[str]] = {}
 
     for code in candidate_codes:
         if tier_map and code not in tier_map:
@@ -1578,6 +2072,20 @@ def _build_core(
             if cluster:
                 woke = True
                 wake_reasons = [cluster]
+
+        prev_episode = _previous_episode(previous_boards.get(code))
+        episode = _update_wake_episode(
+            prev_episode, woken=woke, phase=phase, today=as_of_date,
+        )
+        episodes[code] = episode
+        memory_phase[code] = phase
+        if _wake_suppressed_by_expired(
+            prev_episode, episode, woken=woke, phase=phase,
+        ):
+            excluded[code] = (
+                "dormant_no_wake" if tier == "dormant" else "wake_episode_expired"
+            )
+            continue
 
         if phase == "confirming":
             group = "confirming"
@@ -1769,6 +2277,26 @@ def _build_core(
     for row in admitted + holding_rows:
         sector = sectors_by_code.get(row.code)
         state = states.get(row.code)
+        if row.code not in episodes:
+            prev_episode = _previous_episode(previous_boards.get(row.code))
+            phase_for_hold = _capital_phase(state)
+            episodes[row.code] = _update_wake_episode(
+                prev_episode,
+                woken=False,
+                phase=phase_for_hold,
+                today=as_of_date,
+            )
+            memory_phase[row.code] = phase_for_hold
+        lead_lag = _lead_lag(
+            sector,
+            state,
+            news,
+            row.code,
+            identity,
+            as_of_date,
+            feature=row.detail,
+        )
+        lead_lag_tags[row.code] = str(lead_lag.get("tag") or "") or None
         timeline = _event_timeline(news, row.code, identity)
         if timeline:
             timelines[row.code] = timeline
@@ -1797,6 +2325,7 @@ def _build_core(
             composite_score=row.composite_score,
             confidence=row.confidence,
             evidence_score=row.evidence_score,
+            lead_lag=lead_lag,
         ))
 
     intels.sort(
@@ -1811,6 +2340,22 @@ def _build_core(
         holding_specs, supply, sectors_by_code, identity, news, capital, policy,
     )
     counts = _counts(intels, excluded)
+    row_by_code = {row.code: row for row in admitted + holding_rows}
+    memory_boards: dict[str, dict] = {}
+    for code, episode in episodes.items():
+        row = row_by_code.get(code)
+        if row is not None:
+            classification, group = row.classification, row.group
+        else:
+            classification, group = "excluded", "excluded"
+        memory_boards[code] = _board_memory_entry(
+            classification,
+            group,
+            memory_phase.get(code, ""),
+            lead_lag_tags.get(code),
+            episode,
+        )
+    board_memory = {"as_of": as_of_date.isoformat(), "boards": memory_boards}
     supply_meta = _get(supply, "meta") or {}
     meta = {
         "status": "ok",
@@ -1854,6 +2399,7 @@ def _build_core(
         watch_alerts=watch_alerts,
         meta=meta,
         position_limit=position_limit,
+        board_memory=board_memory,
     ), identity
 
 
@@ -1905,6 +2451,9 @@ def _verify_cards(
         )
         state = states.get(intel.sector_code)
         layer1 = _get(state, "layer1_flow") or {}
+        lead_lag_tag = ""
+        if isinstance(intel.lead_lag, Mapping):
+            lead_lag_tag = str(intel.lead_lag.get("tag") or "").strip()
         cards.append({
             "board_code": intel.sector_code,
             "board_name": intel.sector_name,
@@ -1917,6 +2466,7 @@ def _verify_cards(
             "capital_phase": _capital_phase(state) or "silent",
             "up_breadth": _num(_get(layer1, "up_breadth")),
             "amt_share_delta_3d": _num(_get(layer1, "amt_share_delta_3d")),
+            "lead_lag": lead_lag_tag or None,
         })
     return cards
 
@@ -2104,12 +2654,24 @@ def _apply_verify(
         for intel in actionable
         if "dormant_woken" in intel.reasoning
     }
+    intel_by_code = {intel.sector_code: intel for intel in result.intels}
     events: list[dict] = []
     for card in cards:
         code = card["board_code"]
+        intel = intel_by_code.get(code)
+        lead_lag_tag = ""
+        if intel is not None and isinstance(intel.lead_lag, Mapping):
+            lead_lag_tag = str(intel.lead_lag.get("tag") or "").strip()
+        ma60_position = (
+            _ma60_position_from_card(intel.tech_supply_card)
+            if intel is not None
+            else None
+        )
         board_index = _board_evidence_index(
             news, code, identity, states.get(code), as_of,
             woken=code in woken_codes,
+            lead_lag=lead_lag_tag or None,
+            ma60_position=ma60_position,
         )
         for evidence_id, meta in board_index.items():
             if evidence_id not in allowed_evidence_ids:
@@ -2231,6 +2793,24 @@ def _apply_verify(
     _recount(result)
 
 
+def _sync_board_memory(result: V5Result) -> None:
+    """核验降级后同步板级分类到 board_memory（供次日续读）。"""
+    if not isinstance(result.board_memory, Mapping):
+        return
+    boards = result.board_memory.get("boards")
+    if not isinstance(boards, dict):
+        return
+    for intel in result.intels:
+        entry = boards.get(intel.sector_code)
+        if not isinstance(entry, dict):
+            continue
+        entry["classification"] = str(intel.classification or "")
+        if not entry.get("lead_lag_tag") and isinstance(intel.lead_lag, Mapping):
+            tag = str(intel.lead_lag.get("tag") or "").strip()
+            if tag:
+                entry["lead_lag_tag"] = tag
+
+
 def build_v5_defensive(
     *,
     supply: Any,
@@ -2248,6 +2828,7 @@ def build_v5_defensive(
     verify_fn: Optional[Callable[[str], Any]] = None,
     enforce_verify: bool = True,
     pull_ledger: bool = False,
+    previous_memory: Optional[Mapping[str, Any]] = None,
 ) -> V5Result:
     """构建 v5-defensive 结果（纯函数式，不写归档）。
 
@@ -2269,6 +2850,7 @@ def build_v5_defensive(
         as_of=as_of,
         policy=policy,
         pull_ledger=pull_ledger,
+        previous_memory=previous_memory,
     )
     if result.meta.get("status") == "missing_supply":
         result.meta["verify"] = {
@@ -2284,6 +2866,7 @@ def build_v5_defensive(
         verify_fn=verify_fn,
         enforce_verify=enforce_verify,
     )
+    _sync_board_memory(result)
     return result
 
 
@@ -2322,6 +2905,7 @@ def build_artifact_payload(result: V5Result, *, as_of: Any = None) -> dict:
             "capital_game_card": intel.capital_game_card,
             "crowding_tag": intel.crowding_tag,
             "verify_label": intel.verify_label,
+            "lead_lag": intel.lead_lag,
         }
         for intel in result.intels
         if intel.classification == "actionable"
@@ -2336,6 +2920,7 @@ def build_artifact_payload(result: V5Result, *, as_of: Any = None) -> dict:
             "reasoning": intel.reasoning,
             "policy_version": intel.policy_version,
             "verify_label": intel.verify_label,
+            "lead_lag": intel.lead_lag,
         }
         for intel in result.intels
     ]
@@ -2345,6 +2930,7 @@ def build_artifact_payload(result: V5Result, *, as_of: Any = None) -> dict:
         "watch_alerts": result.watch_alerts,
         "actionable": actionable,
         "intels": intel_summary,
+        "board_memory": result.board_memory,
         "position_limit": result.position_limit,
     })
 
@@ -2382,6 +2968,70 @@ def write_defensive_artifact(
             pass
         raise
     return path
+
+
+def load_previous_board_memory(
+    as_of: Any,
+    *,
+    base_dir: Optional[Any] = None,
+    archive_root: Optional[Any] = None,
+) -> Optional[dict]:
+    """读取早于 `as_of` 的最近一份 `node6_v5_defensive.json` 的 board_memory。
+
+    扫描 `data/got_daily/YYYYMMDD/node6_v5_defensive.json`（可通过 `base_dir` /
+    `archive_root` 注入根目录，兼容传 `data` 或 `data/got_daily`）；只选日期
+    严格小于 `as_of` 且带 board_memory dict 的最新归档。任何失败 fail-open None。
+    """
+    try:
+        target = _coerce_date(as_of)
+        root_arg = archive_root if archive_root is not None else base_dir
+        root = Path(root_arg) if root_arg is not None else Path("data") / "got_daily"
+        if not root.is_dir():
+            return None
+        scan_root = root
+        has_date_dirs = any(
+            child.is_dir()
+            and len(child.name) == 8
+            and child.name.isdigit()
+            for child in root.iterdir()
+        )
+        if not has_date_dirs:
+            nested = root / "got_daily"
+            if nested.is_dir():
+                scan_root = nested
+        candidates: list[tuple[date, Path]] = []
+        for child in scan_root.iterdir():
+            if not child.is_dir():
+                continue
+            name = child.name.strip()
+            if len(name) != 8 or not name.isdigit():
+                continue
+            try:
+                day = date(int(name[:4]), int(name[4:6]), int(name[6:8]))
+            except ValueError:
+                continue
+            if day >= target:
+                continue
+            candidates.append((day, child))
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        for _, day_dir in candidates:
+            artifact = day_dir / DEFENSIVE_ARTIFACT_NAME
+            if not artifact.is_file():
+                continue
+            try:
+                with open(artifact, "r", encoding="utf-8") as handle:
+                    payload = json.load(handle)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(payload, Mapping):
+                continue
+            memory = payload.get("board_memory")
+            if isinstance(memory, Mapping) and memory:
+                return dict(memory)
+        return None
+    except Exception as exc:  # noqa: BLE001 — 跨日记忆读取失败不阻塞主链
+        logger.warning("[Node6/v5] 读取跨日 board_memory 失败（fail-open）: %s", exc)
+        return None
 
 
 def render_defensive_summary(payload: Any) -> list[str]:

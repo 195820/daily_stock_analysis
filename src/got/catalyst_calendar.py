@@ -272,6 +272,62 @@ def _count_trade_days(start: date, end: date) -> int:
     return count
 
 
+def _signed_trading_day_distance(target_date: date, event_date: date) -> int:
+    """目标日到事件日的带符号交易日距离（0=同日，正=未来，负=过去）。
+
+    统一使用 `_is_cn_trading_day`（周末硬拦截 + 真实日历可用时排除节假日，
+    不可用时 fail-open weekday），不读取 GOT_REAL_TRADE_CAL 开关。
+    """
+    if event_date == target_date:
+        return 0
+    step = timedelta(days=1)
+    if event_date > target_date:
+        count = 0
+        current = target_date + step
+        while current <= event_date:
+            if _is_cn_trading_day(current):
+                count += 1
+            current += step
+        return count
+    count = 0
+    current = target_date
+    while current > event_date:
+        if _is_cn_trading_day(current):
+            count += 1
+        current -= step
+    return -count
+
+
+def _event_phase_for_distance(days_to_event: Optional[int]) -> Optional[str]:
+    if days_to_event is None:
+        return None
+    if 1 <= days_to_event <= 5:
+        return "pre_run"
+    if -1 <= days_to_event <= 0:
+        return "landing"
+    if days_to_event > 5:
+        return "far"
+    return "past"
+
+
+def annotate_event_timing(
+    events: List[CatalystEvent], target_date: date
+) -> List[CatalystEvent]:
+    """为事件列表原地标注 days_to_event / event_phase，并返回同一列表。
+
+    event_date 缺失（None）→ 距离与相位均为 None。
+    """
+    for event in events:
+        event_date = getattr(event, "event_date", None)
+        if event_date is None:
+            days = None
+        else:
+            days = _signed_trading_day_distance(target_date, event_date)
+        event.days_to_event = days
+        event.event_phase = _event_phase_for_distance(days)
+    return events
+
+
 class CatalystCalendarBuilder:
     """催化剂日历构建器
 
@@ -362,6 +418,9 @@ class CatalystCalendarBuilder:
 
             # 按日期排序
             events.sort(key=lambda e: e.event_date)
+
+            # 相对基准日标注交易日距离与时间相位（确定性，不落库，仅内存消费）
+            annotate_event_timing(events, target_date)
 
             # 持久化（全量模式先清理本次未再生成的残留记录）
             if full_refresh:
@@ -1520,7 +1579,7 @@ class CatalystCalendarBuilder:
                 )
             records = kept
 
-        return [
+        events = [
             CatalystEvent(
                 event_id=r.event_id,
                 event_date=r.event_date,
@@ -1547,6 +1606,7 @@ class CatalystCalendarBuilder:
             )
             for r in records
         ]
+        return annotate_event_timing(events, target_date)
 
     # =================================================================
     # 辅助

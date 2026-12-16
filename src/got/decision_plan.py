@@ -7,7 +7,7 @@ W3-pending: reconcile 对账口径当前只实现单账户（accounts[0]）口�
 
 职责：
 1. assemble: Phase 2 run() 末尾调用，将 allocation 映射为 TradePlanRecord 写入 trade_plans 表
-2. reconcile: Phase 2 run() 开头调用，对昨日 pending 计划回填执行状态
+2. reconcile: Phase 2 run() 开头调用，对 pending 计划（plan_date <= as_of）回填执行状态
 
 装配点：portfolio_decision.py run() 末尾（allocation 组装完成后、archive_phase2 前）调 assemble；
         run() 开头调 reconcile 回填昨日状态。两处均 try/except 包裹，失败只 logger.warning 不阻断主流程。
@@ -185,7 +185,10 @@ def assemble(
       数量/名义金额**（卖出股数 = abs(quantity_delta)，缺失时回退
       abs(current_quantity - target_quantity)；金额 = 卖出股数 × price_range 上限）
     - source_composite ← unified_scoring 中该 symbol 的 composite_score（找不到 → None）
-    - valid_until ← today + 3 交易日（trading_calendar 偏移）
+    - execution_mode ← lane == 'holding_exit' → 'immediate'，其余 → 'conditional'
+    - valid_until ← immediate（holding_exit）为 today（当日立即计划，不展 +3d 条件窗口）；
+      conditional 为 today + 3 交易日（trading_calendar 偏移）
+    - fill_price / executed_at ← None（保留列，本版不写）
     - tranches ← None（本版不分批）
     
     UPSERT 语义：(plan_date, symbol, action) 已存在 → 更新字段；不存在 → 插入。
@@ -194,7 +197,7 @@ def assemble(
     Args:
         decision: PortfolioDecision（Phase 2 输出）
         unified: UnifiedContext（聚合节点输出，用于查 composite_score）
-        today: 计划日期（通常为 date.today()）
+        today: 计划日期（由调用方显式传入）
         session: SQLAlchemy Session（可选；为 None 时自建，用完提交关闭）
     
     Returns:
@@ -215,8 +218,8 @@ def assemble(
             # 外部传入 session 的生命周期归调用方，不在此改动。
             session.expire_on_commit = False
         
-        # 预计算 valid_until（today + 3 交易日）
-        valid_until = _add_trading_days(today, 3)
+        # 条件计划预计算 valid_until（today + 3 交易日）；立即计划当日有效
+        conditional_valid_until = _add_trading_days(today, 3)
         
         for alloc in decision.allocation:
             try:
@@ -250,6 +253,10 @@ def assemble(
                     plan_target_quantity = float(alloc.target_quantity)
                     plan_target_value = float(alloc.target_value)
                 
+                # 执行语义：holding_exit 为当日立即计划，其余为条件窗口计划
+                execution_mode = 'immediate' if lane == 'holding_exit' else 'conditional'
+                valid_until = today if execution_mode == 'immediate' else conditional_valid_until
+                
                 # 查找 source_composite
                 source_composite = _find_composite_score(decision.unified_scoring, alloc.symbol)
                 
@@ -268,6 +275,7 @@ def assemble(
                     existing.target_value = float(plan_target_value)
                     existing.trigger_price = trigger_price
                     existing.valid_until = valid_until
+                    existing.execution_mode = execution_mode
                     existing.source_composite = source_composite
                     # blocked_reason 保留原值（GATE-1 拦截原因不应被覆盖）
                     logger.info(f"交易计划已更新（同日重跑）: {alloc.symbol} {alloc.action} @ {today}")
@@ -285,6 +293,7 @@ def assemble(
                         target_weight=None,  # 本版不计算权重
                         trigger_price=trigger_price,
                         valid_until=valid_until,
+                        execution_mode=execution_mode,
                         tranches=None,  # 本版不分批
                         execution_status='pending',
                         source_composite=source_composite,
@@ -351,25 +360,46 @@ def _close_buy_plan_anchors(session, symbols: set[str]) -> int:
     return closed_thesis
 
 
+def _resolve_execution_mode(plan) -> str:
+    """计划执行语义：优先读 execution_mode；存量旧行（NULL）按 lane/action 推断。
+
+    - lane == 'holding_exit'，或 sell/reduce 且 target_quantity <= 0 → 'immediate'
+    - 其余 → 'conditional'
+    """
+    mode = getattr(plan, "execution_mode", None)
+    if mode:
+        return str(mode)
+    if plan.lane == "holding_exit":
+        return "immediate"
+    if _is_sell_action(plan.action) and float(plan.target_quantity or 0) <= 0:
+        return "immediate"
+    return "conditional"
+
+
 def reconcile(
-    yesterday: date,
+    as_of: date,
     holdings_snapshot: dict,
     session=None,
 ) -> list[TradePlanRecord]:
     """
-    对账昨日交易计划：读 plan_date=yesterday 且 execution_status='pending' 的行，
-    与当日持仓快照比对，回填执行状态。
+    对账交易计划：读 plan_date <= as_of 且 execution_status='pending' 的全部行，
+    与 holdings_snapshot 比对，回填执行状态。显式以 as_of 为对账时钟，不读宿主
+    系统当前日期，便于历史回放。
     
     对账规则（单账户口径，W3-pending：多账户合并口径待 Step 0 B1 裁决后重列）：
+    - 执行语义 execution_mode：优先取 plan.execution_mode；存量旧行按 lane 推断
+      （holding_exit，或 sell/reduce 且 target_quantity <= 0 → immediate，否则 conditional）
+    - immediate 计划：不被 valid_until 过期，直接按持仓快照评估
+    - conditional 计划：valid_until 非空且 valid_until < as_of 且仍 pending → 先判 'expired'，
+      再做持仓比对
     - buy 计划（数量语义 = 期望持仓量）：票在快照且数量 >= target_quantity*0.5 → 'executed'；
       票在但 < 半仓 → 'partial'；票不在 → 'cancelled'
-    - 立即清仓计划（lane == 'holding_exit'，或历史 sell/reduce 且 target_quantity <= 0）：
+    - 立即清仓计划：
       数量语义 = 卖出的股数，不评估触发价，只看当日持仓快照——快照数量 <= 0 → 'executed'；
       0 < 当前持仓 < plan.target_quantity → 'partial'（部分卖出）；其余（仍持有
       >= 卖出目标或旧计划无卖出股数）→ 'cancelled'
     - 其余 sell/reduce 计划（holding_reduce 道，数量语义 = 期望减掉的量）：票已从快照消失 →
       'executed'（卖光即全额执行）；票仍在 → 'cancelled'（缺昨日基线无法算减掉量）
-    - valid_until < today 且仍未成交（仍为 pending）→ 'expired'
 
     注意卖出计划的数量语义与买入相反：持仓减少才是执行方向。清仓/减仓计划在
     持仓快照无昨日基线时（holdings_snapshot 只有当日），减仓只看「消失/仍在」；
@@ -379,7 +409,7 @@ def reconcile(
     全程 try/except，异常 logger.warning 后返回已成功部分，不抛出。
     
     Args:
-        yesterday: 昨日日期（对账目标）
+        as_of: 对账基准日期（显式时钟；扫描 plan_date <= as_of 的 pending 计划）
         holdings_snapshot: 当日持仓快照 dict，symbol → 数量（股）
         session: SQLAlchemy Session（可选；为 None 时自建，用完提交关闭）
     
@@ -389,7 +419,6 @@ def reconcile(
     updated = []
     cancelled_buy_symbols: set[str] = set()
     own_session = session is None
-    today = date.today()
     
     try:
         if own_session:
@@ -400,19 +429,20 @@ def reconcile(
             # 否则对账成功也会被日志层 DetachedInstanceError 误报成「对账失败」。
             session.expire_on_commit = False
         
-        # 读昨日 pending 计划
+        # 读全部到期未决计划（跨日扫描，不限于昨日）
         pending_plans = session.query(TradePlanRecord).filter(
-            TradePlanRecord.plan_date == yesterday,
+            TradePlanRecord.plan_date <= as_of,
             TradePlanRecord.execution_status == 'pending',
         ).all()
         
         for plan in pending_plans:
             try:
-                # 先检查是否过期（valid_until < today 且仍为 pending）
-                if plan.valid_until and plan.valid_until < today:
+                _mode = _resolve_execution_mode(plan)
+                # 仅 conditional 计划检查有效期（immediate 当日立即执行，不按 valid_until 过期）
+                if _mode != 'immediate' and plan.valid_until and plan.valid_until < as_of:
                     plan.execution_status = 'expired'
                     updated.append(plan)
-                    logger.info(f"交易计划已过期: {plan.symbol} {plan.action} @ {yesterday}")
+                    logger.info(f"交易计划已过期: {plan.symbol} {plan.action} @ {as_of}")
                     continue
                 
                 # 比对持仓快照
@@ -422,38 +452,35 @@ def reconcile(
                     (plan.action or '').lower().startswith(('sell', 'reduce'))
                 )
                 _plan_sell_qty = float(plan.target_quantity or 0)
-                _is_immediate_exit = (plan.lane == 'holding_exit') or (
-                    (plan.action or '').lower().startswith(('sell', 'reduce'))
-                    and _plan_sell_qty <= 0
-                )
+                _is_immediate_exit = _mode == 'immediate'
 
                 if _is_immediate_exit:
                     # 立即清仓：不评估触发价，只看持仓快照
                     if current_quantity <= 0:
                         plan.execution_status = 'executed'
-                        logger.info(f"清仓计划已执行（票消失）: {plan.symbol} {plan.action} @ {yesterday}")
+                        logger.info(f"清仓计划已执行（票消失）: {plan.symbol} {plan.action} @ {as_of}")
                     elif _plan_sell_qty > 0 and current_quantity < _plan_sell_qty:
                         plan.execution_status = 'partial'
                         logger.info(
                             f"清仓计划部分执行（剩余 {current_quantity}/{_plan_sell_qty:.0f}）: "
-                            f"{plan.symbol} {plan.action} @ {yesterday}"
+                            f"{plan.symbol} {plan.action} @ {as_of}"
                         )
                     else:
                         plan.execution_status = 'cancelled'
-                        logger.info(f"清仓计划未执行（票仍在）: {plan.symbol} {plan.action} @ {yesterday}")
+                        logger.info(f"清仓计划未执行（票仍在）: {plan.symbol} {plan.action} @ {as_of}")
                 elif current_quantity == 0:
                     # 票消失：buy 道 = 未成交取消；sell/reduce 道 = 卖光全执行（语义反转修复）
                     if _is_sell:
                         plan.execution_status = 'executed'
-                        logger.info(f"卖出计划已执行（票消失）: {plan.symbol} {plan.action} @ {yesterday}")
+                        logger.info(f"卖出计划已执行（票消失）: {plan.symbol} {plan.action} @ {as_of}")
                     else:
                         plan.execution_status = 'cancelled'
                         cancelled_buy_symbols.add(plan.symbol)
-                        logger.info(f"买入计划已取消（票消失）: {plan.symbol} {plan.action} @ {yesterday}")
+                        logger.info(f"买入计划已取消（票消失）: {plan.symbol} {plan.action} @ {as_of}")
                 elif _is_sell:
                     # 卖出计划票仍在：缺昨日基线无法算减掉量，只判 cancelled（见 docstring）
                     plan.execution_status = 'cancelled'
-                    logger.info(f"卖出计划未执行（票仍在）: {plan.symbol} {plan.action} @ {yesterday}")
+                    logger.info(f"卖出计划未执行（票仍在）: {plan.symbol} {plan.action} @ {as_of}")
                 else:
                     # 买入计划票在快照
                     target_qty = plan.target_quantity or 0
@@ -461,15 +488,15 @@ def reconcile(
 
                     if current_quantity >= half_target:
                         plan.execution_status = 'executed'
-                        logger.info(f"买入计划已执行: {plan.symbol} {plan.action} @ {yesterday}")
+                        logger.info(f"买入计划已执行: {plan.symbol} {plan.action} @ {as_of}")
                     else:
                         plan.execution_status = 'partial'
-                        logger.info(f"买入计划部分执行: {plan.symbol} {plan.action} @ {yesterday}")
+                        logger.info(f"买入计划部分执行: {plan.symbol} {plan.action} @ {as_of}")
                 
                 updated.append(plan)
             
             except Exception as e:
-                logger.warning(f"对账交易计划失败（跳过）: {plan.symbol} {plan.action} @ {yesterday} - {e}")
+                logger.warning(f"对账交易计划失败（跳过）: {plan.symbol} {plan.action} @ {as_of} - {e}")
                 continue
         
         if cancelled_buy_symbols:
@@ -480,7 +507,7 @@ def reconcile(
 
         if own_session:
             session.commit()
-            logger.info(f"交易计划对账完成: {len(updated)} 条 @ {yesterday}")
+            logger.info(f"交易计划对账完成: {len(updated)} 条 @ {as_of}")
     
     except Exception as e:
         logger.warning(f"交易计划对账整体失败: {e}")

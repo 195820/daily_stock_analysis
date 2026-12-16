@@ -541,6 +541,7 @@ class CapitalAnalysisNode:
 
         try:
             from src.got.node3.flow_base import (
+                V2_HISTORY_DAYS,
                 build_layer1_flow,
                 build_migration_summary,
                 load_board_state_history,
@@ -562,7 +563,7 @@ class CapitalAnalysisNode:
             codes = sorted(universe)
             as_of = (supply or {}).get("as_of")
             market_ret = self._market_ret(market_context)
-            history = load_board_state_history(codes)
+            history = load_board_state_history(codes, days=V2_HISTORY_DAYS)
             layer1 = build_layer1_flow(
                 universe, supply, history=history, as_of=as_of
             )
@@ -578,7 +579,13 @@ class CapitalAnalysisNode:
                 market_amount_total=macro.get("amount_total"),
             )
             states = build_board_states(
-                universe, layer1, layer2, layer3, market_ret=market_ret
+                universe,
+                layer1,
+                layer2,
+                layer3,
+                market_ret=market_ret,
+                history=history,
+                as_of=as_of,
             )
             leaf_industry_codes = self._resolve_leaf_industry_codes(
                 universe, as_of=(supply or {}).get("as_of")
@@ -604,6 +611,10 @@ class CapitalAnalysisNode:
                         or ""
                     ),
                     capital_phase=str(row.get("capital_phase") or "silent"),
+                    phase_dwell_days=int(row.get("phase_dwell_days") or 0),
+                    phase_path=list(row.get("phase_path") or []),
+                    phase_transition=row.get("phase_transition"),
+                    game_realization=row.get("game_realization"),
                     layer1_flow=row.get("layer1_flow") or {},
                     layer2_game=row.get("layer2_game") or {},
                     layer3_netflow=row.get("layer3_netflow") or {},

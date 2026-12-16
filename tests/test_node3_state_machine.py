@@ -18,6 +18,10 @@ STATE_KEYS = {
     "board_name",
     "capital_phase",
     "phase_note",
+    "phase_dwell_days",
+    "phase_path",
+    "phase_transition",
+    "game_realization",
     "layer1_flow",
     "layer2_game",
     "layer3_netflow",
@@ -65,6 +69,19 @@ class TestBuildBoardStates(unittest.TestCase):
             self.assertEqual(state["board_code"], code)
             self.assertEqual(state["board_name"], universe[code]["name"])
             self.assertEqual(state["capital_phase"], "silent")
+            self.assertEqual(state["phase_dwell_days"], 1)
+            self.assertEqual(
+                state["phase_path"], [{"date": None, "phase": "silent"}]
+            )
+            self.assertEqual(state["phase_transition"], "steady")
+            realization = state["game_realization"]
+            self.assertEqual(realization["status"], "missing")
+            self.assertIsNone(realization["realized"])
+            self.assertIsNone(realization["yesterday_game_tag"])
+            self.assertIsNone(realization["date"])
+            self.assertIsNone(realization["expectation"])
+            self.assertIsNone(realization["today_flow_ratio"])
+            self.assertIsNone(realization["today_board_ret"])
             self.assertEqual(state["layer1_flow"], {})
             self.assertEqual(state["layer2_game"], {})
             self.assertEqual(state["layer3_netflow"], {})
@@ -306,6 +323,417 @@ class TestBuildBoardStates(unittest.TestCase):
         self.assertEqual(state["capital_phase"], "silent")
         self.assertIsNone(state["layer1_flow"]["amt_share_pct_60d"])
         self.assertIsNone(state["layer1_flow"]["up_breadth"])
+
+
+BOARD = "880001"
+SINGLE_UNIVERSE = {
+    BOARD: {"code": BOARD, "name": "半导体", "type": "concept"}
+}
+
+
+def _confirming_l1(board_ret=0.01):
+    return {
+        BOARD: {
+            "amt_share_delta_3d": 0.01,
+            "pv_confirm_score": 0.3,
+            "board_ret": board_ret,
+            "up_breadth": 0.6,
+            "ex_top2_median_ret": 0.01,
+            "leader_continuity_3d": True,
+            "amt_share_pct_60d": 0.6,
+        }
+    }
+
+
+def _hist(date_str, phase, *, clean=True, tag=None, flow_ratio=None):
+    row = {
+        "date": date_str,
+        "capital_phase": phase,
+        "clean": clean,
+        "flow_ratio": flow_ratio,
+    }
+    if tag is not None:
+        row["position_game_tag"] = tag
+    return row
+
+
+class TestPhaseTrajectory(unittest.TestCase):
+    def test_dwell_stops_at_dirty_or_mismatch_or_missing(self):
+        rows = [
+            _hist("20261201", "confirming"),
+            _hist("20261202", "confirming", clean=False),
+            _hist("20261203", "confirming"),
+            _hist("20261204", "confirming"),
+        ]
+        state = build_board_states(
+            SINGLE_UNIVERSE,
+            _confirming_l1(),
+            {},
+            {},
+            history={BOARD: rows},
+            as_of="2026-12-08",
+        )[BOARD]
+        self.assertEqual(state["phase_dwell_days"], 3)
+
+        rows_mismatch = [
+            _hist("20261203", "confirming"),
+            _hist("20261204", "probing"),
+            _hist("20261205", "confirming"),
+        ]
+        state = build_board_states(
+            SINGLE_UNIVERSE,
+            _confirming_l1(),
+            {},
+            {},
+            history={BOARD: rows_mismatch},
+            as_of="2026-12-08",
+        )[BOARD]
+        self.assertEqual(state["phase_dwell_days"], 2)
+
+        rows_missing = [
+            _hist("20261204", "confirming"),
+            {"date": "20261205", "clean": True},
+        ]
+        state = build_board_states(
+            SINGLE_UNIVERSE,
+            _confirming_l1(),
+            {},
+            {},
+            history={BOARD: rows_missing},
+            as_of="2026-12-08",
+        )[BOARD]
+        # 最新一行缺 capital_phase：按契约在首个缺失阶段处停止，不继续向前计数。
+        self.assertEqual(state["phase_dwell_days"], 1)
+
+    def test_path_keeps_last_five_and_normalizes_dates(self):
+        rows = [
+            _hist("20261201", "silent"),
+            _hist("20261202", "silent"),
+            _hist("20261203", "probing"),
+            _hist("20261204", "probing"),
+            _hist("20261205", "confirming"),
+            _hist("20261206", "confirming"),
+        ]
+        state = build_board_states(
+            SINGLE_UNIVERSE,
+            _confirming_l1(),
+            {},
+            {},
+            history={BOARD: rows},
+            as_of="20261208",
+        )[BOARD]
+        self.assertEqual(
+            state["phase_path"],
+            [
+                {"date": "2026-12-03", "phase": "probing"},
+                {"date": "2026-12-04", "phase": "probing"},
+                {"date": "2026-12-05", "phase": "confirming"},
+                {"date": "2026-12-06", "phase": "confirming"},
+                {"date": "2026-12-08", "phase": "confirming"},
+            ],
+        )
+
+        invalid_as_of = build_board_states(
+            SINGLE_UNIVERSE,
+            _confirming_l1(),
+            {},
+            {},
+            history={BOARD: rows},
+            as_of="not-a-date",
+        )[BOARD]
+        self.assertIsNone(invalid_as_of["phase_path"][-1]["date"])
+
+    def test_startup_when_confirming_after_silent_probing(self):
+        rows = [_hist("20261204", "silent"), _hist("20261205", "probing")]
+        state = build_board_states(
+            SINGLE_UNIVERSE,
+            _confirming_l1(),
+            {},
+            {},
+            history={BOARD: rows},
+            as_of="2026-12-08",
+        )[BOARD]
+        self.assertEqual(state["phase_transition"], "startup")
+
+    def test_reacceleration_when_confirming_after_climax_or_fading(self):
+        for prior_phase in ("climax", "fading"):
+            with self.subTest(prior_phase=prior_phase):
+                rows = [_hist("20261205", prior_phase)]
+                state = build_board_states(
+                    SINGLE_UNIVERSE,
+                    _confirming_l1(),
+                    {},
+                    {},
+                    history={BOARD: rows},
+                    as_of="2026-12-08",
+                )[BOARD]
+                self.assertEqual(state["phase_transition"], "reacceleration")
+
+    def test_steady_without_confirming_or_prior_progression(self):
+        non_confirming = build_board_states(
+            SINGLE_UNIVERSE,
+            {"880001": {"board_ret": -0.01}},
+            {},
+            {},
+            history={BOARD: [_hist("20261205", "climax")]},
+            as_of="2026-12-08",
+        )[BOARD]
+        self.assertEqual(non_confirming["phase_transition"], "steady")
+
+        no_history = build_board_states(
+            SINGLE_UNIVERSE, _confirming_l1(), {}, {}, as_of="2026-12-08"
+        )[BOARD]
+        self.assertEqual(no_history["phase_transition"], "steady")
+
+        only_confirming = build_board_states(
+            SINGLE_UNIVERSE,
+            _confirming_l1(),
+            {},
+            {},
+            history={BOARD: [_hist("20261205", "confirming")]},
+            as_of="2026-12-08",
+        )[BOARD]
+        self.assertEqual(only_confirming["phase_transition"], "steady")
+
+
+class TestGameRealization(unittest.TestCase):
+    def test_bullish_confirmed_and_diverged(self):
+        rows = [_hist("20261205", "confirming", tag="inst_led", flow_ratio=0.1)]
+        confirmed = build_board_states(
+            SINGLE_UNIVERSE,
+            _confirming_l1(board_ret=0.01),
+            {},
+            {},
+            history={BOARD: rows},
+            as_of="2026-12-08",
+        )[BOARD]["game_realization"]
+        self.assertEqual(confirmed["yesterday_game_tag"], "inst_led")
+        self.assertEqual(confirmed["date"], "2026-12-05")
+        self.assertEqual(confirmed["expectation"], "bullish")
+        self.assertEqual(confirmed["status"], "confirmed")
+        self.assertTrue(confirmed["realized"])
+        self.assertAlmostEqual(confirmed["today_board_ret"], 0.01)
+        self.assertIsNone(confirmed["today_flow_ratio"])
+
+        diverged = build_board_states(
+            SINGLE_UNIVERSE,
+            {"880001": {"board_ret": -0.01}},
+            {},
+            {},
+            history={BOARD: rows},
+            as_of="2026-12-08",
+        )[BOARD]["game_realization"]
+        self.assertEqual(diverged["expectation"], "bullish")
+        self.assertEqual(diverged["status"], "diverged")
+        self.assertFalse(diverged["realized"])
+
+    def test_bullish_flow_ratio_fallback_when_price_missing(self):
+        rows = [
+            _hist("20261205", "silent", tag="hot_money_relay", flow_ratio=0.1)
+        ]
+        realization = build_board_states(
+            SINGLE_UNIVERSE,
+            {},
+            {},
+            {BOARD: {"flow_ratio": 0.3}},
+            history={BOARD: rows},
+            as_of="2026-12-08",
+        )[BOARD]["game_realization"]
+        self.assertEqual(realization["expectation"], "bullish")
+        self.assertEqual(realization["status"], "confirmed")
+        self.assertTrue(realization["realized"])
+        self.assertIsNone(realization["today_board_ret"])
+        self.assertAlmostEqual(realization["today_flow_ratio"], 0.3)
+
+    def test_fragile_margin_chasing_confirmed_and_diverged(self):
+        rows = [
+            _hist("20261205", "climax", tag="margin_chasing_risk", flow_ratio=0.1)
+        ]
+        confirmed = build_board_states(
+            SINGLE_UNIVERSE,
+            {"880001": {"board_ret": -0.02}},
+            {},
+            {},
+            history={BOARD: rows},
+            as_of="2026-12-08",
+        )[BOARD]["game_realization"]
+        self.assertEqual(confirmed["expectation"], "fragile")
+        self.assertEqual(confirmed["status"], "confirmed")
+        self.assertTrue(confirmed["realized"])
+
+        diverged = build_board_states(
+            SINGLE_UNIVERSE,
+            {"880001": {"board_ret": 0.02}},
+            {},
+            {},
+            history={BOARD: rows},
+            as_of="2026-12-08",
+        )[BOARD]["game_realization"]
+        self.assertEqual(diverged["expectation"], "fragile")
+        self.assertEqual(diverged["status"], "diverged")
+        self.assertFalse(diverged["realized"])
+
+        flow_fallback = build_board_states(
+            SINGLE_UNIVERSE,
+            {},
+            {},
+            {BOARD: {"flow_ratio": -0.2}},
+            history={BOARD: rows},
+            as_of="2026-12-08",
+        )[BOARD]["game_realization"]
+        self.assertEqual(flow_fallback["expectation"], "fragile")
+        self.assertEqual(flow_fallback["status"], "confirmed")
+        self.assertTrue(flow_fallback["realized"])
+
+    def test_missing_cases(self):
+        no_tag = build_board_states(
+            SINGLE_UNIVERSE,
+            _confirming_l1(),
+            {},
+            {},
+            history={BOARD: [_hist("20261205", "confirming", flow_ratio=0.1)]},
+            as_of="2026-12-08",
+        )[BOARD]["game_realization"]
+        self.assertEqual(no_tag["status"], "missing")
+        self.assertIsNone(no_tag["yesterday_game_tag"])
+        self.assertIsNone(no_tag["expectation"])
+        self.assertIsNone(no_tag["realized"])
+
+        rows = [_hist("20261205", "confirming", tag="mixed_resonance")]
+        both_missing = build_board_states(
+            SINGLE_UNIVERSE,
+            {},
+            {},
+            {},
+            history={BOARD: rows},
+            as_of="2026-12-08",
+        )[BOARD]["game_realization"]
+        self.assertEqual(both_missing["expectation"], "bullish")
+        self.assertEqual(both_missing["status"], "missing")
+        self.assertIsNone(both_missing["realized"])
+
+        neutral = build_board_states(
+            SINGLE_UNIVERSE,
+            _confirming_l1(),
+            {},
+            {},
+            history={BOARD: [_hist("20261205", "confirming", tag="neutral")]},
+            as_of="2026-12-08",
+        )[BOARD]["game_realization"]
+        self.assertEqual(neutral["expectation"], "neutral")
+        self.assertEqual(neutral["status"], "missing")
+        self.assertIsNone(neutral["realized"])
+
+    def test_uses_latest_clean_tag_bearing_row_and_finite_values(self):
+        rows = [
+            _hist("20261203", "silent", tag="inst_led"),
+            _hist("20261204", "climax", tag="margin_chasing_risk", clean=False),
+            _hist("20261205", "confirming"),
+        ]
+        realization = build_board_states(
+            SINGLE_UNIVERSE,
+            {"880001": {"board_ret": float("nan")}},
+            {},
+            {BOARD: {"flow_ratio": float("inf")}},
+            history={BOARD: rows},
+            as_of="2026-12-08",
+        )[BOARD]["game_realization"]
+        self.assertEqual(realization["yesterday_game_tag"], "inst_led")
+        self.assertEqual(realization["date"], "2026-12-03")
+        self.assertEqual(realization["status"], "missing")
+        self.assertIsNone(realization["today_board_ret"])
+        self.assertIsNone(realization["today_flow_ratio"])
+        self.assertIsNone(realization["realized"])
+
+
+class TestCapitalAnalysisPersistence(unittest.TestCase):
+    def test_v2_path_persists_trajectory_fields(self):
+        from unittest.mock import patch
+
+        from src.got.nodes.capital_analysis import CapitalAnalysisNode
+        from src.got.schemas import (
+            CapitalContext,
+            SectorContext,
+            SectorDetail,
+        )
+
+        supply = {
+            "as_of": "2026-12-08",
+            "macro": {"amount_total": 1.0e12},
+            "sectors": {
+                BOARD: {
+                    "code": BOARD,
+                    "name": "半导体",
+                    "type": "industry_t",
+                    "n_members": 0,
+                    "healthy_tradeable_count": 0,
+                    "tier": "active_core",
+                    "turnover_share": 0.003,
+                    "turnover_share_20d": 0.003,
+                    "turnover_share_pct60": 0.4,
+                    "distribution_risk": 0.0,
+                },
+            },
+            "stocks": {},
+            "meta": {"n_stocks": 0, "n_sectors": 1},
+        }
+        sector_context = SectorContext(
+            features=[
+                SectorDetail(
+                    code=BOARD,
+                    name="半导体",
+                    strength_score=50.0,
+                    today_change=0.5,
+                )
+            ],
+            sector_tiers={BOARD: "active_core"},
+            defensive_supply=supply,
+        )
+        result = CapitalContext(
+            status="normal",
+            institutional_attitude="neutral",
+            institutional_score=0.0,
+        )
+        result.evidence.sector_flow = {
+            "gates": {
+                "industry_rows": 90,
+                "concept_rows": 320,
+                "industry_ok": True,
+                "concept_ok": True,
+                "zscore_blocked": False,
+            },
+            "sector_flow_all": {},
+        }
+        history = {
+            BOARD: [
+                {
+                    "date": "20261205",
+                    "capital_phase": "silent",
+                    "position_game_tag": "inst_led",
+                    "flow_ratio": 0.2,
+                    "clean": True,
+                }
+            ]
+        }
+        node = CapitalAnalysisNode(use_mock=False)
+        with patch.dict(os.environ, {"GOT_NODE3_GAME_ENGINE": "1"}), patch(
+            "src.got.node3.flow_base.load_board_state_history",
+            return_value=history,
+        ):
+            out = node._apply_game_engine(result, sector_context)
+
+        state = out.board_capital_state[BOARD]
+        self.assertEqual(state.phase_dwell_days, 2)
+        self.assertEqual(
+            state.phase_path,
+            [
+                {"date": "2026-12-05", "phase": "silent"},
+                {"date": "2026-12-08", "phase": "silent"},
+            ],
+        )
+        self.assertEqual(state.phase_transition, "steady")
+        self.assertEqual(state.game_realization["status"], "confirmed")
+        self.assertEqual(state.game_realization["yesterday_game_tag"], "inst_led")
 
 
 class TestSemanticCard(unittest.TestCase):

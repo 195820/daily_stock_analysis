@@ -17,7 +17,8 @@ Node 3 的板块级资金状态机（``CapitalContext.board_capital_state``）�
 from __future__ import annotations
 
 import logging
-from typing import Any
+from datetime import date, datetime, timedelta
+from typing import Any, Optional
 
 from src.got.catalyst_config import (
     GOT_NODE4_PULL_LOOKBACK_DAYS,
@@ -52,6 +53,48 @@ def _board_code_of(state: Any, fallback: Any) -> str:
     if not code and isinstance(fallback, str):
         code = fallback
     return str(code or "").strip()
+
+
+def _parse_date_value(value: Any) -> Optional[date]:
+    """把 date / datetime / ISO 字符串规整成 date；无法解析返回 None。"""
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if len(text) >= 10:
+            try:
+                return date.fromisoformat(text[:10])
+            except ValueError:
+                return None
+    return None
+
+
+def _trading_days_between(start: date, end: date) -> int:
+    """严格晚于 ``start`` 且不晚于 ``end`` 的交易日数（start 不计、end 计）。
+
+    使用真实交易日历并叠加周末硬约束；日历不可用/异常时 fail-open 回退自然日。
+    """
+    if end <= start:
+        return 0
+    calendar_days = (end - start).days
+    try:
+        from src.core.trading_calendar import is_market_open
+    except Exception as exc:  # noqa: BLE001 — 日历不可用降级自然日
+        logger.debug("[Node4/pull] 交易日历不可用，降级为自然日: %s", exc)
+        return calendar_days
+    try:
+        counted = 0
+        cursor = start + timedelta(days=1)
+        while cursor <= end:
+            if cursor.weekday() < 5 and bool(is_market_open("cn", cursor)):
+                counted += 1
+            cursor += timedelta(days=1)
+        return counted
+    except Exception as exc:  # noqa: BLE001 — 计数失败降级自然日
+        logger.debug("[Node4/pull] 交易日计数失败，降级为自然日: %s", exc)
+        return calendar_days
 
 
 def detect_capital_anomaly_boards(capital_ctx: Any, max_boards: int = 10) -> list[str]:
@@ -96,8 +139,17 @@ def detect_capital_anomaly_boards(capital_ctx: Any, max_boards: int = 10) -> lis
     return [code for code, _ in ordered[:limit]]
 
 
-def _evidence_row(item: dict) -> dict:
-    """台账行 → 证据行（``board_ledger_evidence`` 行形状）。"""
+def _evidence_row(
+    item: dict,
+    *,
+    as_of: Any = None,
+    return_data: Any = None,
+) -> dict:
+    """台账行 → 证据行（``board_ledger_evidence`` 行形状）。
+
+    台账行若带有效 ``first_seen`` / ``first_seen_date``，追加首见日期、交易日
+    年龄、板块区间/基准/超额收益与 ``priced_in`` 标记；缺失首见日期时保持旧形状。
+    """
     confidence = float(item.get("confidence") or 0.5)
     item_id = item.get("item_id")
     row = {
@@ -123,6 +175,37 @@ def _evidence_row(item: dict) -> dict:
             if evidence_id.startswith("ledger:")
             else f"ledger:{evidence_id}"
         )
+    first_seen_day = _parse_date_value(
+        item.get("first_seen") or item.get("first_seen_date")
+    )
+    if first_seen_day is not None:
+        row["first_seen_date"] = first_seen_day.isoformat()
+        as_of_day = _parse_date_value(as_of)
+        trading_days = (
+            _trading_days_between(first_seen_day, as_of_day)
+            if as_of_day is not None
+            else None
+        )
+        row["trading_days_since_first_seen"] = trading_days
+        data = return_data if isinstance(return_data, dict) else {}
+        sector_return = data.get("sector_return_pct")
+        benchmark_return = data.get("benchmark_return_pct")
+        excess_return = data.get(
+            "excess_return_pct", data.get("sector_excess_return_pct")
+        )
+        row["sector_return_pct"] = sector_return
+        row["benchmark_return_pct"] = benchmark_return
+        row["sector_excess_return_pct"] = excess_return
+        if (
+            trading_days is not None
+            and isinstance(excess_return, (int, float))
+            and not isinstance(excess_return, bool)
+        ):
+            row["priced_in"] = bool(
+                trading_days >= 3 and float(excess_return) >= 8.0
+            )
+        else:
+            row["priced_in"] = None
     return row
 
 
@@ -171,12 +254,20 @@ def _row_key(row: dict, board_code: str) -> tuple[str, str, str]:
 
 
 def _merge_ledger_evidence(
-    news_ctx: Any, ledger: dict[str, Any], boards: list[str],
+    news_ctx: Any,
+    ledger: dict[str, Any],
+    boards: list[str],
+    *,
+    as_of: Any = None,
+    return_provider: Any = None,
 ) -> tuple[int, int]:
     """把台账行转换为证据行并合并进 ``board_ledger_evidence``（不覆盖其他板块）。
 
     合并后按 ``(board_code, cluster_id, title)`` 去重（含已有行与本次拉取行），
     避免重复回拉灌入重复簇。Returns ``(新增行数, 去重丢弃行数)``。
+
+    ``return_provider(board_code, start_date, end_date)`` 可注入以替代默认兑现
+    追踪器（仅在台账行带有效首见日期时懒加载/调用），结果按板块+首见日缓存。
     """
     existing = getattr(news_ctx, "board_ledger_evidence", None)
     merged: dict[str, list[dict]] = (
@@ -192,6 +283,46 @@ def _merge_ledger_evidence(
         }
         for code, rows in merged.items()
     }
+    as_of_day = _parse_date_value(as_of)
+    provider = return_provider
+    provider_resolved = provider is not None
+    return_cache: dict[tuple[str, str], Optional[dict]] = {}
+
+    def _lookup_returns(board_code: str, first_seen_day: date) -> Optional[dict]:
+        nonlocal provider, provider_resolved
+        if as_of_day is None:
+            return None
+        if not provider_resolved:
+            provider_resolved = True
+            try:
+                from src.got.catalyst_realization import (
+                    CatalystRealizationTracker,
+                )
+                tracker = CatalystRealizationTracker()
+                provider = tracker.compute_sector_interval_return
+            except Exception as exc:  # noqa: BLE001 — 旁路供数 fail-open
+                logger.warning(
+                    "[Node4/pull] 兑现追踪器初始化失败（fail-open）: %s", exc
+                )
+                provider = None
+        if provider is None:
+            return None
+        cache_key = (board_code, first_seen_day.isoformat())
+        if cache_key in return_cache:
+            return return_cache[cache_key]
+        try:
+            data = provider(board_code, first_seen_day, as_of_day)
+        except Exception as exc:  # noqa: BLE001 — 收益供数 fail-open
+            logger.debug(
+                "[Node4/pull] 板块 %s 区间收益获取失败（fail-open）: %s",
+                board_code, exc,
+            )
+            data = None
+        if not isinstance(data, dict):
+            data = None
+        return_cache[cache_key] = data
+        return data
+
     total = 0
     deduped = 0
     for code in boards:
@@ -201,7 +332,17 @@ def _merge_ledger_evidence(
         for item in items:
             if not isinstance(item, dict):
                 continue
-            row = _evidence_row(item)
+            first_seen_day = _parse_date_value(
+                item.get("first_seen") or item.get("first_seen_date")
+            )
+            return_data = (
+                _lookup_returns(code, first_seen_day)
+                if first_seen_day is not None
+                else None
+            )
+            row = _evidence_row(
+                item, as_of=as_of_day, return_data=return_data,
+            )
             row["board_code"] = code
             key = _row_key(row, code)
             if key in board_seen:
@@ -230,6 +371,8 @@ def pull_for_capital_anomalies(
     capital_ctx: Any,
     as_of: Any,
     max_boards: int | None = None,
+    *,
+    return_provider: Any = None,
 ) -> dict:
     """为资金异动板块回拉近 N 日台账证据，写入 ``news_ctx.board_ledger_evidence``。
 
@@ -257,7 +400,10 @@ def pull_for_capital_anomalies(
             boards, as_of, lookback_days=GOT_NODE4_PULL_LOOKBACK_DAYS,
         ) or {}
 
-        total, deduped = _merge_ledger_evidence(news_ctx, ledger, boards)
+        total, deduped = _merge_ledger_evidence(
+            news_ctx, ledger, boards,
+            as_of=as_of, return_provider=return_provider,
+        )
         summary = _pull_summary(len(boards), total, deduped)
         _set_meta(news_ctx, summary)
         return summary
@@ -282,6 +428,8 @@ def pull_for_boards(
     board_codes: Any,
     as_of: Any,
     max_boards: int | None = None,
+    *,
+    return_provider: Any = None,
 ) -> dict:
     """按显式板块列表回拉台账证据（Node 4 v2.0 选股池/触发板块用）。
 
@@ -308,7 +456,10 @@ def pull_for_boards(
             boards, as_of, lookback_days=GOT_NODE4_PULL_LOOKBACK_DAYS,
         ) or {}
 
-        total, deduped = _merge_ledger_evidence(news_ctx, ledger, boards)
+        total, deduped = _merge_ledger_evidence(
+            news_ctx, ledger, boards,
+            as_of=as_of, return_provider=return_provider,
+        )
         summary = _pull_summary(len(boards), total, deduped)
         _set_pull_pool_meta(news_ctx, summary)
         return summary

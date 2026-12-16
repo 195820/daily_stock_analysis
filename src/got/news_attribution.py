@@ -25,8 +25,9 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Awaitable, Callable, Iterable, Optional, Sequence
+from zoneinfo import ZoneInfo
 
 from src.got.board_aliases import sector_name_variants
 from src.got.news_retrieval import NewsCluster, index_news_clusters
@@ -69,19 +70,112 @@ class AttributionResult:
 # 机械预处理
 # =============================================================================
 
-def load_raw_news(as_of: date, *, limit: int = 4000) -> list[dict]:
-    """读当日 `node4_raw_news`（Node 4 已落库的原始新闻）。
+ROLLING_WINDOW_TZ = "Asia/Shanghai"
+ROLLING_WINDOW_START_HOUR = 15
+ROLLING_WINDOW_END_HOUR = 13
+ROLLING_WINDOW_END_MINUTE = 30
+ROLLING_WINDOW_MAX_LOOKBACK_DAYS = 10
 
+
+def previous_trading_day(
+    as_of: date,
+    *,
+    is_trading_day: Optional[Callable[[date], bool]] = None,
+) -> date:
+    """返回 `as_of` 之前最近的交易日（不含 `as_of` 当天）。
+
+    日历不可用或调用异常时 fail-open 到 `as_of - 1` 个自然日；周末/节假日
+    由 `src.core.trading_calendar.is_market_open("cn", ...)` 向前逐日回退。
+    """
+    candidate = as_of - timedelta(days=1)
+    checker = is_trading_day
+    if checker is None:
+        try:
+            from src.core import trading_calendar
+
+            checker = lambda d: bool(trading_calendar.is_market_open("cn", d))
+        except Exception:  # noqa: BLE001 — 日历不可用 fail-open
+            return candidate
+
+    for _ in range(ROLLING_WINDOW_MAX_LOOKBACK_DAYS):
+        try:
+            if checker(candidate):
+                return candidate
+        except Exception:  # noqa: BLE001 — 日历异常 fail-open
+            return as_of - timedelta(days=1)
+        candidate -= timedelta(days=1)
+    return as_of - timedelta(days=1)
+
+
+def _to_utc_naive(dt: datetime) -> datetime:
+    """aware datetime → UTC-naive（与 node4_raw_news.created_at 存储口径一致）。"""
+    if dt.tzinfo is not None and dt.utcoffset() is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt.replace(tzinfo=None)
+
+
+def rolling_window_bounds_utc(
+    as_of: date,
+    *,
+    is_trading_day: Optional[Callable[[date], bool]] = None,
+    tz_name: str = ROLLING_WINDOW_TZ,
+) -> tuple[datetime, datetime]:
+    """返回 rolling 窗口的 UTC-naive 边界：前一交易日 15:00 → `as_of` 13:30（上海时间）。"""
+    tz = ZoneInfo(tz_name)
+    prev_day = previous_trading_day(as_of, is_trading_day=is_trading_day)
+    start_local = datetime.combine(
+        prev_day, time(ROLLING_WINDOW_START_HOUR, 0), tzinfo=tz,
+    )
+    end_local = datetime.combine(
+        as_of, time(ROLLING_WINDOW_END_HOUR, ROLLING_WINDOW_END_MINUTE), tzinfo=tz,
+    )
+    return _to_utc_naive(start_local), _to_utc_naive(end_local)
+
+
+def load_raw_news(
+    as_of: date,
+    *,
+    limit: int = 4000,
+    start_utc: Optional[datetime] = None,
+    end_utc: Optional[datetime] = None,
+    is_trading_day: Optional[Callable[[date], bool]] = None,
+) -> list[dict]:
+    """读 rolling 窗口内 `node4_raw_news`（Node 4 已落库的原始新闻）。
+
+    窗口默认：前一交易日 15:00 → `as_of` 13:30（Asia/Shanghai），覆盖 T-1
+    盘后到 T 日午盘落库的滚动新闻；`created_at` 以 UTC-naive 存储。
+    旧行 `created_at IS NULL` 时仅按 `fetched_date == as_of` 兜底放行。
     只读；字段映射到 `news_retrieval` 需要的最小形状。表不可用返回 []（fail-open）。
     """
     try:
+        from sqlalchemy import and_, or_
+
         from src.storage import DatabaseManager, Node4RawNewsRecord
 
+        if start_utc is None or end_utc is None:
+            computed_start, computed_end = rolling_window_bounds_utc(
+                as_of, is_trading_day=is_trading_day,
+            )
+            start_utc = start_utc if start_utc is not None else computed_start
+            end_utc = end_utc if end_utc is not None else computed_end
+
         with DatabaseManager().session_scope() as session:
+            window_condition = and_(
+                Node4RawNewsRecord.created_at.isnot(None),
+                Node4RawNewsRecord.created_at >= start_utc,
+                Node4RawNewsRecord.created_at <= end_utc,
+            )
+            legacy_null_condition = and_(
+                Node4RawNewsRecord.created_at.is_(None),
+                Node4RawNewsRecord.fetched_date == as_of,
+            )
             rows = (
                 session.query(Node4RawNewsRecord)
-                .filter(Node4RawNewsRecord.fetched_date == as_of)
-                .order_by(Node4RawNewsRecord.id.desc())
+                .filter(or_(window_condition, legacy_null_condition))
+                .order_by(
+                    Node4RawNewsRecord.created_at.desc(),
+                    Node4RawNewsRecord.id.desc(),
+                )
                 .limit(int(limit))
                 .all()
             )
@@ -93,6 +187,11 @@ def load_raw_news(as_of: date, *, limit: int = 4000) -> list[dict]:
                     "published_at": row.published_at or "",
                     "heat": row.heat,
                     "rank": row.rank,
+                    "fetched_date": (
+                        row.fetched_date.isoformat()
+                        if hasattr(row.fetched_date, "isoformat")
+                        else (row.fetched_date or "")
+                    ),
                 }
                 for row in rows
                 if (row.title_original or "").strip()

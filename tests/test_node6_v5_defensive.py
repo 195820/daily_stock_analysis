@@ -1495,3 +1495,382 @@ def test_news_check_only_marks_event_wake_as_catalyzed():
     event_intel = next(i for i in event_wake.intels if i.sector_code == "B1")
     assert "dormant_woken:" in event_intel.reasoning
     assert event_intel.news_check == "catalyzed"
+
+
+# ---------------------------------------------------------------------------
+# Batch 2：跨日 board_memory / wake_episode / lead_lag / MA60 结构化字段
+# ---------------------------------------------------------------------------
+
+
+def _prev_memory(
+    code: str,
+    *,
+    active: bool,
+    start_date: str | None,
+    no_followup_days: int,
+) -> dict:
+    return {
+        "as_of": "2026-12-03",
+        "boards": {
+            code: {
+                "classification": "caution",
+                "group": "wake",
+                "capital_phase": "silent",
+                "lead_lag_tag": None,
+                "wake_episode": {
+                    "active": active,
+                    "start_date": start_date,
+                    "no_followup_days": no_followup_days,
+                },
+            },
+        },
+    }
+
+
+def _one_board_result(
+    *,
+    state: dict,
+    news=None,
+    feature=None,
+    sector=None,
+    previous_memory=None,
+    tier: str = "active_core",
+):
+    supply = _supply([], [sector or _sector("B1", "甲", tier=tier)])
+    return v5.build_v5_defensive(
+        supply=supply,
+        features=[feature or _feature("B1", "甲")],
+        capital=_capital({"B1": state}),
+        news=news or _news(),
+        sector_tiers={"B1": tier},
+        as_of=D0,
+        enforce_verify=False,
+        previous_memory=previous_memory,
+    )
+
+
+def test_board_memory_artifact_roundtrip_and_load_previous(tmp_path):
+    supply = _supply([], [_sector("B1", "甲")])
+    result = v5.build_v5_defensive(
+        supply=supply,
+        features=[_feature("B1", "甲")],
+        capital=_capital({"B1": _state("B1", "confirming")}),
+        news=_news(),
+        sector_tiers={"B1": "active_core"},
+        as_of=D0,
+        enforce_verify=False,
+    )
+
+    memory = result.board_memory
+    assert memory["as_of"] == D0.isoformat()
+    entry = memory["boards"]["B1"]
+    assert entry["classification"] == "actionable"
+    assert entry["group"] == "confirming"
+    assert entry["capital_phase"] == "confirming"
+    assert "lead_lag_tag" in entry
+    assert set(entry["wake_episode"]) == {
+        "active", "start_date", "no_followup_days",
+    }
+    assert entry["wake_episode"]["active"] is True
+    assert entry["wake_episode"]["start_date"] == D0.isoformat()
+    assert entry["wake_episode"]["no_followup_days"] == 0
+
+    path = v5.write_defensive_artifact(D0, result, base_dir=tmp_path)
+    loaded = json.loads(path.read_text(encoding="utf-8"))
+    assert loaded["board_memory"]["boards"]["B1"] == entry
+
+    # 更早日期：查询 D0 时只能读到 12-03（同日/未来日期不参与）
+    v5.write_defensive_artifact(
+        date(2026, 12, 3),
+        {
+            "as_of": "2026-12-03",
+            "board_memory": {
+                "as_of": "2026-12-03",
+                "boards": {"OLD": {"classification": "caution"}},
+            },
+        },
+        base_dir=tmp_path,
+    )
+    previous_d0 = v5.load_previous_board_memory(D0, base_dir=tmp_path)
+    assert previous_d0["as_of"] == "2026-12-03"
+    assert "OLD" in previous_d0["boards"]
+
+    # 查询 12-05 时选最新 prior 12-04（优先最新且有 board_memory）
+    previous_next = v5.load_previous_board_memory(
+        date(2026, 12, 5), archive_root=tmp_path,
+    )
+    assert previous_next["as_of"] == D0.isoformat()
+    assert previous_next["boards"]["B1"]["classification"] == "actionable"
+
+    # fail-open：坏 JSON / 非 dict board_memory 跳过，回退到上一个有效归档
+    broken_dir = tmp_path / "20261206"
+    broken_dir.mkdir()
+    (broken_dir / v5.DEFENSIVE_ARTIFACT_NAME).write_text(
+        "{broken", encoding="utf-8",
+    )
+    bad_shape_dir = tmp_path / "20261207"
+    bad_shape_dir.mkdir()
+    (bad_shape_dir / v5.DEFENSIVE_ARTIFACT_NAME).write_text(
+        json.dumps({"board_memory": []}), encoding="utf-8",
+    )
+    fallback = v5.load_previous_board_memory(date(2026, 12, 8), base_dir=tmp_path)
+    assert fallback["as_of"] == D0.isoformat()
+    assert v5.load_previous_board_memory(
+        date(2026, 12, 8), base_dir=tmp_path / "missing",
+    ) is None
+
+
+def test_previous_memory_accepts_full_payload_and_continues_episode():
+    feature = _feature("B1", "甲")
+    feature.lifecycle = SimpleNamespace(
+        phase_age=4, days_since_launch=4, phase_dwell=5,
+    )
+    previous = {
+        "as_of": "2026-12-03",
+        "board_memory": _prev_memory(
+            "B1", active=True, start_date="2026-12-01", no_followup_days=2,
+        ),
+    }
+    result = _one_board_result(
+        state=_state("B1", "confirming"),
+        feature=feature,
+        previous_memory=previous,
+    )
+    intel = next(i for i in result.intels if i.sector_code == "B1")
+    assert intel.classification == "actionable"
+    episode = result.board_memory["boards"]["B1"]["wake_episode"]
+    assert episode == {
+        "active": True,
+        "start_date": "2026-12-01",
+        "no_followup_days": 0,
+    }
+
+
+def test_wake_episode_starts_on_news_when_capital_silent():
+    news = _news([
+        _calendar_event("甲", direction="positive", confidence=0.85, impact=2),
+    ])
+    result = _one_board_result(
+        state=_state("B1", "silent"),
+        news=news,
+    )
+    intels = {i.sector_code: i for i in result.intels}
+    assert intels["B1"].classification == "actionable"
+    episode = result.board_memory["boards"]["B1"]["wake_episode"]
+    assert episode == {
+        "active": True,
+        "start_date": D0.isoformat(),
+        "no_followup_days": 1,
+    }
+
+
+def test_wake_episode_expires_after_three_no_followup_days_and_suppresses():
+    news = _news([
+        _calendar_event("甲", direction="positive", confidence=0.85, impact=2),
+    ])
+    result = _one_board_result(
+        state=_state("B1", "silent"),
+        news=news,
+        previous_memory=_prev_memory(
+            "B1", active=True, start_date="2026-12-01", no_followup_days=2,
+        ),
+    )
+    assert "B1" not in {i.sector_code for i in result.intels}
+    assert result.meta["excluded"]["B1"] == "wake_episode_expired"
+    entry = result.board_memory["boards"]["B1"]
+    assert entry["classification"] == "excluded"
+    assert entry["wake_episode"] == {
+        "active": False,
+        "start_date": None,
+        "no_followup_days": 3,
+    }
+
+    dormant = _one_board_result(
+        state=_state("B1", "silent"),
+        news=news,
+        sector=_sector("B1", "甲", tier="dormant"),
+        previous_memory=_prev_memory(
+            "B1", active=True, start_date="2026-12-01", no_followup_days=2,
+        ),
+        tier="dormant",
+    )
+    assert dormant.meta["excluded"]["B1"] == "dormant_no_wake"
+    assert dormant.board_memory["boards"]["B1"]["wake_episode"]["active"] is False
+
+    # 资金确认属于 follow-up，不抑制且计数重置
+    confirmed = _one_board_result(
+        state=_state("B1", "confirming"),
+        news=news,
+        previous_memory=_prev_memory(
+            "B1", active=True, start_date="2026-12-01", no_followup_days=2,
+        ),
+    )
+    assert "B1" in {i.sector_code for i in confirmed.intels}
+    assert confirmed.board_memory["boards"]["B1"]["wake_episode"] == {
+        "active": True,
+        "start_date": "2026-12-01",
+        "no_followup_days": 0,
+    }
+
+
+def test_lead_lag_tags_priced_in_news_first_capital_first_unclear():
+    priced_news = _news(board_evidence={
+        "B1": [{
+            "title": "利好落地",
+            "direction": "positive",
+            "priced_in": True,
+            "trading_days_since_first_seen": 0,
+            "sector_excess_return_pct": 2.0,
+        }],
+    })
+    priced = _one_board_result(
+        state=_state("B1", "confirming", phase_dwell_days=2),
+        news=priced_news,
+    )
+    priced_intel = next(i for i in priced.intels if i.sector_code == "B1")
+    assert priced_intel.lead_lag["tag"] == "price_ahead_priced_in"
+    assert priced_intel.lead_lag["priced_in"] is True
+    assert priced_intel.lead_lag["news_age_days"] == 0
+    assert priced_intel.lead_lag["sector_excess_return_pct"] == pytest.approx(2.0)
+    assert "时序:price_ahead_priced_in" in priced_intel.reasoning
+
+    excess_news = _news(board_evidence={
+        "B1": [{
+            "title": "涨价兑现",
+            "direction": "neutral",
+            "priced_in": False,
+            "trading_days_since_first_seen": 3,
+            "sector_excess_return_pct": 8.5,
+        }],
+    })
+    excess = _one_board_result(
+        state=_state("B1", "probing"),
+        news=excess_news,
+    )
+    excess_intel = next(i for i in excess.intels if i.sector_code == "B1")
+    assert excess_intel.lead_lag["tag"] == "price_ahead_priced_in"
+    assert excess_intel.lead_lag["news_age_days"] == 3
+
+    news_first = _one_board_result(
+        state=_state("B1", "probing"),
+        news=_news(board_evidence={
+            "B1": [{
+                "title": "早期催化",
+                "direction": "neutral",
+                "priced_in": False,
+                "trading_days_since_first_seen": 1,
+                "days_to_event": 2,
+                "event_phase": "pre_run",
+            }],
+        }),
+    )
+    news_intel = next(i for i in news_first.intels if i.sector_code == "B1")
+    assert news_intel.lead_lag["tag"] == "news_first_early"
+    assert news_intel.lead_lag["days_to_event"] == 2
+    assert news_intel.lead_lag["event_phase"] == "pre_run"
+    assert "时序:news_first_early" in news_intel.reasoning
+
+    feature = _feature("B1", "甲")
+    feature.lifecycle = SimpleNamespace(
+        phase_age=4, days_since_launch=4, phase_dwell=5,
+    )
+    capital_first = _one_board_result(
+        state=_state(
+            "B1",
+            "confirming",
+            phase_dwell_days=2,
+            phase_transition="startup",
+            game_realization={"status": "pending"},
+        ),
+        news=_news(board_evidence={
+            "B1": [{
+                "title": "旧闻",
+                "direction": "neutral",
+                "priced_in": False,
+                "trading_days_since_first_seen": 4,
+            }],
+        }),
+        feature=feature,
+    )
+    capital_intel = next(i for i in capital_first.intels if i.sector_code == "B1")
+    ll = capital_intel.lead_lag
+    assert ll["tag"] == "capital_first_confirm"
+    assert ll["capital_phase"] == "confirming"
+    assert ll["phase_dwell_days"] == 2
+    assert ll["phase_transition"] == "startup"
+    assert ll["game_realization_status"] == "pending"
+    assert ll["node2_phase_age"] == 4
+    assert ll["node2_phase_dwell"] == 5
+    assert "时序:capital_first_confirm" in capital_intel.reasoning
+
+    transition_only = _one_board_result(
+        state=_state("B1", "confirming", phase_transition="reacceleration"),
+        news=_news(),
+    )
+    transition_intel = next(
+        i for i in transition_only.intels if i.sector_code == "B1"
+    )
+    assert transition_intel.lead_lag["tag"] == "capital_first_confirm"
+
+    unclear = _one_board_result(
+        state=_state("B1", "confirming"),
+        news=_news(),
+    )
+    unclear_intel = next(i for i in unclear.intels if i.sector_code == "B1")
+    assert unclear_intel.lead_lag["tag"] == "unclear"
+    assert unclear_intel.lead_lag["phase_dwell_days"] is None
+    assert "时序:unclear" in unclear_intel.reasoning
+
+
+def test_lead_lag_exposed_in_verify_prompt_cards_and_evidence(monkeypatch):
+    supply, features, news, holdings, capital = _basic_actionable_supply()
+    capital.board_capital_state["B1"]["phase_dwell_days"] = 2
+    capital.board_capital_state["B2"]["phase_transition"] = "startup"
+    captured: dict = {}
+
+    def _verify(prompt: str) -> str:
+        captured["prompt"] = prompt
+        return _verify_resonance(prompt)
+
+    result = v5.build_v5_defensive(
+        supply=supply,
+        features=features,
+        holdings=holdings,
+        news=news,
+        capital=capital,
+        as_of=D0,
+        verify_fn=_verify,
+        enforce_verify=True,
+    )
+
+    prompt = captured["prompt"]
+    assert '"lead_lag": "capital_first_confirm"' in prompt
+    assert "时序: capital_first_confirm" in prompt
+    assert "price_ahead_priced_in=价格领先/已计价" in prompt
+    by_code = {intel.sector_code: intel for intel in result.intels}
+    assert by_code["B1"].lead_lag["tag"] == "capital_first_confirm"
+    assert by_code["B2"].lead_lag["tag"] == "capital_first_confirm"
+
+
+def test_semantic_card_uses_structured_ma60_fields_and_evidence_title():
+    policy = load_node6_v5_policy()
+    sector = _sector(
+        "B1", "甲", semantic_card="", ma60_position="中位(P52)",
+        ma60_bias_pct=0.52,
+    )
+    card = v5._semantic_card(sector, "B1", "甲", "active_core", policy)
+    assert "位置:MA60中位(P52)" in card
+    assert "MA60NA" not in card
+
+    pct_only = _sector(
+        "B1", "甲", semantic_card="", ma60_position=None, ma60_bias_pct=0.82,
+    )
+    card_pct = v5._semantic_card(pct_only, "B1", "甲", "active_core", policy)
+    assert "位置:MA60高位(P82)" in card_pct
+    assert "MA60NA" not in card_pct
+
+    index = v5._board_evidence_index(
+        _news(), "B1", None, _state("B1", "confirming"), D0,
+        ma60_position="中位(P52)",
+    )
+    assert "位置:MA60中位(P52)" in index["cap:B1"]["title"]

@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 from dataclasses import dataclass, field
@@ -25,6 +26,8 @@ from typing import Any, Iterable, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
+
+_LOGGER = logging.getLogger(__name__)
 
 __all__ = [
     "DefensiveSupply",
@@ -386,9 +389,77 @@ def _fill_float_shares_from_xdxr(
     return out, basis
 
 
+def _detect_panel_trading_gaps(
+    panel: pd.DataFrame,
+    *,
+    is_trading_day: Any = None,
+) -> list[str]:
+    """检测面板首尾交易日之间缺失的交易日，返回升序 ISO 日期列表。
+
+    周末硬性跳过；默认用真实交易日历 ``is_market_open('cn', d)``，日历不可用
+    时按「仅周末休市」fail-open。``is_trading_day`` 可注入用于确定性单测，
+    接收 ``datetime.date`` 返回布尔值。
+    """
+    if panel is None or not isinstance(panel, pd.DataFrame) or panel.empty:
+        return []
+    if "trade_date" not in panel.columns:
+        return []
+    parsed: set[_date] = set()
+    for raw in panel["trade_date"].dropna():
+        text = str(raw).strip()[:10]
+        try:
+            parsed.add(datetime.strptime(text, "%Y-%m-%d").date())
+        except ValueError:
+            continue
+    if len(parsed) < 2:
+        return []
+    ordered = sorted(parsed)
+    first, last = ordered[0], ordered[-1]
+
+    calendar_fn = None
+    if is_trading_day is None:
+        try:
+            from src.core.trading_calendar import is_market_open
+
+            calendar_fn = is_market_open
+        except Exception:
+            calendar_fn = None
+
+    missing: list[str] = []
+    current = first
+    one_day = pd.Timedelta(days=1)
+    while current <= last:
+        if current not in parsed and current.weekday() < 5:
+            if is_trading_day is not None:
+                try:
+                    is_open = bool(is_trading_day(current))
+                except Exception:
+                    is_open = True
+            elif calendar_fn is not None:
+                try:
+                    is_open = bool(calendar_fn("cn", current))
+                except Exception:
+                    is_open = True
+            else:
+                is_open = True
+            if is_open:
+                missing.append(current.isoformat())
+        current = (pd.Timestamp(current) + one_day).date()
+    return missing
+
+
 def _trim_panel_lookback(panel: pd.DataFrame, history_days: int) -> pd.DataFrame:
     """按交易日截取最近 ``history_days`` 个自然交易日（不看未来）。"""
-    if panel is None or panel.empty or history_days <= 0:
+    if panel is None or panel.empty:
+        return panel
+    gaps = _detect_panel_trading_gaps(panel)
+    if gaps:
+        _LOGGER.warning(
+            "面板 trade_date 存在 %d 个缺失交易日且无停牌标记: %s",
+            len(gaps),
+            ", ".join(gaps[:20]),
+        )
+    if history_days <= 0:
         return panel
     dates = sorted(set(panel["trade_date"].astype(str).str.slice(0, 10)))
     if len(dates) <= history_days:
@@ -1050,15 +1121,19 @@ def _trim_history(
     }
 
 
-def _position_label(board_position: Any) -> str:
-    """把板块位置映射转成 ``中位(P52)`` 形式的短标签；缺失返回 ``NA``。"""
+def _resolve_board_position(
+    board_position: Any,
+) -> tuple[str, float | None, float | None]:
+    """共享位置解析：返回 ``(标签, ma60_bias, ma60_bias_pct)``。
+
+    支持映射（``ma60_position`` / ``ma60_bias`` / ``ma60_bias_pct``）或
+    标量分位（0..1 或 0..100）；非有限值归一为 ``None``。缺失标签固定为
+    ``NA``，供既有 ``semantic_card`` 保持原口径。
+    """
     if board_position is None:
-        return "NA"
+        return "NA", None, None
     if isinstance(board_position, Mapping):
-        for key in ("ma60_position", "label", "position"):
-            text = board_position.get(key)
-            if text is not None and str(text).strip():
-                return str(text).strip()
+        bias = _finite_float(board_position.get("ma60_bias"))
         percentile = None
         for key in ("ma60_bias_pct", "pct60", "percentile", "ma60_percentile"):
             percentile = _finite_float(board_position.get(key))
@@ -1068,25 +1143,35 @@ def _position_label(board_position: Any) -> str:
             if 1.0 < percentile <= 100.0:
                 percentile = percentile / 100.0
             percentile = min(max(percentile, 0.0), 1.0)
+        for key in ("ma60_position", "label", "position"):
+            text = board_position.get(key)
+            if text is not None and str(text).strip():
+                return str(text).strip(), bias, percentile
+        if percentile is not None:
             if percentile <= 0.33:
                 band = "低位"
             elif percentile >= 0.67:
                 band = "高位"
             else:
                 band = "中位"
-            return f"{band}(P{round(percentile * 100):d})"
-        bias = _finite_float(board_position.get("ma60_bias"))
+            return f"{band}(P{round(percentile * 100):d})", bias, percentile
         if bias is not None:
-            return f"{bias:+.1%}"
-        return "NA"
+            return f"{bias:+.1%}", bias, None
+        return "NA", None, None
     percentile = _finite_float(board_position)
     if percentile is None:
-        return "NA"
+        return "NA", None, None
     if 1.0 < percentile <= 100.0:
         percentile = percentile / 100.0
     percentile = min(max(percentile, 0.0), 1.0)
     band = "低位" if percentile <= 0.33 else ("高位" if percentile >= 0.67 else "中位")
-    return f"{band}(P{round(percentile * 100):d})"
+    return f"{band}(P{round(percentile * 100):d})", None, percentile
+
+
+def _position_label(board_position: Any) -> str:
+    """把板块位置映射转成 ``中位(P52)`` 形式的短标签；缺失返回 ``NA``。"""
+    label, _, _ = _resolve_board_position(board_position)
+    return label
 
 
 def _flow_lookup(
@@ -1298,7 +1383,10 @@ def build_sector_supply_table(
             risk_text = f"派发占比:{risk:.0%}({risk_label})"
         key = board_code if board_code in position_lookup else row["name"]
         position = position_lookup.get(key) if isinstance(position_lookup, Mapping) else None
-        position_text = _position_label(position)
+        position_text, position_bias, position_pct = _resolve_board_position(position)
+        row["ma60_position"] = None if position_text == "NA" else position_text
+        row["ma60_bias"] = _clean_number(position_bias)
+        row["ma60_bias_pct"] = _clean_number(position_pct)
         # 双卡并列职责正交：技术/供给卡只保留状态/位置/健康股/派发，
         # 资金状态与 Z-Score 归口 Node 3 资金卡（避免同屏矛盾）。
         row["semantic_card"] = (
@@ -1602,6 +1690,20 @@ def build_defensive_supply(
     else:
         vol_surge_resolved = 0
 
+    if sector_table:
+        ma60_position_resolved = int(
+            sum(
+                1
+                for row in sector_table.values()
+                if row.get("ma60_bias_pct") is not None
+            )
+        )
+        ma60_position_coverage = ma60_position_resolved / len(sector_table)
+    else:
+        ma60_position_resolved = 0
+        ma60_position_coverage = 0.0
+    missing_trading_days = _detect_panel_trading_gaps(sliced)
+
     meta = {
         "as_of": asof,
         "module": "defensive_supply",
@@ -1620,6 +1722,11 @@ def build_defensive_supply(
         ),
         "board_flow_history_source": history_source,
         "board_position_source": board_position_source,
+        "ma60_position_resolved": ma60_position_resolved,
+        "ma60_position_coverage": ma60_position_coverage,
+        "panel_gap_detected": bool(missing_trading_days),
+        "panel_missing_trading_day_count": len(missing_trading_days),
+        "panel_missing_trading_days": missing_trading_days[:20],
         "vol_surge_basis": (
             "daily_proxy_1330" if vol_surge_resolved > 0 else "missing"
         ),

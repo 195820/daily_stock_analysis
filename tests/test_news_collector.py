@@ -15,7 +15,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from src.got.news_collector import collect_news_snapshot
+from src.got.news_collector import (
+    EXPECTED_ROLLING_SOURCES,
+    collect_news_snapshot,
+    compute_rolling_source_coverage,
+)
 from src.got.nodes.news_analysis import NewsAnalysisNode
 from src.got.schemas import DataQuality
 
@@ -46,12 +50,69 @@ class TestNewsCollector(unittest.TestCase):
         persist.assert_called_once_with(pool)
 
     def test_empty_fetch_returns_zero_counts(self):
-        stats, persist = self._collect(([], [], DataQuality()))
-        self.assertEqual(
-            stats, {"raw": 0, "persisted": 0, "updated": 0,
-                    "available_fields": [], "missing_fields": []},
-        )
+        with self.assertLogs("src.got.news_collector", level="WARNING"):
+            stats, persist = self._collect(([], [], DataQuality()))
+        self.assertEqual(stats["raw"], 0)
+        self.assertEqual(stats["persisted"], 0)
+        self.assertEqual(stats["updated"], 0)
+        self.assertEqual(stats["available_fields"], [])
+        self.assertEqual(stats["missing_fields"], [])
+        coverage = stats["source_coverage"]
+        self.assertEqual(coverage["expected"], list(EXPECTED_ROLLING_SOURCES))
+        self.assertEqual(coverage["missing"], list(EXPECTED_ROLLING_SOURCES))
+        self.assertEqual(coverage["counts"], {s: 0 for s in EXPECTED_ROLLING_SOURCES})
+        self.assertEqual(coverage["cls_count"], 0)
+        self.assertTrue(coverage["cls_gap"])
         persist.assert_not_called()
+
+    def test_snapshot_reports_source_coverage_and_warns_on_missing(self):
+        raw = [
+            {"title": "新浪1", "source": "sina", "source_type": "sina"},
+            {"title": "财联社1", "source": "cls", "source_type": "cls"},
+            {"title": "见闻1", "source": "华尔街见闻", "source_type": "wallstreetcn"},
+        ]
+        with self.assertLogs("src.got.news_collector", level="WARNING") as logs:
+            stats, persist = self._collect((raw, raw, DataQuality()), persist_return=(3, 0))
+        coverage = stats["source_coverage"]
+        self.assertEqual(coverage["counts"]["sina"], 1)
+        self.assertEqual(coverage["counts"]["cls"], 1)
+        self.assertEqual(coverage["counts"]["wallstreetcn"], 1)
+        self.assertEqual(coverage["missing"], ["eastmoney", "newsnow"])
+        self.assertEqual(coverage["cls_count"], 1)
+        self.assertTrue(coverage["cls_gap"])
+        joined = "\n".join(logs.output)
+        self.assertIn("eastmoney", joined)
+        self.assertIn("财联社", joined)
+        persist.assert_called_once_with(raw)
+
+    def test_snapshot_coverage_full_wires_no_gap(self):
+        raw = [
+            {"title": "新浪1", "source": "sina", "source_type": "sina"},
+            {"title": "财联社1", "source": "cls", "source_type": "cls"},
+            {"title": "财联社2", "source": "cls", "source_type": "cls"},
+            {"title": "财联社3", "source": "cls", "source_type": "cls"},
+            {"title": "见闻1", "source": "wallstreetcn", "source_type": "wallstreetcn"},
+            {"title": "东财1", "source": "某媒体", "source_type": "eastmoney"},
+            {"title": "微博热榜", "source": "微博", "source_type": "newsnow"},
+        ]
+        stats, _ = self._collect((raw, raw, DataQuality()), persist_return=(len(raw), 0))
+        coverage = stats["source_coverage"]
+        self.assertEqual(
+            coverage["counts"],
+            {"sina": 1, "cls": 3, "wallstreetcn": 1, "eastmoney": 1, "newsnow": 1},
+        )
+        self.assertEqual(coverage["missing"], [])
+        self.assertEqual(coverage["cls_count"], 3)
+        self.assertFalse(coverage["cls_gap"])
+        self.assertEqual(coverage["warnings"], [])
+
+    def test_compute_rolling_source_coverage_ignores_malformed_items(self):
+        coverage = compute_rolling_source_coverage([
+            None, "bad", 123, {"source_type": 42}, {"source": "sina"},
+        ])
+        self.assertEqual(coverage["counts"]["sina"], 1)
+        self.assertEqual(coverage["counts"]["cls"], 0)
+        self.assertTrue(coverage["cls_gap"])
 
     def test_snapshot_skips_forum_hotlists_and_intelligence(self):
         """每小时跑的快照只采滚动新闻线；论坛/热榜/情报热榜禁采（反爬 + 非时效源）。"""

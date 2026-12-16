@@ -16,9 +16,13 @@
 
 from __future__ import annotations
 
+import json
 import math
-from dataclasses import dataclass
-from typing import Any
+import os
+from dataclasses import dataclass, replace
+from datetime import date
+from pathlib import Path
+from typing import Any, Optional
 
 from src.got.schemas import PortfolioRiskAssessment
 
@@ -35,6 +39,14 @@ MAX_SINGLE_BOARD_PCT = 0.30
 
 # 回撤缩放后的仓位下限（不高于基础上限）
 DRAWDOWN_FLOOR = 0.20
+
+# 持续超配渐进降仓：市值 > 2x 有效仓位上限，连续 3 日后开始按 10%/日递减，累计上限 30%
+OVERWEIGHT_MULTIPLE = 2.0
+OVERWEIGHT_STREAK_DAYS = 3
+OVERWEIGHT_TRIM_STEP = 0.10
+OVERWEIGHT_TRIM_CAP = 0.30
+RISK_STATE_PATH = "data/got_node7/risk_state.json"
+RISK_STATE_ENV_KEY = "GOT_NODE7_RISK_STATE_PATH"
 
 _DEFAULT_REGIME = "transition"
 _DEFAULT_RISK_BUDGET = 0.05
@@ -56,6 +68,9 @@ class RiskPlan:
     buy_frozen: bool
     equity_valid: bool
     warnings: tuple[str, ...]
+    overweight_days: int = 0
+    overweight_de_risk: bool = False
+    overweight_trim_fraction: float = 0.0
 
 
 # ── 基础数值工具 ──
@@ -232,11 +247,74 @@ def _build_sector_exposure_limits(unified: Any) -> dict[str, float]:
     return limits
 
 
-def build_risk_plan(unified: Any, portfolio: dict) -> RiskPlan:
+def _resolve_risk_state_path(state_path: Optional[str | Path]) -> Path:
+    """状态文件路径：显式参数 > 环境变量覆盖 > 默认仓内路径。"""
+    if state_path is not None:
+        return Path(state_path)
+    env_value = os.environ.get(RISK_STATE_ENV_KEY)
+    if isinstance(env_value, str) and env_value.strip():
+        return Path(env_value.strip())
+    return Path(RISK_STATE_PATH)
+
+
+def _load_overweight_state(path: Path, as_of: date) -> Optional[tuple[date, int]]:
+    """读取历史超配状态；任何异常/无效/未来日期均视作无状态（fail-open）。"""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    stored_as_of = raw.get("as_of")
+    if not isinstance(stored_as_of, str):
+        return None
+    try:
+        stored_date = date.fromisoformat(stored_as_of.strip())
+    except ValueError:
+        return None
+    if stored_date > as_of:
+        return None
+    streak_raw = raw.get("streak")
+    if isinstance(streak_raw, bool) or not isinstance(streak_raw, (int, float)):
+        return None
+    try:
+        streak_float = float(streak_raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(streak_float) or streak_float < 0 or streak_float != int(streak_float):
+        return None
+    return stored_date, int(streak_float)
+
+
+def _save_overweight_state(path: Path, as_of: date, streak: int) -> None:
+    """原子落盘超配状态（临时文件 + os.replace）；失败静默忽略。"""
+    tmp_path: Optional[Path] = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        with open(tmp_path, "w", encoding="utf-8") as handle:
+            json.dump({"as_of": as_of.isoformat(), "streak": streak}, handle, ensure_ascii=False)
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
+def build_risk_plan(
+    unified: Any,
+    portfolio: dict,
+    *,
+    as_of: Optional[date] = None,
+    state_path: Optional[str | Path] = None,
+) -> RiskPlan:
     """装配 Node 7 风险计划。
 
     - 权益无效（缺失/<=0/非有限）时不缩放回撤，并给出告警；
     - 当前市值超过有效仓位上限 -> 买入冻结（``buy_frozen``）；
+    - 提供 ``as_of`` 时追踪持续超配天数并 progressive 降仓；未提供时不做任何文件 IO；
     - 无效快照一律 fail-open，不抛出。
     """
     if not isinstance(portfolio, dict):
@@ -287,6 +365,44 @@ def build_risk_plan(unified: Any, portfolio: dict) -> RiskPlan:
             f"当前回撤 {current_drawdown:.1%} > 5%，仓位上限已按回撤分级缩放"
         )
 
+    # 持续超配追踪：市值 > OVERWEIGHT_MULTIPLE * 有效上限 * 权益
+    overweight_target = OVERWEIGHT_MULTIPLE * effective_position_limit * total_equity
+    is_overweight = bool(equity_valid and total_market_value > overweight_target)
+    overweight_days = 0
+    overweight_de_risk = False
+    overweight_trim_fraction = 0.0
+    if as_of is not None:
+        resolved_state_path = _resolve_risk_state_path(state_path)
+        loaded_state = _load_overweight_state(resolved_state_path, as_of)
+        if not is_overweight:
+            overweight_days = 0
+        elif loaded_state is None:
+            overweight_days = 1
+        else:
+            stored_date, previous_streak = loaded_state
+            if stored_date == as_of:
+                overweight_days = previous_streak if previous_streak > 0 else 1
+            else:
+                overweight_days = previous_streak + 1 if previous_streak > 0 else 1
+        overweight_de_risk = overweight_days >= OVERWEIGHT_STREAK_DAYS
+        if overweight_de_risk:
+            overweight_trim_fraction = min(
+                OVERWEIGHT_TRIM_CAP,
+                OVERWEIGHT_TRIM_STEP * (overweight_days - OVERWEIGHT_STREAK_DAYS + 1),
+            )
+        _save_overweight_state(resolved_state_path, as_of, overweight_days)
+    if is_overweight:
+        overweight_warning = (
+            f"当前市值超过有效仓位上限的 {OVERWEIGHT_MULTIPLE:.0f} 倍"
+        )
+        if as_of is not None:
+            overweight_warning += f"（连续第 {overweight_days} 个交易日）"
+        if overweight_de_risk:
+            overweight_warning += (
+                f"，启动渐进降仓 {overweight_trim_fraction:.0%}"
+            )
+        warnings.append(overweight_warning)
+
     sector_exposure_limits = _build_sector_exposure_limits(unified)
     risk_budget = _get_risk_budget(unified)
 
@@ -307,6 +423,10 @@ def build_risk_plan(unified: Any, portfolio: dict) -> RiskPlan:
     if buy_frozen:
         constraint_parts.append(
             f"买入冻结：当前市值 {total_market_value:,.0f} 超过上限目标 {limit_value:,.0f}"
+        )
+    if overweight_de_risk:
+        constraint_parts.append(
+            f"持续超配降仓：连续 {overweight_days} 日，减仓比例 {overweight_trim_fraction:.0%}"
         )
     if portfolio.get("default_cash"):
         constraint_parts.append(
@@ -342,6 +462,9 @@ def build_risk_plan(unified: Any, portfolio: dict) -> RiskPlan:
         buy_frozen=buy_frozen,
         equity_valid=equity_valid,
         warnings=tuple(warnings),
+        overweight_days=overweight_days,
+        overweight_de_risk=overweight_de_risk,
+        overweight_trim_fraction=overweight_trim_fraction,
     )
 
 
@@ -366,3 +489,55 @@ def compute_buy_budget(plan: RiskPlan) -> float:
         return 0.0
     gap = target_value - market_value
     return max(0.0, min(gap, cash))
+
+
+def apply_overweight_trim(decisions: Any, risk: Any) -> list[Any]:
+    """持续超配渐进降仓：仅把 HOLD 持仓按整手减仓，其余动作与顺序保持不变。"""
+    decision_list = list(decisions)
+    if not getattr(risk, "overweight_de_risk", False):
+        return decision_list
+    trim_fraction = _to_float(getattr(risk, "overweight_trim_fraction", 0.0), 0.0)
+    if trim_fraction <= 0:
+        return decision_list
+
+    trimmed: list[Any] = []
+    for decision in decision_list:
+        action = getattr(decision, "action", None)
+        if not isinstance(action, str) or action.strip().upper() != "HOLD":
+            trimmed.append(decision)
+            continue
+        quantity = getattr(decision, "quantity", 0)
+        if isinstance(quantity, bool):
+            trimmed.append(decision)
+            continue
+        try:
+            quantity_value = float(quantity)
+        except (TypeError, ValueError):
+            trimmed.append(decision)
+            continue
+        if not math.isfinite(quantity_value) or quantity_value <= 0:
+            trimmed.append(decision)
+            continue
+        reduce_qty = math.floor(quantity_value * trim_fraction / 100 + 1e-9) * 100
+        if reduce_qty <= 0 or reduce_qty >= quantity_value:
+            trimmed.append(decision)
+            continue
+        target_qty = int(quantity_value) - reduce_qty
+        original_reason = str(getattr(decision, "reason", "") or "").strip()
+        trim_reason = (
+            f"连续超配降仓 {trim_fraction:.0%}：减仓 {reduce_qty} 股，"
+            f"保留 {target_qty} 股"
+        )
+        reason = f"{original_reason}；{trim_reason}" if original_reason else trim_reason
+        trimmed.append(
+            replace(
+                decision,
+                action="REDUCE",
+                reason_code="overweight_trim",
+                reason=reason,
+                freeze_add=True,
+                reduce_quantity=reduce_qty,
+                target_quantity=target_qty,
+            )
+        )
+    return trimmed

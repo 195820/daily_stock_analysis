@@ -307,3 +307,64 @@ def test_returns_candidate_dataclass_instances():
         avg_amt_20d=10.0,
         rank_in_board=1,
     )
+
+
+# ---------------------------------------------------------------------------
+# 买入冷却过滤
+# ---------------------------------------------------------------------------
+
+
+def test_cooldown_excludes_blocked_symbols_and_does_not_consume_cap():
+    inputs = _inputs(
+        [_board("B1", "Board 1"), _board("B2", "Board 2")],
+        {"B1": ("000001", "000002", "000003"), "B2": ("600000",)},
+        {
+            "000001": _row(100.0, "Blocked"),
+            "000002": _row(90.0, "Next"),
+            "000003": _row(80.0, "Third"),
+            "600000": _row(70.0, "Other"),
+        },
+    )
+
+    picked = select_candidates(
+        inputs, set(), 100.0, max_new_positions=2, cooldown_symbols={"000001"}
+    )
+
+    assert [candidate.symbol for candidate in picked] == ["000002", "600000"]
+    assert [candidate.rank_in_board for candidate in picked] == [1, 1]
+
+
+def test_cooldown_none_or_empty_preserves_exact_output():
+    inputs = _inputs(
+        [_board("B1", "Board 1")],
+        {"B1": ("000001", "000002")},
+        {"000001": _row(10.0, "A"), "000002": _row(20.0, "B")},
+    )
+    baseline = select_candidates(inputs, set(), 100.0)
+
+    assert select_candidates(inputs, set(), 100.0, cooldown_symbols=None) == baseline
+    assert select_candidates(inputs, set(), 100.0, cooldown_symbols=[]) == baseline
+    assert select_candidates(inputs, set(), 100.0, cooldown_symbols=set()) == baseline
+    assert select_candidates(inputs, set(), 100.0, cooldown_symbols=["  "]) == baseline
+
+
+def test_cooldown_normalizes_whitespace_case_and_dedupes():
+    inputs = _inputs(
+        [_board("B1", "Board 1")],
+        {"B1": ("sh600000", "000001", "000002")},
+        {
+            "sh600000": _row(100.0, "A"),
+            "000001": _row(90.0, "B"),
+            "000002": _row(80.0, "C"),
+        },
+    )
+
+    picked = select_candidates(
+        inputs,
+        set(),
+        100.0,
+        cooldown_symbols=[" SH600000 ", "sh600000", " 000001 ", "000001", "  "],
+    )
+
+    assert [candidate.symbol for candidate in picked] == ["000002"]
+    assert picked[0].rank_in_board == 1

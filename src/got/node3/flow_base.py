@@ -22,11 +22,17 @@ from typing import Any, Iterable, Mapping, Optional, Sequence
 from src.got import persistence
 
 __all__ = [
+    "V2_HISTORY_DAYS",
     "resolve_board_universe",
     "load_board_state_history",
     "build_layer1_flow",
     "build_migration_summary",
 ]
+
+# Node 3 v2.0 跨日历史窗口：z-score 需要最多 20 个干净历史观测（+ 当日），
+# 额外缓冲 10 天用于容忍 THS 残缺 / 降级日；v2 调用点必须显式传入
+# ``days=V2_HISTORY_DAYS``（``load_board_state_history`` 默认 6 仅保留给旧调用/测试）。
+V2_HISTORY_DAYS = 30
 
 # 定稿分级为「行业/概念」之外的类型（如 style）不进入回退 universe。
 _UNIVERSE_TYPES = {"industry_t", "concept"}
@@ -256,6 +262,8 @@ def load_board_state_history(
 ) -> dict[str, list[dict]]:
     """读取逐日 ``capital.json`` 的 ``board_capital_state``，构造跨日序列。
 
+    - 默认 ``days=6`` 仅兼容旧调用；Node 3 v2.0 调用点须显式传
+      ``days=V2_HISTORY_DAYS`` 以获得 20 观测 z-score 所需的多周窗口；
     - 默认用 ``persistence.list_archive_dirs(reverse=True, before=today)``；
     - ``archive_dir`` 可为日期目录，也可为日期目录的父目录（测试/回放用）；显式
       传入时按目录内容全量扫描，不再叠加 ``before`` 截断；
@@ -309,6 +317,18 @@ def load_board_state_history(
             layer1 = _mapping(state.get("layer1_flow"))
             layer2 = _mapping(state.get("layer2_game"))
             layer3 = _mapping(state.get("layer3_netflow"))
+            raw_phase = state.get("capital_phase")
+            capital_phase = (
+                str(raw_phase).strip()
+                if raw_phase not in (None, "") and str(raw_phase).strip()
+                else None
+            )
+            raw_game_tag = layer2.get("position_game_tag")
+            position_game_tag = (
+                str(raw_game_tag).strip()
+                if raw_game_tag not in (None, "") and str(raw_game_tag).strip()
+                else None
+            )
             buckets[code].append(
                 {
                     "date": date_str,
@@ -321,6 +341,8 @@ def load_board_state_history(
                     "leader_ret": _finite(layer1.get("leader_ret")),
                     "margin_balance": _finite(layer2.get("margin_balance")),
                     "flow_ratio": _finite(layer3.get("flow_ratio")),
+                    "capital_phase": capital_phase,
+                    "position_game_tag": position_game_tag,
                     "clean": bool(clean),
                 }
             )

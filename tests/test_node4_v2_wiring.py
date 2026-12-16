@@ -370,6 +370,241 @@ class TestPullForBoards:
         )
 
 
+class TestPullPricedIn:
+    """台账证据行：首见交易日年龄 + 板块区间超额收益 + priced_in 标记。"""
+
+    @staticmethod
+    def _provider(by_board=None, calls=None):
+        by_board = by_board or {}
+
+        def _provider(board_code, start_date, end_date):
+            if calls is not None:
+                calls.append((board_code, start_date, end_date))
+            data = by_board.get(board_code)
+            if data is None:
+                return None
+            if isinstance(data, Exception):
+                raise data
+            return {
+                "sector_return_pct": data.get("sector", 12.0),
+                "benchmark_return_pct": data.get("benchmark", 3.0),
+                "excess_return_pct": data.get("excess"),
+                "start_date": (
+                    start_date.isoformat()
+                    if hasattr(start_date, "isoformat") else str(start_date)
+                ),
+                "end_date": (
+                    end_date.isoformat()
+                    if hasattr(end_date, "isoformat") else str(end_date)
+                ),
+            }
+
+        return _provider
+
+    def test_trading_age_and_priced_in_threshold(self):
+        news = _news_ctx()
+        ledger_payload = {
+            "881001": {"items": [
+                {"item_id": "d0", "title": "T0", "first_seen": "2026-12-08"},
+            ]},
+            "881002": {"items": [
+                {"item_id": "d1", "title": "T1", "first_seen": "2026-12-07"},
+            ]},
+            "881003": {"items": [
+                {"item_id": "d3-low", "title": "T3low", "first_seen": "2026-12-03"},
+            ]},
+            "881004": {"items": [
+                {"item_id": "d3-high", "title": "T3high", "first_seen": "2026-12-03"},
+            ]},
+        }
+        provider = self._provider({
+            "881001": {"excess": 9.0},
+            "881002": {"excess": 9.0},
+            "881003": {"excess": 5.0},
+            "881004": {"excess": 9.0},
+        })
+        with patch(
+            "src.got.node4.ledger.pull_ledger_for_boards",
+            return_value=ledger_payload,
+        ):
+            summary = pull_for_boards(
+                news,
+                ["881001", "881002", "881003", "881004"],
+                D0,
+                return_provider=provider,
+            )
+
+        assert summary == {
+            "boards": 4,
+            "evidence_rows": 4,
+            "status": "ok",
+            "ledger_empty": False,
+            "deduped": 0,
+        }
+        expected = {
+            "881001": (0, "2026-12-08", 9.0, False),
+            "881002": (1, "2026-12-07", 9.0, False),
+            "881003": (3, "2026-12-03", 5.0, False),
+            "881004": (3, "2026-12-03", 9.0, True),
+        }
+        for code, (days, first_seen, excess, priced_in) in expected.items():
+            row = news.board_ledger_evidence[code][0]
+            assert row["first_seen_date"] == first_seen
+            assert row["trading_days_since_first_seen"] == days
+            assert row["sector_return_pct"] == 12.0
+            assert row["benchmark_return_pct"] == 3.0
+            assert row["sector_excess_return_pct"] == excess
+            assert row["priced_in"] is priced_in
+
+    def test_weekend_first_seen_excludes_weekend(self):
+        news = _news_ctx()
+        # 2026-12-05 为周六；到 2026-12-08 周二只有周一、周二两个交易日。
+        ledger_payload = {
+            "881001": {"items": [
+                {"item_id": "wk", "title": "周末首见", "first_seen": "2026-12-05"},
+            ]},
+        }
+        provider = self._provider({"881001": {"excess": 0.0}})
+        with patch(
+            "src.got.node4.ledger.pull_ledger_for_boards",
+            return_value=ledger_payload,
+        ):
+            pull_for_boards(news, ["881001"], D0, return_provider=provider)
+
+        row = news.board_ledger_evidence["881001"][0]
+        assert row["trading_days_since_first_seen"] == 2
+        assert row["priced_in"] is False
+
+    def test_pull_for_capital_anomalies_passes_provider_and_as_of(self):
+        news = _news_ctx()
+        ctx = _capital_ctx(
+            board_capital_state={"881002": _state("881002", "climax")},
+        )
+        ledger_payload = {
+            "881002": {"items": [
+                {
+                    "item_id": "cap",
+                    "title": "资金异动",
+                    "first_seen_date": "2026-12-03",
+                },
+            ]},
+        }
+        calls = []
+        provider = self._provider({"881002": {"excess": 9.0}}, calls=calls)
+        with patch(
+            "src.got.node4.ledger.pull_ledger_for_boards",
+            return_value=ledger_payload,
+        ):
+            summary = pull_for_capital_anomalies(
+                news, ctx, D0, return_provider=provider,
+            )
+
+        assert summary["evidence_rows"] == 1
+        assert calls == [("881002", date(2026, 12, 3), D0)]
+        row = news.board_ledger_evidence["881002"][0]
+        assert row["first_seen_date"] == "2026-12-03"
+        assert row["trading_days_since_first_seen"] == 3
+        assert row["priced_in"] is True
+
+    def test_missing_first_seen_unchanged_and_no_provider_call(self):
+        news = _news_ctx()
+        provider = Mock()
+        ledger_payload = {
+            "881001": {"items": [{"item_id": "a", "title": "旧台账"}]},
+        }
+        with patch(
+            "src.got.node4.ledger.pull_ledger_for_boards",
+            return_value=ledger_payload,
+        ), patch(
+            "src.got.catalyst_realization.CatalystRealizationTracker",
+            side_effect=AssertionError("无 first_seen 不应初始化追踪器"),
+        ):
+            summary = pull_for_boards(
+                news, ["881001"], D0, return_provider=provider,
+            )
+
+        provider.assert_not_called()
+        assert summary["evidence_rows"] == 1
+        row = news.board_ledger_evidence["881001"][0]
+        assert row["cluster_id"] == "a"
+        assert row["evidence_id"] == "ledger:a"
+        assert "first_seen_date" not in row
+        assert "trading_days_since_first_seen" not in row
+        assert "sector_return_pct" not in row
+        assert "priced_in" not in row
+
+    def test_provider_exception_fail_open_fields_none(self):
+        news = _news_ctx()
+        provider = self._provider({"881001": RuntimeError("provider down")})
+        ledger_payload = {
+            "881001": {"items": [
+                {"item_id": "err", "title": "异常", "first_seen": "2026-12-03"},
+            ]},
+        }
+        with patch(
+            "src.got.node4.ledger.pull_ledger_for_boards",
+            return_value=ledger_payload,
+        ):
+            summary = pull_for_boards(
+                news, ["881001"], D0, return_provider=provider,
+            )
+
+        assert summary["status"] == "ok"
+        assert summary["evidence_rows"] == 1
+        row = news.board_ledger_evidence["881001"][0]
+        assert row["first_seen_date"] == "2026-12-03"
+        assert row["trading_days_since_first_seen"] == 3
+        assert row["sector_return_pct"] is None
+        assert row["benchmark_return_pct"] is None
+        assert row["sector_excess_return_pct"] is None
+        assert row["priced_in"] is None
+
+    def test_missing_excess_yields_priced_in_none(self):
+        news = _news_ctx()
+        provider = self._provider(
+            {"881001": {"excess": None, "benchmark": None}},
+        )
+        ledger_payload = {
+            "881001": {"items": [
+                {"item_id": "no-bench", "title": "无基准", "first_seen": "2026-12-03"},
+            ]},
+        }
+        with patch(
+            "src.got.node4.ledger.pull_ledger_for_boards",
+            return_value=ledger_payload,
+        ):
+            pull_for_boards(news, ["881001"], D0, return_provider=provider)
+
+        row = news.board_ledger_evidence["881001"][0]
+        assert row["sector_return_pct"] == 12.0
+        assert row["benchmark_return_pct"] is None
+        assert row["sector_excess_return_pct"] is None
+        assert row["priced_in"] is None
+
+    def test_provider_cached_per_board_and_first_seen(self):
+        news = _news_ctx()
+        calls = []
+        provider = self._provider({"881001": {"excess": 9.0}}, calls=calls)
+        ledger_payload = {
+            "881001": {"items": [
+                {"item_id": "a", "title": "同一事件A", "first_seen": "2026-12-03"},
+                {"item_id": "b", "title": "同一事件B", "first_seen": "2026-12-03"},
+            ]},
+        }
+        with patch(
+            "src.got.node4.ledger.pull_ledger_for_boards",
+            return_value=ledger_payload,
+        ):
+            summary = pull_for_boards(
+                news, ["881001"], D0, return_provider=provider,
+            )
+
+        assert summary["evidence_rows"] == 2
+        assert len(calls) == 1
+        rows = news.board_ledger_evidence["881001"]
+        assert all(row["priced_in"] is True for row in rows)
+
+
 # =============================================================================
 # orchestrator._run_data_path
 # =============================================================================
@@ -406,7 +641,7 @@ class TestOrchestratorDataPath:
             "as_of": D0,
             "holdings_context": holdings_ctx,
         }
-        assert sentiment_node.kwargs == {}
+        assert sentiment_node.kwargs == {"as_of": D0}
 
 
 # =============================================================================

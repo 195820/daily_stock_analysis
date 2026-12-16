@@ -53,6 +53,7 @@ _CARD_FIELDS: tuple[str, ...] = (
     "capital_phase",
     "up_breadth",
     "amt_share_delta_3d",
+    "lead_lag",
 )
 
 
@@ -88,6 +89,7 @@ _INDEX_META_FIELDS: tuple[str, ...] = (
     "status",
     "date",
     "summary",
+    "lead_lag",
 )
 
 
@@ -291,6 +293,7 @@ def _evidence_index_text(index: Mapping[str, Mapping[str, Any]]) -> str:
         kind = str(meta.get("kind") or "").strip()
         phase = str(meta.get("phase") or "").strip()
         date_text = str(meta.get("date") or "").strip()
+        lead_lag = str(meta.get("lead_lag") or "").strip()
         if board_code:
             parts.append(f"板块: {board_code}")
         if kind:
@@ -299,6 +302,8 @@ def _evidence_index_text(index: Mapping[str, Mapping[str, Any]]) -> str:
             parts.append(f"相位: {phase}")
         if date_text:
             parts.append(f"日期: {date_text}")
+        if lead_lag:
+            parts.append(f"时序: {lead_lag}")
         lines.append(" | ".join(parts))
     return "\n".join(lines)
 
@@ -395,6 +400,7 @@ def build_verify_prompt(
 ## 判定规则
 - 只能依据上方双卡 + 事件时间线 + 拥挤度 + 迁移/资金事实与证据索引，禁止引入外部知识
 - 双卡（tech_supply_card / capital_game_card）必须同时阅读，冲突时优先警惕高位派发
+- 卡片/证据索引中的 lead_lag 时序标签（price_ahead_priced_in=价格领先/已计价、capital_first_confirm=资金先确认、news_first_early=消息先早期、unclear=未明）仅作辅助证据
 - 不要输出数值分数或排名，只输出标签、短理由与证据 ID
 - 不得输出上方未列出的 board_code；每个 board_code 最多输出 1 条判定
 - {evidence_rule}

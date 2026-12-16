@@ -596,6 +596,23 @@ class BoardCapitalState(BaseModel):
         description="silent / probing / confirming / climax / fading（按 climax > fading > "
                     "confirming > probing > silent 优先级唯一判定）",
     )
+    phase_dwell_days: int = Field(
+        default=0,
+        description="当前 phase 连续驻留的交易日数（Node 3 相位历史观测；0=未知/首日）",
+    )
+    phase_path: list[dict] = Field(
+        default_factory=list,
+        description="相位迁移轨迹（按时间顺序的 [dict] 观测记录，例如 {date, phase}）；"
+                    "默认空列表以兼容旧归档",
+    )
+    phase_transition: Optional[str] = Field(
+        default=None,
+        description="最近一次相位迁移描述（如 probing→confirming）；None=无迁移/旧归档",
+    )
+    game_realization: Optional[dict] = Field(
+        default=None,
+        description="博弈兑现观测留痕（结构化 dict，由 Node 3 消费；None=未生成/旧归档）",
+    )
     layer1_flow: dict = Field(default_factory=dict, description="Layer 1：份额迁移/宽度/龙头延续读数")
     layer2_game: dict = Field(default_factory=dict, description="Layer 2：多主体博弈读数（杠杆/机构/游资/大宗）")
     layer3_netflow: dict = Field(default_factory=dict, description="Layer 3：净流入/广度/背离读数")
@@ -766,6 +783,16 @@ class CatalystEvent(BaseModel):
                     "【P2-1 长期口径（裁决 #8，2026-09-28）】不区分正负面：扇出与加分对正/负面事件同向处理，"
                     "已明示接受为长期口径，不升级 list[dict]",
     )
+    days_to_event: Optional[int] = Field(
+        default=None,
+        description="相对目标交易日的带符号交易日距离（0=当日，正值=未来，负值=过去）；"
+                    "None=未知/旧归档",
+    )
+    event_phase: Optional[str] = Field(
+        default=None,
+        description="事件时间相位：pre_run（T-5..T-1）/ landing（T0..T+1）/ "
+                    "far（>T+5）/ past（<T-1）；None=距离未知",
+    )
     created_at: Optional[date] = None
 
 
@@ -925,6 +952,19 @@ class SentimentContext(BaseModel):
         default=None,
         description="情绪持续性：high（AR(1)>0.7, trending）/ low（<0.3, mean-reverting）/ None",
     )
+    # ── Batch 3：板块热度序列 + 硬情绪序列（JSON-safe 归档快照）──
+    sector_heat_series: dict = Field(
+        default_factory=dict,
+        description="同花顺板块热度序列快照（JSON-safe，归档用）："
+                    "{as_of: 最新日期或 None, sectors: {板块名: {heat, rank, "
+                    "consecutive_days, heat_change_ratio, heat_change_pct}}}；缺档为 {}",
+    )
+    hard_sentiment_series: dict = Field(
+        default_factory=dict,
+        description="硬情绪序列快照（JSON-safe，归档用）：{as_of, latest: 当日记录, "
+                    "history: 最近<=10日记录（日期升序）}；当日记录含昨日涨停溢价、"
+                    "涨停池开板代理占比、最高连板与涨跌停计数；缺档为 {}",
+    )
 
 
 # =============================================================================
@@ -1034,6 +1074,11 @@ class SectorIntel(BaseModel):
         description="Node 2 连续相位（dormant / launch / expansion / mature / decline，"
                     "取 lifecycle.continuous_phase）。H1 持仓补入通道据此判断"
                     "「板块是否仍被 Node 2 认定为可持有」，避免 lifecycle 缺失时误落 40/60 降温档。",
+    )
+    lead_lag: Optional[dict] = Field(
+        default=None,
+        description="结构化领涨/滞后证据（Node 6 消费；形如 {tag, ...} 的 dict，"
+                    "用于记录板块间 lead/lag 相对强弱证据）；None=未计算/旧归档",
     )
     # ── 板块角色（主线/埋伏区分）──
     sector_role: str = Field(

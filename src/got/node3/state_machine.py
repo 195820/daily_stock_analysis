@@ -17,7 +17,8 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from datetime import date
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from ..board_aliases import normalize_sector_name, sector_name_variants
 
@@ -408,6 +409,177 @@ def build_semantic_card(state: Any) -> str:
 # --------------------------------------------------------------------------- #
 # 板块状态
 # --------------------------------------------------------------------------- #
+_BULLISH_GAME_TAGS = {"inst_led", "hot_money_relay", "mixed_resonance"}
+_FRAGILE_GAME_TAGS = {"margin_chasing_risk"}
+
+
+def _text(value: Any) -> Optional[str]:
+    """非空字符串归一化；None / 空白 -> None。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _iso_date(value: Any) -> Optional[str]:
+    """任意日期文本（YYYYMMDD / ISO）-> 合法 ``YYYY-MM-DD``；无效返回 None。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    candidate = ""
+    if len(text) >= 10 and text[4] == "-" and text[7] == "-":
+        candidate = text[:10]
+    else:
+        digits = "".join(ch for ch in text if ch.isdigit())
+        if len(digits) >= 8:
+            candidate = f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}"
+    if not candidate:
+        return None
+    try:
+        date.fromisoformat(candidate)
+    except ValueError:
+        return None
+    return candidate
+
+
+def _history_rows(history: Optional[Mapping[str, Sequence[Mapping[str, Any]]]], code: str) -> List[Mapping[str, Any]]:
+    """取单个板块的历史行（按日期升序；缺失日期视为最旧）。"""
+    if not isinstance(history, Mapping):
+        return []
+    raw = history.get(code)
+    if raw is None or isinstance(raw, (str, bytes, Mapping)):
+        return []
+    try:
+        rows = [row for row in raw if isinstance(row, Mapping)]
+    except TypeError:
+        return []
+    return sorted(rows, key=lambda row: _iso_date(row.get("date")) or "")
+
+
+def _phase_dwell_days(rows: Sequence[Mapping[str, Any]], phase: str) -> int:
+    """当日 + 连续干净且阶段相同的历史行数（遇到脏行 / 缺阶段 / 换阶段即停）。"""
+    dwell = 1
+    for row in reversed(rows):
+        if not bool(row.get("clean", True)):
+            break
+        row_phase = _text(row.get("capital_phase"))
+        if not row_phase or row_phase != phase:
+            break
+        dwell += 1
+    return dwell
+
+
+def _phase_path(
+    rows: Sequence[Mapping[str, Any]],
+    phase: str,
+    as_of: Any,
+) -> List[Dict[str, Any]]:
+    """最近最多 5 个阶段观测（含今日）；日期统一 ISO，无法解析为 None。"""
+    entries: List[Dict[str, Any]] = []
+    for row in rows:
+        row_phase = _text(row.get("capital_phase"))
+        if not row_phase:
+            continue
+        entries.append(
+            {"date": _iso_date(row.get("date")), "phase": row_phase}
+        )
+    entries.append({"date": _iso_date(as_of), "phase": phase})
+    return entries[-5:]
+
+
+def _phase_transition(path: Sequence[Mapping[str, Any]], phase: str) -> str:
+    """阶段转换标签（始终返回字符串）：``startup`` / ``reacceleration`` / ``steady``。
+
+    - 仅当日为 ``confirming`` 时才可能非 steady；
+    - 之前路径含 ``climax`` 或 ``fading`` → ``reacceleration``；
+    - 之前路径非空且仅由 ``silent`` / ``probing`` 组成 → ``startup``；
+    - 其余一律 ``steady``。
+    """
+    if phase != "confirming":
+        return "steady"
+    prior = [str(entry.get("phase") or "") for entry in path[:-1]]
+    if not prior:
+        return "steady"
+    if any(item in {"climax", "fading"} for item in prior):
+        return "reacceleration"
+    if all(item in {"silent", "probing"} for item in prior):
+        return "startup"
+    return "steady"
+
+
+def _game_realization(
+    rows: Sequence[Mapping[str, Any]],
+    l1: Mapping[str, Any],
+    l3: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """昨日博弈标签 vs 今日资金/价格兑现判定（确定性、JSON-safe）。
+
+    规则：
+    - 取最近一条 ``clean`` 且 ``position_game_tag`` 非空的历史行作为昨日标签；
+    - ``bullish``（inst_led / hot_money_relay / mixed_resonance）：确认条件为
+      ``board_ret > 0``，缺失价格时退回 ``flow_ratio > 0``；其余可用观测判
+      ``diverged``；
+    - ``fragile``（margin_chasing_risk）：确认条件为 ``board_ret < 0``，缺失
+      价格时退回 ``flow_ratio < 0``；其余可用观测判 ``diverged``；
+    - 无昨日标签、今日两项观测全缺、或昨日标签为中性/未知（无方向预期）时
+      判 ``missing`` 且 ``realized=None``。
+    """
+    yesterday_tag: Optional[str] = None
+    yesterday_date: Optional[str] = None
+    for row in reversed(rows):
+        if not bool(row.get("clean", True)):
+            continue
+        tag = _text(row.get("position_game_tag"))
+        if not tag:
+            continue
+        yesterday_tag = tag
+        yesterday_date = _iso_date(row.get("date"))
+        break
+
+    flow_ratio = _finite(l3.get("flow_ratio"))
+    board_ret = _finite(l1.get("board_ret"))
+
+    expectation: Optional[str]
+    if yesterday_tag is None:
+        expectation = None
+    elif yesterday_tag in _BULLISH_GAME_TAGS:
+        expectation = "bullish"
+    elif yesterday_tag in _FRAGILE_GAME_TAGS:
+        expectation = "fragile"
+    else:
+        expectation = "neutral"
+
+    status = "missing"
+    realized: Optional[bool] = None
+    if (
+        yesterday_tag is not None
+        and expectation in {"bullish", "fragile"}
+        and (flow_ratio is not None or board_ret is not None)
+    ):
+        if expectation == "bullish":
+            if board_ret is not None:
+                confirmed = board_ret > 0.0
+            else:
+                confirmed = flow_ratio is not None and flow_ratio > 0.0
+        else:
+            if board_ret is not None:
+                confirmed = board_ret < 0.0
+            else:
+                confirmed = flow_ratio is not None and flow_ratio < 0.0
+        status = "confirmed" if confirmed else "diverged"
+        realized = bool(confirmed)
+
+    return {
+        "yesterday_game_tag": yesterday_tag,
+        "date": yesterday_date,
+        "expectation": expectation,
+        "today_flow_ratio": flow_ratio,
+        "today_board_ret": board_ret,
+        "status": status,
+        "realized": realized,
+    }
+
+
 def build_board_states(
     universe: Dict[str, Dict[str, Any]],
     layer1: Optional[Dict[str, Dict[str, Any]]],
@@ -415,11 +587,16 @@ def build_board_states(
     layer3: Optional[Dict[str, Dict[str, Any]]],
     *,
     market_ret: Optional[float] = None,
+    history: Optional[Mapping[str, Sequence[Mapping[str, Any]]]] = None,
+    as_of: Any = None,
 ) -> Dict[str, Dict[str, Any]]:
     """为 universe 全量板块生成状态；universe 外代码不输出。
 
     ``market_ret`` 为大盘当日收益率（小数）；提供时 ``probing`` 用
     「板块收益不弱于大盘」判方向，缺失时退化为 ``board_ret > 0``。
+    ``history`` 为 ``load_board_state_history`` 产出的跨日序列，用于阶段
+    存续天数、阶段路径/转换与昨日博弈兑现；缺省时 dwell=1、路径仅含今日、
+    博弈兑现为 missing。
     """
     universe = universe or {}
     layer1 = layer1 or {}
@@ -442,11 +619,17 @@ def build_board_states(
             l3 = {}
 
         phase, phase_note = _phase_decision(l1, l2, l3, market_ret=market_ret)
+        rows = _history_rows(history, code)
+        phase_path = _phase_path(rows, phase, as_of)
         state: Dict[str, Any] = {
             "board_code": code,
             "board_name": str(_field(row, "name", "") or ""),
             "capital_phase": phase,
             "phase_note": phase_note,
+            "phase_dwell_days": _phase_dwell_days(rows, phase),
+            "phase_path": phase_path,
+            "phase_transition": _phase_transition(phase_path, phase),
+            "game_realization": _game_realization(rows, l1, l3),
             "layer1_flow": _sanitize_mapping(l1),
             "layer2_game": _sanitize_mapping(l2),
             "layer3_netflow": _sanitize_mapping(l3),

@@ -16,6 +16,7 @@ LAYER3_KEY_SET = {
     "flow_ratio",
     "inflow_breadth",
     "zscore_20d",
+    "zscore_20d_n",
     "streak_days",
     "divergence_tag",
     "mapped_sector_name",

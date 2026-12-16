@@ -41,6 +41,7 @@ from src.got.node6.v5_defensive import (
     V5Result,
     build_artifact_payload,
     build_v5_defensive,
+    load_previous_board_memory,
     write_defensive_artifact,
 )
 from src.got.persistence import (
@@ -264,6 +265,13 @@ class AggregatorNode:
 
             verify_fn = _verify
 
+        previous_memory = None
+        try:
+            previous_memory = load_previous_board_memory(as_of)
+        except Exception as exc:  # noqa: BLE001 — 跨日记忆读取失败不阻塞主链
+            logger.warning("[Node 6][v5] 读取跨日板块记忆失败（已忽略）: %s", exc)
+            previous_memory = None
+
         result = build_v5_defensive(
             supply=getattr(sector, "defensive_supply", None),
             features=getattr(sector, "features", None),
@@ -280,6 +288,7 @@ class AggregatorNode:
             verify_fn=verify_fn,
             enforce_verify=not replay_mode,
             pull_ledger=not replay_mode,
+            previous_memory=previous_memory,
         )
         self._v5_result = result
 

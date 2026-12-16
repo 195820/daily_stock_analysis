@@ -44,16 +44,19 @@ COOLING_LANES = ("cooling", "exhausted")
 class PersistenceMixin:
     """Node 2 持久化：node2_sector_trends 读写、车道/波次计数器、标定埋点。"""
 
-    def _load_prev_actionable_boards(self) -> list[tuple[str, str]]:
+    def _load_prev_actionable_boards(
+        self, as_of: Optional[date] = None,
+    ) -> list[tuple[str, str]]:
         """通道 4：从 node2_sector_trends 加载前日 actionable 板块（code, name）。
 
         板块跌出当日截面候选集 → 不在 analyzed → 无当日记录；此清单保证前日
         处于 actionable 车道的板块仍被 `_discover_boards` 拉回候选（防「蒸发」）。
+        as_of: 业务日（缺省 = date.today()）。
         """
         result: list[tuple[str, str]] = []
         try:
             db = DatabaseManager()
-            today = date.today()
+            today = as_of or date.today()
             with db.get_session() as session:
                 records = (
                     session.query(Node2SectorTrendRecord)
@@ -77,8 +80,12 @@ class PersistenceMixin:
             logger.warning("[Node 2] 时间线维护通道加载失败: %s", exc)
         return result
 
-    def _load_all_sector_trends(self, sectors_raw: list[dict]) -> dict[str, dict]:
+    def _load_all_sector_trends(
+        self, sectors_raw: list[dict], as_of: Optional[date] = None,
+    ) -> dict[str, dict]:
         """批量加载所有板块的前日趋势记录（分析前调用一次）。
+
+        as_of: 业务日（缺省 = date.today()）。
 
         Returns:
             {sector_code: {strength_trajectory, trend_direction, lane_hint, dwell_days,
@@ -87,7 +94,7 @@ class PersistenceMixin:
         result: dict[str, dict] = {}
         try:
             db = DatabaseManager()
-            today = date.today()
+            today = as_of or date.today()
             with db.get_session() as session:
                 for sector_info in sectors_raw:
                     code = sector_info["code"]
@@ -155,17 +162,22 @@ class PersistenceMixin:
         return getattr(record, "lane_hint", None) or getattr(record, "state", None)
 
     @classmethod
-    def _load_prev_state(cls, session, sector_code: str) -> tuple[Optional[str], int]:
+    def _load_prev_state(
+        cls, session, sector_code: str, as_of: Optional[date] = None,
+    ) -> tuple[Optional[str], int]:
         """读取板块前一日车道与驻留天数（dwell 记忆源）。
+
+        as_of: 业务日（缺省 = date.today()）。
 
         Returns:
             (prev_lane, prev_dwell_days)。无历史或旧库缺列时返回 (None, 0)。
         """
+        cutoff = as_of or date.today()
         rec = (
             session.query(Node2SectorTrendRecord)
             .filter(
                 Node2SectorTrendRecord.sector_code == sector_code,
-                Node2SectorTrendRecord.tracking_date < date.today(),
+                Node2SectorTrendRecord.tracking_date < cutoff,
             )
             .order_by(Node2SectorTrendRecord.tracking_date.desc())
             .first()
@@ -178,6 +190,8 @@ class PersistenceMixin:
         self,
         sectors: list[SectorDetail],
         lifecycle_override: Optional[dict[str, LifecycleState]] = None,
+        as_of: Optional[date] = None,
+        bar_complete: bool = True,
     ) -> None:
         """保存板块趋势到 SQLite，支持跨日追踪。
 
@@ -190,13 +204,15 @@ class PersistenceMixin:
 
         `lifecycle_override`：传入**全量**原始相位（含未路由板块）。存在但 code 缺失时
         写 dormant/unknown，**不 fallback 到 sector.lifecycle**。
+        as_of: 业务日（缺省 = date.today()）。
+        bar_complete: 当日 bar 完整性；缺档补写行本身无 K 线，固定按缺失 bar 处理。
         """
         if not sectors:
             return
 
         try:
             db = DatabaseManager()
-            today = date.today()
+            today = as_of or date.today()
             wave_rows: list[dict] = []
 
             with db.get_session() as session:
@@ -204,17 +220,25 @@ class PersistenceMixin:
                     # ── 写入侧 NUL 剥离（v3.5 S1：防止幽灵行污染）──
                     sector_name_clean = sector.name.strip().strip('\x00') if sector.name else ""
                     lane = sector.lane_hint or "neutral"
-                    trend_data = self._calc_strength_trend(session, sector.code, sector.strength_score)
+                    trend_data = self._calc_strength_trend(
+                        session, sector.code, sector.strength_score, as_of=today,
+                    )
 
                     is_mainline = lane in MAINLINE_FAMILY_STATES
-                    mainline_days = self._calc_mainline_days(session, sector.code, is_mainline)
-                    ambush_days = self._calc_ambush_days(session, sector.code, lane == "ambush")
+                    mainline_days = self._calc_mainline_days(
+                        session, sector.code, is_mainline, as_of=today,
+                    )
+                    ambush_days = self._calc_ambush_days(
+                        session, sector.code, lane == "ambush", as_of=today,
+                    )
                     wave_days, wave_start_date, wave_peak_strength = self._calc_wave_days(
                         session, sector.code, lane, sector.strength_score, today,
                     )
 
                     # 驻留天数：同车道累加、跨车道归 1
-                    prev_lane, prev_dwell = self._load_prev_state(session, sector.code)
+                    prev_lane, prev_dwell = self._load_prev_state(
+                        session, sector.code, as_of=today,
+                    )
                     dwell_days = (prev_dwell + 1) if prev_lane == lane else 1
 
                     rrg_ratio_ema = sector.rrg.rs_ratio if sector.rrg else None
@@ -300,7 +324,7 @@ class PersistenceMixin:
                 # 驱逐/熄灭分支随状态机退役删除。
                 saved_codes = {s.code for s in sectors}
                 gap_count = 0
-                for code, name in self._load_prev_actionable_boards():
+                for code, name in self._load_prev_actionable_boards(as_of=today):
                     if code in saved_codes:
                         continue
                     existing_today = (
@@ -422,12 +446,16 @@ class PersistenceMixin:
         except Exception as e:
             logger.warning("[Node 2] 波次校准埋点写入失败（不阻塞主流程）: %s", e)
 
-    def _calc_strength_trend(self, session, sector_code: str, current_strength: float) -> dict:
+    def _calc_strength_trend(
+        self, session, sector_code: str, current_strength: float,
+        as_of: Optional[date] = None,
+    ) -> dict:
         """计算强度趋势（最近 7 天）。"""
         # A-P0-5: 排除当天记录，避免同日重跑重复追加 trajectory
+        cutoff = as_of or date.today()
         history = session.query(Node2SectorTrendRecord).filter(
             Node2SectorTrendRecord.sector_code == sector_code,
-            Node2SectorTrendRecord.tracking_date < date.today(),
+            Node2SectorTrendRecord.tracking_date < cutoff,
         ).order_by(Node2SectorTrendRecord.tracking_date.desc()).limit(7).all()
 
         trajectory = [h.strength_score for h in reversed(history)] + [current_strength]
@@ -445,14 +473,18 @@ class PersistenceMixin:
             "days_tracked": len(trajectory),
         }
 
-    def _calc_mainline_days(self, session, sector_code: str, is_currently_mainline: bool) -> int:
+    def _calc_mainline_days(
+        self, session, sector_code: str, is_currently_mainline: bool,
+        as_of: Optional[date] = None,
+    ) -> int:
         """计算连续主线族天数（mainline/launch/cooling/exhausted）。"""
         if not is_currently_mainline:
             return 0
 
+        cutoff = as_of or date.today()
         history = session.query(Node2SectorTrendRecord).filter(
             Node2SectorTrendRecord.sector_code == sector_code,
-            Node2SectorTrendRecord.tracking_date < date.today(),
+            Node2SectorTrendRecord.tracking_date < cutoff,
         ).order_by(Node2SectorTrendRecord.tracking_date.desc()).all()
 
         days = 0
@@ -463,14 +495,18 @@ class PersistenceMixin:
                 break
         return days + 1  # +1 for today
 
-    def _calc_ambush_days(self, session, sector_code: str, is_currently_ambush: bool) -> int:
+    def _calc_ambush_days(
+        self, session, sector_code: str, is_currently_ambush: bool,
+        as_of: Optional[date] = None,
+    ) -> int:
         """计算连续埋伏车道天数。"""
         if not is_currently_ambush:
             return 0
 
+        cutoff = as_of or date.today()
         history = session.query(Node2SectorTrendRecord).filter(
             Node2SectorTrendRecord.sector_code == sector_code,
-            Node2SectorTrendRecord.tracking_date < date.today(),
+            Node2SectorTrendRecord.tracking_date < cutoff,
         ).order_by(Node2SectorTrendRecord.tracking_date.desc()).all()
 
         days = 0

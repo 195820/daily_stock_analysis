@@ -11,9 +11,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Optional
 
 from src.got.node7.adapter import Phase2Inputs
 
@@ -51,16 +51,38 @@ def _row_name(row: Mapping[str, Any], symbol: str) -> str:
     return name or symbol
 
 
+def _normalize_cooldown_symbols(
+    cooldown_symbols: Optional[Iterable[str]],
+) -> set[str]:
+    """归一化冷却名单：去空白、非空、大小写一致并去重。"""
+    normalized: set[str] = set()
+    if cooldown_symbols is None:
+        return normalized
+    try:
+        iterator = iter(cooldown_symbols)
+    except TypeError:
+        return normalized
+    for raw in iterator:
+        if raw is None:
+            continue
+        symbol = str(raw).strip()
+        if symbol:
+            normalized.add(symbol.upper())
+    return normalized
+
+
 def _board_picks(
     members: Sequence[Any],
     held_symbols: set[str],
     supply_stocks: Mapping[str, Mapping[str, Any]],
+    cooldown_symbols: Optional[set[str]] = None,
 ) -> list[tuple[str, str, float]]:
     """返回该板块健康可交易成员，按 (-avg_amt_20d, code) 排序并截断 2 只。"""
+    cooldown = cooldown_symbols or set()
     picks: list[tuple[str, str, float]] = []
     for raw_code in members:
         code = str(raw_code).strip()
-        if not code or code in held_symbols:
+        if not code or code in held_symbols or code.upper() in cooldown:
             continue
         row = supply_stocks.get(code)
         if not isinstance(row, Mapping):
@@ -77,20 +99,26 @@ def select_candidates(
     held_symbols: set[str],
     buy_budget: float,
     max_new_positions: int = 3,
+    *,
+    cooldown_symbols: Optional[Iterable[str]] = None,
 ) -> list[Candidate]:
-    """从可行板块中粗选新开仓候选；结果确定且不做任何 IO。"""
+    """从可行板块中粗选新开仓候选；结果确定且不做任何 IO。
+
+    ``cooldown_symbols`` 中的标的按归一化符号排除，且不占用 cap 名额。
+    """
     if buy_budget <= 0 or not inputs.actionable_boards:
         return []
     cap = max(0, int(max_new_positions))
     if cap == 0:
         return []
 
+    cooldown = _normalize_cooldown_symbols(cooldown_symbols)
     board_picks: list[tuple[Any, list[tuple[str, str, float]]]] = []
     for board in inputs.actionable_boards:
         members = inputs.board_members.get(board.board_code, ())
         if not members:
             continue
-        picks = _board_picks(members, held_symbols, inputs.supply_stocks)
+        picks = _board_picks(members, held_symbols, inputs.supply_stocks, cooldown)
         if picks:
             board_picks.append((board, picks))
 

@@ -16,11 +16,14 @@ Node 5: 情绪面分析节点
 """
 
 import asyncio
+import json
 import logging
+import math
+import os
 import pathlib
 import re
-from datetime import date
-from typing import Any, Dict, List, Optional, Tuple
+from datetime import date, datetime
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from data_provider.base import DataFetcherManager
 from src.got.schemas import (
@@ -35,6 +38,249 @@ from src.got.persistence import (
 )
 
 logger = logging.getLogger(__name__)
+
+# =============================================================================
+# Batch 3：硬情绪序列 + 板块热度序列（旁路归档，fail-open）
+# =============================================================================
+
+HARD_SENTIMENT_HISTORY_PATH = pathlib.Path("data/got_timeseries/hard_sentiment_series.json")
+SECTOR_HEAT_HISTORY_PATH = pathlib.Path("data/got_timeseries/ths_hot_sector_history.json")
+_HARD_SENTIMENT_MAX_DATES = 30
+_HARD_SENTIMENT_SERIES_WINDOW = 10
+_BROKEN_BOARD_PROXY_NOTE = (
+    "broken_board_rate=sealed_pool_reopened_proxy："
+    "涨停池封板后开板(reopened)占比代理，非全市场炸板率"
+)
+
+
+def _parse_iso_day(value: Any) -> Optional[date]:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value or "").strip()[:10]
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _coerce_day(value: Any) -> date:
+    parsed = _parse_iso_day(value)
+    return parsed or date.today()
+
+
+def _finite_number(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(out):
+        return None
+    return out
+
+
+def _to_int_count(value: Any) -> int:
+    number = _finite_number(value)
+    return int(number) if number is not None else 0
+
+
+def build_hard_sentiment_record(
+    as_of: Any,
+    breadth: Any,
+    limit_up_pool: Any,
+    supply_macro: Any,
+    *,
+    previous_history: Optional[Mapping[str, Any]] = None,
+) -> tuple[dict, dict]:
+    """构建单日硬情绪记录并合并历史（保留最近 30 个日期）。
+
+    ``broken_board_rate`` 口径为**涨停池封板后开板(reopened)占比代理**
+    （``reopened rows with break_count>0 / len(pool)``），不是全市场炸板率。
+    """
+    day = _coerce_day(as_of)
+    day_key = day.isoformat()
+    breadth_map: Mapping[str, Any] = breadth if isinstance(breadth, Mapping) else {}
+    supply_map: Mapping[str, Any] = supply_macro if isinstance(supply_macro, Mapping) else {}
+
+    raw_premium = supply_map.get("yesterday_limit_up_premium")
+    premium_value = _finite_number(raw_premium)
+    yesterday_limit_up_premium = (
+        round(premium_value, 6) if premium_value is not None else None
+    )
+
+    pool_rows: List[Mapping[str, Any]] = []
+    if isinstance(limit_up_pool, (list, tuple)):
+        pool_rows = [row for row in limit_up_pool if isinstance(row, Mapping)]
+    pool_count = len(pool_rows)
+
+    reopened_count = 0
+    consecutive_values: List[int] = []
+    for row in pool_rows:
+        break_count = _finite_number(row.get("break_count"))
+        if break_count is not None and break_count > 0:
+            reopened_count += 1
+        consecutive = _finite_number(row.get("consecutive_boards"))
+        if consecutive is not None:
+            consecutive_values.append(int(consecutive))
+
+    broken_board_rate = (
+        round(reopened_count / pool_count, 4) if pool_count > 0 else None
+    )
+    max_consecutive_boards = max(consecutive_values) if consecutive_values else 0
+
+    if "limit_up" in breadth_map:
+        limit_up_count = _to_int_count(breadth_map.get("limit_up"))
+    else:
+        limit_up_count = _to_int_count(breadth_map.get("limit_up_count"))
+    if "limit_down" in breadth_map:
+        limit_down_count = _to_int_count(breadth_map.get("limit_down"))
+    else:
+        limit_down_count = _to_int_count(breadth_map.get("limit_down_count"))
+
+    notes: List[str] = [_BROKEN_BOARD_PROXY_NOTE]
+    if pool_count == 0:
+        notes.append("limit_up_pool 缺失或为空：broken_board_rate/max_consecutive_boards 按空池口径")
+    if premium_value is None:
+        notes.append("supply_macro 缺少 yesterday_limit_up_premium")
+    if not breadth_map:
+        notes.append("breadth 缺失：limit_up_count/limit_down_count 记为 0")
+
+    record = {
+        "as_of": day_key,
+        "yesterday_limit_up_premium": yesterday_limit_up_premium,
+        "broken_board_rate": broken_board_rate,
+        "broken_board_basis": "reopened_ratio",
+        "max_consecutive_boards": int(max_consecutive_boards),
+        "limit_up_pool_count": int(pool_count),
+        "limit_up_count": int(limit_up_count),
+        "limit_down_count": int(limit_down_count),
+        "notes": notes,
+    }
+
+    updated_history: Dict[str, dict] = {}
+    if isinstance(previous_history, Mapping):
+        for raw_key, row in previous_history.items():
+            if not isinstance(row, Mapping):
+                continue
+            row_day = _parse_iso_day(raw_key)
+            if row_day is None:
+                continue
+            updated_history[row_day.isoformat()] = dict(row)
+    updated_history[day_key] = record
+    ordered_days = sorted(updated_history.items(), key=lambda item: item[0])
+    updated_history = dict(ordered_days[-_HARD_SENTIMENT_MAX_DATES:])
+    return record, updated_history
+
+
+def load_hard_sentiment_history(path: Any = None) -> dict:
+    """读取硬情绪历史；缺失/损坏/异常 fail-open 返回 {}。"""
+    p = pathlib.Path(path) if path is not None else HARD_SENTIMENT_HISTORY_PATH
+    try:
+        if not p.exists():
+            return {}
+        payload = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001 — 旁路历史读取失败不阻断 Node 5
+        logger.warning("[Node 5] 硬情绪历史读取失败（fail-open）: %s", exc)
+        return {}
+    if not isinstance(payload, Mapping):
+        return {}
+    history: Dict[str, dict] = {}
+    for raw_key, row in payload.items():
+        if not isinstance(row, Mapping):
+            continue
+        row_day = _parse_iso_day(raw_key)
+        if row_day is None:
+            continue
+        history[row_day.isoformat()] = dict(row)
+    return history
+
+
+def save_hard_sentiment_history(history: Mapping[str, Any], path: Any = None) -> bool:
+    """原子写盘（tmp + os.replace），保留最近 30 个日期；失败 fail-open 返回 False。"""
+    p = pathlib.Path(path) if path is not None else HARD_SENTIMENT_HISTORY_PATH
+    tmp: Optional[pathlib.Path] = None
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        clean: Dict[str, dict] = {}
+        if isinstance(history, Mapping):
+            for raw_key, row in history.items():
+                if not isinstance(row, Mapping):
+                    continue
+                row_day = _parse_iso_day(raw_key)
+                if row_day is None:
+                    continue
+                clean[row_day.isoformat()] = dict(row)
+        ordered_days = sorted(clean.items(), key=lambda item: item[0])
+        clean = dict(ordered_days[-_HARD_SENTIMENT_MAX_DATES:])
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(
+            json.dumps(clean, ensure_ascii=False, sort_keys=True, indent=2),
+            encoding="utf-8",
+        )
+        os.replace(tmp, p)
+        return True
+    except Exception as exc:  # noqa: BLE001 — 旁路历史写盘失败不阻断 Node 5
+        logger.warning("[Node 5] 硬情绪历史写入失败（fail-open）: %s", exc)
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+
+def load_sector_heat_series(path: Any = None) -> dict:
+    """读取 Node 2 板块热度历史最新一日快照；缺失/损坏 fail-open 返回 {}。"""
+    p = pathlib.Path(path) if path is not None else SECTOR_HEAT_HISTORY_PATH
+    try:
+        if not p.exists():
+            return {}
+        payload = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001 — 旁路归档读取失败不阻断 Node 5
+        logger.warning("[Node 5] 板块热度历史读取失败（fail-open）: %s", exc)
+        return {}
+    if not isinstance(payload, Mapping):
+        return {}
+    latest_date: Optional[str] = None
+    latest_snapshot: Optional[dict] = None
+    for raw_key, row in payload.items():
+        if not isinstance(row, Mapping):
+            continue
+        row_day = _parse_iso_day(raw_key)
+        if row_day is None:
+            continue
+        key = row_day.isoformat()
+        if latest_date is None or key > latest_date:
+            latest_date = key
+            latest_snapshot = dict(row)
+    if latest_date is None or latest_snapshot is None:
+        return {}
+    return {"as_of": latest_date, "sectors": latest_snapshot}
+
+
+def _load_supply_macro(as_of: date) -> dict:
+    """懒加载 defensive supply 快照并取 macro 字典；任何异常 fail-open 返回 {}。"""
+    try:
+        from src.got.node2.defensive_supply import load_supply_snapshot
+
+        snapshot = load_supply_snapshot(as_of.isoformat())
+    except Exception as exc:  # noqa: BLE001 — 供数快照缺失不阻断 Node 5
+        logger.warning("[Node 5] defensive supply 快照读取失败（fail-open）: %s", exc)
+        return {}
+    if snapshot is None:
+        return {}
+    macro = getattr(snapshot, "macro", None)
+    if macro is None and isinstance(snapshot, Mapping):
+        macro = snapshot.get("macro")
+    if isinstance(macro, Mapping):
+        return dict(macro)
+    return {}
+
 
 # =============================================================================
 # 雪球热榜参数
@@ -130,17 +376,53 @@ class SentimentAnalysisNode:
             self._fetcher_manager = DataFetcherManager()
         return self._fetcher_manager
 
-    async def run(self) -> SentimentContext:
-        """执行情绪面分析"""
+    async def run(self, as_of: Optional[date] = None) -> SentimentContext:
+        """执行情绪面分析（as_of 缺省为当日；旁路序列 IO 全部 fail-open）。"""
         if self.use_mock:
             logger.info("[Node 5] 使用 mock 数据")
             return self._mock_output()
 
+        analysis_day = _coerce_day(as_of)
         logger.info("[Node 5] 开始真实数据情绪面分析")
 
         # Step 1: 并发采集数据（6 源）
         (em_data, breadth_data, nga_data, search_data,
          xueqiu_data, detail_data, data_quality) = await self._fetch_all_data()
+
+        # Step 1b: 旁路归档供数（板块热度最新快照 + 硬情绪序列），失败不影响主评分
+        try:
+            sector_heat_series = load_sector_heat_series()
+        except Exception as exc:  # noqa: BLE001 — 旁路供数 fail-open
+            logger.warning("[Node 5] 板块热度序列读取失败（fail-open）: %s", exc)
+            sector_heat_series = {}
+        try:
+            limit_up_pool = await self._fetch_limit_up_pool(analysis_day)
+        except Exception as exc:  # noqa: BLE001 — 旁路抓取 fail-open
+            logger.warning("[Node 5] 涨停池抓取失败（fail-open）: %s", exc)
+            limit_up_pool = []
+        try:
+            supply_macro = _load_supply_macro(analysis_day)
+        except Exception as exc:  # noqa: BLE001 — 旁路供数 fail-open
+            logger.warning("[Node 5] supply 快照读取失败（fail-open）: %s", exc)
+            supply_macro = {}
+        try:
+            hard_history = load_hard_sentiment_history()
+            hard_record, hard_updated = build_hard_sentiment_record(
+                analysis_day, breadth_data, limit_up_pool, supply_macro,
+                previous_history=hard_history,
+            )
+            save_hard_sentiment_history(hard_updated)
+            hard_sentiment_series = {
+                "as_of": analysis_day.isoformat(),
+                "latest": hard_record,
+                "history": [
+                    hard_updated[key]
+                    for key in sorted(hard_updated)[-_HARD_SENTIMENT_SERIES_WINDOW:]
+                ],
+            }
+        except Exception as exc:  # noqa: BLE001 — 旁路供数 fail-open
+            logger.warning("[Node 5] 硬情绪序列构建失败（fail-open）: %s", exc)
+            hard_sentiment_series = {}
 
         # Step 2: 计算情绪评分
         sentiment_score = self._calculate_sentiment_score(
@@ -230,6 +512,9 @@ class SentimentAnalysisNode:
         # v2.1 阶段状态机 + 持续性
         result.stage_state = stage_state
         result.persistence_regime = persistence_regime
+        # Batch 3 旁路序列快照（JSON-safe 归档）
+        result.sector_heat_series = sector_heat_series
+        result.hard_sentiment_series = hard_sentiment_series
         logger.info(
             "[Node 5] 完成 — status=%s, score=%.2f, stage=%s, "
             "dispersion=%.2f(%s), momentum=%+.3f, contrarian=%s, "
@@ -612,6 +897,22 @@ class SentimentAnalysisNode:
             "avg_change": 0.0,  # Manager 不提供，后续可扩展
             "breadth_score": (up_count - down_count) / max(total, 1),
         }
+
+    async def _fetch_limit_up_pool(self, as_of: date) -> List[Dict[str, Any]]:
+        """获取涨停池（封板/炸板/连板数据）；失败 fail-open 返回 []。"""
+        try:
+            day = _coerce_day(as_of)
+            rows = await asyncio.to_thread(
+                self.fetcher.get_limit_up_pool,
+                date=day.strftime("%Y%m%d"),
+                n=500,
+            )
+            if not rows:
+                return []
+            return [dict(row) for row in rows if isinstance(row, Mapping)]
+        except Exception as exc:  # noqa: BLE001 — 硬情绪供数失败不阻断评分
+            logger.warning("[Node 5] 涨停池获取失败（fail-open）: %s", exc)
+            return []
 
     async def _fetch_sentiment_search(self) -> Dict[str, Any]:
         """搜索舆情关键词，获取市场情绪定性描述。"""

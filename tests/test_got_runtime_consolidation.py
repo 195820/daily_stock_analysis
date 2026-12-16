@@ -120,3 +120,238 @@ def test_screener_uses_relations_and_flags_missing(monkeypatch):
     assert avail["1"] is True and avail["2"] is True
     assert avail["3"] is False
     assert candidates[2]["news_relation_missing"] is True
+
+
+class _CapturingRunNode:
+    def __init__(self, result):
+        self.result = result
+        self.kwargs = None
+
+    async def run(self, **kwargs):
+        self.kwargs = kwargs
+        return self.result
+
+
+def test_orchestrator_tech_path_forwards_business_date_and_bar_complete():
+    from src.got.orchestrator import GOTOrchestrator
+
+    orch = GOTOrchestrator.__new__(GOTOrchestrator)
+    market_ctx = SimpleNamespace(tech_growth=SimpleNamespace(trend="bullish"))
+    sector_ctx = SimpleNamespace(status="ok", features=[], candidate_universe=[])
+    capital_ctx = SimpleNamespace(institutional_attitude="neutral")
+    orch.market_node = _CapturingRunNode(market_ctx)
+    orch.sector_node = _CapturingRunNode(sector_ctx)
+    orch.capital_node = _CapturingRunNode(capital_ctx)
+    holdings = SimpleNamespace(status="ok")
+    day = date(2026, 12, 8)
+
+    result = asyncio.run(
+        orch._run_tech_path(holdings, target_date=day, bar_complete=False)
+    )
+
+    assert result == (market_ctx, sector_ctx, capital_ctx)
+    assert orch.market_node.kwargs == {"as_of": day, "bar_complete": False}
+    assert orch.sector_node.kwargs == {
+        "market_context": market_ctx,
+        "holdings": holdings,
+        "as_of": day,
+        "bar_complete": False,
+    }
+    assert orch.capital_node.kwargs == {
+        "market_context": market_ctx,
+        "sector_context": sector_ctx,
+        "holdings": holdings,
+    }
+
+
+def test_orchestrator_run_forwards_target_date_to_tech_path(monkeypatch):
+    from src.got import orchestrator as orchestrator_module
+    from src.got.orchestrator import GOTOrchestrator
+
+    day = date(2026, 12, 8)
+    captured = {}
+    orch = GOTOrchestrator.__new__(GOTOrchestrator)
+    orch.use_mock = True
+    orch.got_runtime = None
+    for attr in (
+        "market_node", "sector_node", "capital_node", "news_node", "sentiment_node",
+    ):
+        setattr(orch, attr, SimpleNamespace())
+
+    market_ctx, sector_ctx, capital_ctx = SimpleNamespace(), SimpleNamespace(), SimpleNamespace()
+    news_ctx, sentiment_ctx = SimpleNamespace(), SimpleNamespace()
+    unified = SimpleNamespace(unified_signal="neutral")
+
+    async def _tech_path(holdings=None, target_date=None, bar_complete=True):
+        captured["target_date"] = target_date
+        captured["bar_complete"] = bar_complete
+        return market_ctx, sector_ctx, capital_ctx
+
+    async def _data_path(bar_complete=True, as_of=None, holdings_ctx=None):
+        return news_ctx, sentiment_ctx
+
+    class _AggregatorStub:
+        async def run(self, **kwargs):
+            return unified
+
+    orch._run_tech_path = _tech_path
+    orch._run_data_path = _data_path
+    orch.aggregator = _AggregatorStub()
+    monkeypatch.setattr(orchestrator_module, "_is_bar_complete", lambda d, now: False)
+
+    result = asyncio.run(orch.run(check_date=day))
+
+    assert result is unified
+    assert captured == {"target_date": day, "bar_complete": False}
+
+
+def test_node2_run_propagates_business_date_and_bar_complete(monkeypatch):
+    from src.got.node2 import engine as engine_module
+    from src.got.node2.engine import SectorAnalysisNode
+    from src.got.schemas import (
+        MarketContext,
+        KeyLevels,
+        Node2Diagnostics,
+        RegimeMetadata,
+        Signal,
+        StyleSignal,
+        TechGrowthSignal,
+        TimeframeGOTResult,
+        TimeframeSignals,
+    )
+
+    monkeypatch.delenv("GOT_DEFENSIVE_SUPPLY_DATE", raising=False)
+    monkeypatch.delenv("GOT_NODE2_TIER_DATE", raising=False)
+
+    day = date(2026, 12, 12)
+    node = SectorAnalysisNode(use_mock=False)
+    calls = {}
+
+    klines = []
+    for i in range(60):
+        close = 12.0 if i == 59 else 10.0
+        klines.append({
+            "date": f"2026-01-{i + 1:02d}" if i < 31 else f"2026-02-{i - 30:02d}",
+            "open": close - 0.02, "high": close + 0.05, "low": close - 0.05,
+            "close": close, "volume": 1_000_000 + i, "amount": 1_000_000.0,
+            "up_count": 60, "down_count": 40,
+        })
+    sectors_raw = [{
+        "code": "BK0001", "name": "测试板块", "klines": klines,
+        "up_count": 60, "down_count": 40, "today_change": 1.0,
+    }]
+    market_ctx = MarketContext(
+        tech_growth=TechGrowthSignal(
+            trend="bullish", score=0.6,
+            signals=TimeframeSignals(
+                short_term=Signal(trend="bullish", score=0.5),
+                medium_term=Signal(trend="bullish", score=0.5),
+                long_term=Signal(trend="bullish", score=0.5),
+            ),
+            timeframe_got=TimeframeGOTResult(unified_trend="bullish", unified_score=0.6),
+            regime_metadata=RegimeMetadata(
+                adx_value=25.0, regime="trending", volatility_regime="normal",
+            ),
+        ),
+        mid_small_cap=StyleSignal(
+            trend="bullish", score=0.5,
+            signals=TimeframeSignals(
+                short_term=Signal(trend="bullish", score=0.5),
+                medium_term=Signal(trend="bullish", score=0.5),
+                long_term=Signal(trend="bullish", score=0.5),
+            ),
+        ),
+        large_cap=StyleSignal(
+            trend="bullish", score=0.5,
+            signals=TimeframeSignals(
+                short_term=Signal(trend="bullish", score=0.5),
+                medium_term=Signal(trend="bullish", score=0.5),
+                long_term=Signal(trend="bullish", score=0.5),
+            ),
+        ),
+        position_limit=0.6, confidence=0.7, key_levels=KeyLevels(),
+    )
+
+    async def _fetch_ths_hot_sectors():
+        return {}
+
+    async def _fetch_sector_data(quality):
+        return sectors_raw
+
+    async def _fetch_industry(quality):
+        return []
+
+    async def _track_holdings(**kwargs):
+        return [], None
+
+    def _load_all(sectors, as_of=None):
+        calls["load_as_of"] = as_of
+        return {}
+
+    def _ensure_calendar(anchors, trade_date):
+        calls["calendar_date"] = trade_date
+        return [trade_date]
+
+    def _prefetch(sectors, prev_trends):
+        return None
+
+    def _build_theme_families(analyzed, raw):
+        return []
+
+    def _build_diagnostics(*args, **kwargs):
+        return Node2Diagnostics()
+
+    def _save_trends(sectors, lifecycle_override=None, as_of=None, bar_complete=True):
+        calls["save_as_of"] = as_of
+        calls["save_bar_complete"] = bar_complete
+
+    async def _family_embed(boards, run_date, **kwargs):
+        calls["embed_date"] = run_date
+        return {"mode": "off"}
+
+    def _load_supply(run_date, *args, **kwargs):
+        calls["supply_date"] = run_date
+        return None
+
+    original_build = engine_module.build_lifecycle_evidence
+    captured_evidence = []
+
+    def _capture_build(trade_date, bar_complete=True, **kwargs):
+        captured_evidence.append((trade_date, bar_complete))
+        return original_build(trade_date, bar_complete=bar_complete, **kwargs)
+
+    monkeypatch.setattr(node, "_fetch_ths_hot_sectors", _fetch_ths_hot_sectors)
+    monkeypatch.setattr(node, "_fetch_sector_data", _fetch_sector_data)
+    monkeypatch.setattr(node, "_load_all_sector_trends", _load_all)
+    monkeypatch.setattr(node, "_ensure_lifecycle_calendar", _ensure_calendar)
+    monkeypatch.setattr(node, "_prefetch_constituent_stats", _prefetch)
+    monkeypatch.setattr(node, "_build_theme_families", _build_theme_families)
+    monkeypatch.setattr(node, "_detect_family_crowding", lambda analyzed: [])
+    monkeypatch.setattr(node, "_build_candidate_universe", lambda analyzed, bars: [])
+    monkeypatch.setattr(node, "_fetch_and_score_industry_boards", _fetch_industry)
+    monkeypatch.setattr(node, "_track_holdings_sectors", _track_holdings)
+    monkeypatch.setattr(node, "_build_diagnostics", _build_diagnostics)
+    monkeypatch.setattr(node, "_save_sector_trends", _save_trends)
+    monkeypatch.setattr(
+        "src.got.node2.defensive_supply.load_supply_snapshot", _load_supply,
+    )
+    monkeypatch.setattr(
+        engine_module.family_embed, "resolve_family_overrides", _family_embed,
+    )
+    monkeypatch.setattr(
+        engine_module, "build_lifecycle_evidence", _capture_build,
+    )
+
+    result = asyncio.run(
+        node.run(market_ctx, as_of=day, bar_complete=False)
+    )
+
+    assert result.features
+    assert calls["load_as_of"] == day
+    assert calls["calendar_date"] == day
+    assert calls["supply_date"] == day
+    assert calls["embed_date"] == day
+    assert calls["save_as_of"] == day
+    assert calls["save_bar_complete"] is False
+    assert len(captured_evidence) == 2
+    assert all(item == (day, False) for item in captured_evidence)

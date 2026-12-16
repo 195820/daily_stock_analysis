@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import date
+from datetime import date, datetime
 
 import pytest
 
@@ -19,9 +19,12 @@ from src.got.news_attribution import (
     build_board_context,
     build_review_prompt,
     filter_price_evidence,
+    load_raw_news,
     make_attribution_shards,
     merge_attributions,
+    previous_trading_day,
     review_board_attributions,
+    rolling_window_bounds_utc,
     run_attribution,
 )
 from src.got.news_retrieval import NewsCluster, index_news_clusters
@@ -337,6 +340,118 @@ def test_attribution_prompt_numbers_titles_within_cluster():
     prompt = build_attribution_prompt([cluster], _boards(), shard_no=1, shard_total=1)
     assert "[c1] 1) 标题A | 2) 标题B" in prompt
     assert "不是分片行号" in prompt
+
+
+@pytest.fixture()
+def isolated_news_db(tmp_path):
+    from src.storage import DatabaseManager
+
+    DatabaseManager.reset_instance()
+    db = DatabaseManager(db_url=f"sqlite:///{tmp_path / 'news_attr.db'}")
+    try:
+        yield db
+    finally:
+        DatabaseManager.reset_instance()
+
+
+def _insert_raw_news(session, title, created_at, fetched_date, source="cls"):
+    from src.storage import Node4RawNewsRecord
+
+    session.add(Node4RawNewsRecord(
+        title_normalized=title,
+        title_original=title,
+        source=source,
+        fetched_date=fetched_date,
+        first_seen_date=fetched_date,
+        last_seen_date=fetched_date,
+        created_at=created_at,
+    ))
+
+
+def test_load_raw_news_rolling_window_cross_midnight(isolated_news_db):
+    """T-1 15:00–23:59 进入次日；T-1 早盘与 as_of 13:30 后不泄漏。"""
+    from src.storage import Node4RawNewsRecord
+
+    as_of = date(2026, 12, 15)  # Tuesday；前一交易日 Monday 2026-12-14
+    t_prev = date(2026, 12, 14)
+    rows = [
+        ("T-1 14:59", datetime(2026, 12, 14, 6, 59), t_prev),      # 14:59 Shanghai → excluded
+        ("T-1 15:00", datetime(2026, 12, 14, 7, 0), t_prev),       # 15:00 Shanghai → included
+        ("T-1 18:00", datetime(2026, 12, 14, 10, 0), t_prev),      # 18:00 Shanghai → included
+        ("T-1 23:59", datetime(2026, 12, 14, 15, 59), t_prev),     # 23:59 Shanghai → included
+        ("as_of 09:00", datetime(2026, 12, 15, 1, 0), as_of),      # 09:00 Shanghai → included
+        ("as_of 14:00", datetime(2026, 12, 15, 6, 0), as_of),      # 14:00 Shanghai → excluded
+    ]
+    with isolated_news_db.get_session() as session:
+        for title, created_at, fetched_date in rows:
+            _insert_raw_news(session, title, created_at, fetched_date)
+        _insert_raw_news(session, "legacy as_of null", datetime(2026, 12, 15, 0, 0), as_of)
+        _insert_raw_news(session, "legacy prev null", datetime(2026, 12, 14, 0, 0), t_prev)
+        session.flush()
+        session.query(Node4RawNewsRecord).filter(
+            Node4RawNewsRecord.title_original.in_(["legacy as_of null", "legacy prev null"])
+        ).update({Node4RawNewsRecord.created_at: None}, synchronize_session=False)
+        session.commit()
+
+    result = load_raw_news(as_of)
+    titles = {item["title"] for item in result}
+    assert titles == {
+        "T-1 15:00", "T-1 18:00", "T-1 23:59", "as_of 09:00", "legacy as_of null",
+    }
+    assert "T-1 14:59" not in titles
+    assert "as_of 14:00" not in titles
+    assert "legacy prev null" not in titles
+
+    # created_at DESC, id DESC；NULL created_at 的 legacy 行兜底但排后
+    assert [item["title"] for item in result[:4]] == [
+        "as_of 09:00", "T-1 23:59", "T-1 18:00", "T-1 15:00",
+    ]
+    assert result[0]["source"] == "cls"
+    assert result[0]["fetched_date"] == "2026-12-15"
+
+    limited = load_raw_news(as_of, limit=2)
+    assert [item["title"] for item in limited] == ["as_of 09:00", "T-1 23:59"]
+
+
+def test_rolling_window_bounds_utc_naive_and_weekend_fallback():
+    trading_day = lambda d: d.weekday() < 5
+    start, end = rolling_window_bounds_utc(date(2026, 12, 15), is_trading_day=trading_day)
+    assert start == datetime(2026, 12, 14, 7, 0)       # T-1 15:00 Shanghai = 07:00 UTC
+    assert end == datetime(2026, 12, 15, 5, 30)        # as_of 13:30 Shanghai = 05:30 UTC
+    assert start.tzinfo is None and end.tzinfo is None
+
+    # Monday 2026-12-14 → previous trading day Friday 2026-12-11
+    assert previous_trading_day(date(2026, 12, 14), is_trading_day=trading_day) == date(2026, 12, 11)
+    monday_start, monday_end = rolling_window_bounds_utc(
+        date(2026, 12, 14), is_trading_day=trading_day,
+    )
+    assert monday_start == datetime(2026, 12, 11, 7, 0)
+    assert monday_end == datetime(2026, 12, 14, 5, 30)
+
+    # 日历异常 fail-open 到 as_of - 1 个自然日
+    def _calendar_down(_day):
+        raise RuntimeError("calendar unavailable")
+
+    assert previous_trading_day(date(2026, 12, 14), is_trading_day=_calendar_down) == date(2026, 12, 13)
+
+
+def test_load_raw_news_monday_uses_previous_friday_window(isolated_news_db):
+    as_of = date(2026, 12, 14)  # Monday
+    friday = date(2026, 12, 11)
+    thursday = date(2026, 12, 10)
+    with isolated_news_db.get_session() as session:
+        _insert_raw_news(session, "Thursday 15:00", datetime(2026, 12, 10, 7, 0), thursday)
+        _insert_raw_news(session, "Friday 15:00", datetime(2026, 12, 11, 7, 0), friday)
+        _insert_raw_news(session, "Sunday 15:00", datetime(2026, 12, 13, 7, 0), date(2026, 12, 13))
+        _insert_raw_news(session, "Monday 09:00", datetime(2026, 12, 14, 1, 0), as_of)
+        session.commit()
+
+    result = load_raw_news(as_of, is_trading_day=lambda d: d.weekday() < 5)
+    # Friday 15:00 Shanghai → Monday 13:30 Shanghai：周末盘后新闻也在窗口内
+    assert [item["title"] for item in result] == [
+        "Monday 09:00", "Sunday 15:00", "Friday 15:00",
+    ]
+    assert "Thursday 15:00" not in {item["title"] for item in result}
 
 
 def test_attribute_shard_accepts_second_title_index():

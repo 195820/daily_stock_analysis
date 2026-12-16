@@ -17,22 +17,27 @@ import asyncio
 import json
 import logging
 import os
-from datetime import date
+from collections.abc import Mapping
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-
-import pandas as pd
 
 from src.got.node7.adapter import Phase2InputAdapter
 from src.got.node7.allocator import allocate
 from src.got.node7.holdings_review import (
     apply_thesis_states,
+    close_orphan_theses,
     load_open_theses,
     resolve_holding_name,
     review_holdings,
     review_holdings_llm_shadow,
 )
-from src.got.node7.risk import build_risk_plan, compute_buy_budget, merge_positions
+from src.got.node7.risk import (
+    apply_overweight_trim,
+    build_risk_plan,
+    compute_buy_budget,
+    merge_positions,
+)
 from src.got.node7.selector import select_candidates
 from src.got.schemas import (
     CapitalContext,
@@ -51,6 +56,258 @@ logger = logging.getLogger(__name__)
 # 有持仓但权益异常仍走 fail-open 告警，绝不用默认资金覆盖真实持仓。
 DEFAULT_ACCOUNT_CASH = 100_000.0
 DEFAULT_CASH_NOTE = "账户无持仓且资金<=0，使用默认资金 10 万元"
+
+# Node 3 弱势资金相位：silent / fading 才计入连续弱势天数。
+_WEAK_CAPITAL_PHASES = frozenset({"silent", "fading"})
+_PHASE_PATH_TAIL = 5
+# 硬止损清仓后的再入场冷却：最近 5 个交易日（含触发日）内不得重新买入。
+COOLDOWN_TRADING_DAYS = 5
+_COOLDOWN_LOOKBACK_DAYS = 14
+
+
+def _vf_field(obj: Any, key: str, default: Any = None) -> Any:
+    """兼容 Pydantic/dataclass/dict 的只读字段访问。"""
+    if obj is None:
+        return default
+    if isinstance(obj, Mapping):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def _phase_path_phase(entry: Any) -> str:
+    """从相位路径条目（dict/str/对象）提取归一化 phase。"""
+    if entry is None:
+        return ""
+    if isinstance(entry, str):
+        return entry.strip().lower()
+    raw = _vf_field(entry, "phase", None)
+    if raw is None:
+        raw = _vf_field(entry, "capital_phase", None)
+    return str(raw or "").strip().lower()
+
+
+def _count_trailing_weak_phases(path: Any) -> int:
+    """统计 phase_path 末尾（最近至多 5 条）连续 weak 相位数。"""
+    if not isinstance(path, (list, tuple)) or not path:
+        return 0
+    count = 0
+    for entry in reversed(list(path)[-_PHASE_PATH_TAIL:]):
+        if _phase_path_phase(entry) in _WEAK_CAPITAL_PHASES:
+            count += 1
+        else:
+            break
+    return count
+
+
+def build_sector_weak_days(capital_context: Any) -> Dict[str, int]:
+    """从 Node 3 ``board_capital_state`` 提取板块连续弱势天数映射。
+
+    - 非 silent/fading 相位记为 0；
+    - silent/fading：优先统计 ``phase_path`` 末尾连续 weak 条数，缺路径时用
+      ``phase_dwell_days``（下限 1）；
+    - 同时按 board_code 与 board_name 建索引，键冲突取 max；缺失/异常返回 {}。
+    """
+    if capital_context is None:
+        return {}
+    states = _vf_field(capital_context, "board_capital_state", None)
+    if not states or not hasattr(states, "items"):
+        return {}
+
+    weak_days: Dict[str, int] = {}
+    for key, state in states.items():
+        if state is None:
+            continue
+        phase = str(_vf_field(state, "capital_phase", "silent") or "").strip().lower()
+        if phase not in _WEAK_CAPITAL_PHASES:
+            weak = 0
+        else:
+            path = _vf_field(state, "phase_path", None)
+            if isinstance(path, (list, tuple)) and len(path) > 0:
+                weak = _count_trailing_weak_phases(path)
+            else:
+                try:
+                    dwell = int(float(_vf_field(state, "phase_dwell_days", 0) or 0))
+                except (TypeError, ValueError):
+                    dwell = 0
+                weak = max(1, dwell)
+
+        board_code = _vf_field(state, "board_code", None) or key
+        board_name = _vf_field(state, "board_name", "")
+        for raw_key in (board_code, board_name):
+            if raw_key is None:
+                continue
+            alias = str(raw_key).strip()
+            if not alias:
+                continue
+            prev = weak_days.get(alias)
+            weak_days[alias] = weak if prev is None else max(prev, weak)
+    return weak_days
+
+
+def build_catalyst_stale(theses: Any, news_context: Any) -> Dict[str, bool]:
+    """标记 thesis 绑定的催化剂事件已不在当日日历中的持仓。
+
+    仅有「日历对象存在且 events 字段可读」时才判定过期；缺日历/缺 events
+    一律返回 {}，避免把未知状态误判为 stale。
+    """
+    if theses is None or news_context is None:
+        return {}
+    calendar = _vf_field(news_context, "catalyst_calendar", None)
+    if calendar is None:
+        return {}
+    events = _vf_field(calendar, "events", None)
+    if events is None:
+        return {}
+    if isinstance(events, Mapping):
+        event_list = list(events.values())
+    elif isinstance(events, (list, tuple, set)):
+        event_list = list(events)
+    else:
+        return {}
+
+    active_ids: set[str] = set()
+    for event in event_list:
+        raw_id = _vf_field(event, "event_id", None)
+        if raw_id is None:
+            continue
+        event_id = str(raw_id).strip()
+        if event_id:
+            active_ids.add(event_id)
+
+    if isinstance(theses, Mapping):
+        thesis_items = list(theses.items())
+    else:
+        thesis_items = []
+        for thesis in theses:
+            symbol = _vf_field(thesis, "symbol", None)
+            if symbol:
+                thesis_items.append((symbol, thesis))
+
+    stale: Dict[str, bool] = {}
+    for key, thesis in thesis_items:
+        raw_event_id = _vf_field(thesis, "catalyst_event_id", "")
+        event_id = str(raw_event_id or "").strip()
+        if not event_id or event_id in active_ids:
+            continue
+        symbol = str(key or _vf_field(thesis, "symbol", "") or "").strip()
+        if symbol:
+            stale[symbol] = True
+    return stale
+
+
+def _is_cn_trading_day(day: date) -> bool:
+    """A 股交易日判断：周末硬跳过；真实日历异常/不可用 fail-open 为交易日。"""
+    if day.weekday() >= 5:
+        return False
+    try:
+        from src.core.trading_calendar import is_market_open
+
+        return bool(is_market_open("cn", day))
+    except Exception:  # noqa: BLE001 — 日历不可用 fail-open
+        return True
+
+
+def cooldown_cutoff(as_of: date, trading_days: int = COOLDOWN_TRADING_DAYS) -> date:
+    """返回 as_of 往前 ``trading_days`` 个交易日的下界（含边界）。"""
+    days = max(0, int(trading_days or 0))
+    if days == 0:
+        return as_of
+    current = as_of
+    counted = 0
+    walked = 0
+    while counted < days and walked < 60:
+        current -= timedelta(days=1)
+        walked += 1
+        if _is_cn_trading_day(current):
+            counted += 1
+    if counted < days:
+        return as_of - timedelta(days=days * 2)
+    return current
+
+
+def _decision_is_stop_loss(decision: Any) -> bool:
+    if decision is None:
+        return False
+    if isinstance(decision, Mapping):
+        reason_code = decision.get("reason_code")
+    else:
+        reason_code = getattr(decision, "reason_code", None)
+    return str(reason_code or "").strip() == "stop_loss"
+
+
+def _load_recent_hard_stop_symbols(as_of: date) -> set[str]:
+    """查询近 COOLDOWN_TRADING_DAYS 个交易日内有效清仓计划的 symbol。
+
+    仅取 lane=holding_exit 或 execution_mode=immediate，且状态为
+    pending/executed/partial（排除 cancelled/expired）。查询失败向上抛，
+    由调用方 fail-open。
+    """
+    cutoff = cooldown_cutoff(as_of)
+    query_start = as_of - timedelta(days=_COOLDOWN_LOOKBACK_DAYS)
+    from sqlalchemy import or_
+
+    from src.storage import DatabaseManager, TradePlanRecord
+
+    session = DatabaseManager().get_session()
+    try:
+        rows = (
+            session.query(TradePlanRecord)
+            .filter(
+                TradePlanRecord.plan_date >= query_start,
+                TradePlanRecord.plan_date <= as_of,
+                or_(
+                    TradePlanRecord.lane == "holding_exit",
+                    TradePlanRecord.execution_mode == "immediate",
+                ),
+                TradePlanRecord.execution_status.in_(
+                    ("pending", "executed", "partial")
+                ),
+            )
+            .all()
+        )
+        symbols: set[str] = set()
+        for row in rows:
+            plan_date = getattr(row, "plan_date", None)
+            if plan_date is None:
+                continue
+            if isinstance(plan_date, datetime):
+                plan_date = plan_date.date()
+            if not isinstance(plan_date, date):
+                date_getter = getattr(plan_date, "date", None)
+                if callable(date_getter):
+                    try:
+                        plan_date = date_getter()
+                    except Exception:
+                        continue
+                else:
+                    continue
+            if plan_date < cutoff or plan_date > as_of:
+                continue
+            symbol = str(getattr(row, "symbol", "") or "").strip()
+            if symbol:
+                symbols.add(symbol)
+        return symbols
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass
+
+
+def build_cooldown_symbols(decisions: Any, as_of: date) -> set[str]:
+    """当日硬止损 + 近 5 交易日 DB 清仓计划 symbol；DB 异常 fail-open。"""
+    cooldown: set[str] = set()
+    for decision in decisions or []:
+        if not _decision_is_stop_loss(decision):
+            continue
+        symbol = str(_vf_field(decision, "symbol", "") or "").strip()
+        if symbol:
+            cooldown.add(symbol)
+    try:
+        cooldown.update(_load_recent_hard_stop_symbols(as_of))
+    except Exception as exc:  # noqa: BLE001 — DB 不可用只保留当日止损，不阻断
+        logger.warning("[Phase 2] 近期清仓冷却查询失败（仅使用当日止损）: %s", exc)
+    return cooldown
 
 
 class PortfolioDecisionNode:
@@ -181,58 +438,109 @@ class PortfolioDecisionNode:
         _as_of = as_of or date.today()
         self._as_of = _as_of
         self._trade_plan_log = []
-        _prev_date = None
 
-        # ── C2b reconcile 接线：昨日 pending 计划回填执行状态（行为逐字节不变）──
+        # 权威持仓快照：reconcile / 孤儿 thesis 清理 / 持仓处置共用同一份
+        portfolio = self._get_portfolio_snapshot()
+        _holdings_dict = {
+            p.get("symbol"): p.get("quantity", 0)
+            for p in merge_positions(portfolio)
+            if p.get("symbol")
+        }
+
+        # ── C2b reconcile 接线：pending 计划（plan_date <= as_of）回填执行状态 ──
         try:
             from src.got.decision_plan import reconcile, reconcile_log_lines
-            import exchange_calendars as xcals
-            _cal = xcals.get_calendar("XSHG")
-            _session = _cal.date_to_session(pd.Timestamp(_as_of), direction="previous")
-            _prev_date = _cal.previous_session(_session).date()
-            _holdings_snapshot = self._get_portfolio_snapshot()
-            _holdings_dict = {}
-            for _acct in (_holdings_snapshot.get("accounts") or []):
-                for _pos in (_acct.get("positions") or []):
-                    _sym = _pos.get("symbol")
-                    if _sym:
-                        _holdings_dict[_sym] = _pos.get("quantity", 0)
-            _reconciled = reconcile(_prev_date, _holdings_dict)
-            self._trade_plan_log = reconcile_log_lines(_prev_date, _reconciled or [])
+            _reconciled = reconcile(_as_of, _holdings_dict)
+            self._trade_plan_log = reconcile_log_lines(_as_of, _reconciled or [])
         except Exception as _recon_exc:
             logger.warning("[Phase 2] C2b reconcile 失败（不阻断）: %s", _recon_exc)
             try:
                 from src.got.decision_plan import reconcile_log_lines
                 self._trade_plan_log = reconcile_log_lines(
-                    _prev_date or _as_of, [], error=str(_recon_exc)
+                    _as_of, [], error=str(_recon_exc)
                 )
             except Exception:  # 日志行生成也失败：放弃留痕，绝不阻断主流程
                 self._trade_plan_log = []
 
-        portfolio = self._get_portfolio_snapshot()
+        # 孤儿 thesis 清理：快照可靠时关闭已不在持仓（或数量<=0）的 open thesis；
+        # snapshot_error 回退快照不可信，跳过避免误关。失败只进 warnings 不阻断。
+        _orphan_warnings: List[str] = []
+        if portfolio.get("default_cash_reason") != "snapshot_error":
+            try:
+                _active_symbols: set[str] = set()
+                for _pos in merge_positions(portfolio):
+                    _sym = _pos.get("symbol")
+                    if not _sym:
+                        continue
+                    try:
+                        _qty = float(_pos.get("quantity") or 0)
+                    except (TypeError, ValueError):
+                        _qty = 0.0
+                    if _qty > 0:
+                        _active_symbols.add(_sym)
+                _orphan_result = close_orphan_theses(_active_symbols, _as_of) or {}
+                _orphan_errors = list(_orphan_result.get("errors") or [])
+                if _orphan_errors:
+                    _orphan_warnings.append(
+                        f"⚠️ 孤儿持仓论点清理失败：{len(_orphan_errors)} 条"
+                        f"（{_orphan_errors[0]}）"
+                    )
+                    logger.warning("[Phase 2] 孤儿持仓论点清理失败：%s", _orphan_errors)
+            except Exception as _orphan_exc:  # noqa: BLE001 — 清理失败绝不阻断
+                _orphan_warnings.append(f"⚠️ 孤儿持仓论点清理异常：{_orphan_exc}")
+                logger.warning("[Phase 2] 孤儿持仓论点清理异常（已忽略）: %s", _orphan_exc)
 
         # Step 1: 隔离输入 + 风险约束
         inputs = Phase2InputAdapter.from_contexts(unified_context, sector_context, _as_of)
-        risk = build_risk_plan(unified_context, portfolio)
+        risk = build_risk_plan(unified_context, portfolio, as_of=_as_of)
 
         # Step 2: 确定性持仓处置（含四态 thesis 锚）
         theses = load_open_theses(
             {p.get("symbol") for p in merge_positions(portfolio)}
         )
+        try:
+            sector_weak_days = build_sector_weak_days(capital_context)
+        except Exception as _weak_exc:  # noqa: BLE001 — 新供数失败不阻断
+            logger.warning(
+                "[Phase 2] 板块连续弱势天数提取失败（已忽略）: %s", _weak_exc
+            )
+            sector_weak_days = {}
+        try:
+            catalyst_stale = build_catalyst_stale(theses, news_context)
+        except Exception as _stale_exc:  # noqa: BLE001 — 新供数失败不阻断
+            logger.warning(
+                "[Phase 2] 催化剂过期标记提取失败（已忽略）: %s", _stale_exc
+            )
+            catalyst_stale = {}
+
         decisions = review_holdings(
             portfolio,
             inputs.watch_alerts,
             risk.stop_loss_threshold,
             theses,
             name_resolver=self._resolve_holding_name,
+            as_of=_as_of,
+            sector_weak_days=sector_weak_days,
+            catalyst_stale=catalyst_stale,
         )
+        try:
+            _trimmed = apply_overweight_trim(decisions, risk)
+            if _trimmed is not None:
+                decisions = _trimmed
+        except Exception as _trim_exc:  # noqa: BLE001 — 超配渐减失败不阻断
+            logger.warning(
+                "[Phase 2] 超配渐减应用失败（保留原处置，已忽略）: %s", _trim_exc
+            )
 
         # Step 3: 预算 + 板块容量中军粗选
         buy_budget = compute_buy_budget(risk)
         held = {
             p.get("symbol") for p in merge_positions(portfolio) if p.get("symbol")
         }
-        candidates = select_candidates(inputs, held, buy_budget)
+        cooldown_symbols = build_cooldown_symbols(decisions, _as_of)
+        candidates = select_candidates(
+            inputs, held, buy_budget, cooldown_symbols=cooldown_symbols
+        )
 
         # Step 4: 等权配仓
         board_meta = {b.board_code: b for b in inputs.actionable_boards}
@@ -295,6 +603,7 @@ class PortfolioDecisionNode:
             shadow = None
 
         warnings = list(result.warnings)
+        warnings.extend(_orphan_warnings)
         if thesis_errors:
             warnings.append(
                 f"⚠️ 持仓论点四态写入失败：{len(thesis_errors)} 条（{thesis_errors[0]}）"

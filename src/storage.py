@@ -1449,6 +1449,11 @@ class TradePlanRecord(Base):
     valid_until = Column(Date, nullable=True)
     tranches = Column(Text, nullable=True)                     # JSON 序列化
     execution_status = Column(String(20), default='pending', index=True)  # pending / partial / executed / expired / cancelled
+    # immediate（holding_exit 立即清仓）/ conditional（其余条件计划）；
+    # NULL = 存量旧行，按 lane/action 推断（见 decision_plan._resolve_execution_mode）。
+    execution_mode = Column(String(16), nullable=True)
+    fill_price = Column(Float, nullable=True)                  # 保留：实际成交价
+    executed_at = Column(DateTime, nullable=True)              # 保留：实际成交时间
     source_composite = Column(Float, nullable=True)
     blocked_reason = Column(String(255), default='')
     created_at = Column(DateTime, default=utc_naive_now)
@@ -1877,6 +1882,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             self._migrate_node4_run_based_columns()
             self._migrate_thesis_lifecycle_state()
             self._migrate_theme_ledger()
+            self._migrate_trade_plan_timing_columns()
             self._ensure_schema_migration_record()
 
             self._initialized = True
@@ -2262,6 +2268,51 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     )
         except Exception as exc:
             logger.warning("[storage] 框废除迁移失败，降级运行: %s", exc)
+
+    def _migrate_trade_plan_timing_columns(self) -> None:
+        """幂等轻量迁移：为 trade_plans 补齐执行时序列。
+
+        SQLAlchemy create_all 只建新表、不补旧表列。老库缺 execution_mode /
+        fill_price / executed_at 会导致对账/装配路径读取新列时抛 OperationalError。
+        模式同 _migrate_node4_run_based_columns：PRAGMA table_info → ALTER TABLE。
+        新增列全部 nullable，不做破坏性修改；已存在的列跳过。
+        """
+        if not self._is_sqlite_engine:
+            return
+        new_columns = {
+            "execution_mode": "VARCHAR(16)",
+            "fill_price": "FLOAT",
+            "executed_at": "DATETIME",
+        }
+        try:
+            with self._SessionLocal() as session:
+                table_exists = session.execute(
+                    text(
+                        "SELECT name FROM sqlite_master "
+                        "WHERE type='table' AND name='trade_plans'"
+                    )
+                ).scalar()
+                if not table_exists:
+                    return
+                existing = {
+                    row[1]
+                    for row in session.execute(
+                        text("PRAGMA table_info(trade_plans)")
+                    ).fetchall()
+                }
+                for col, col_type in new_columns.items():
+                    if col not in existing:
+                        session.execute(
+                            text(
+                                f"ALTER TABLE trade_plans ADD COLUMN {col} {col_type}"
+                            )
+                        )
+                        logger.info(
+                            "[storage] 迁移 trade_plans: 新增列 %s", col
+                        )
+                session.commit()
+        except Exception as exc:
+            logger.warning("[storage] trade_plans 时序列迁移失败，降级运行: %s", exc)
 
     def _migrate_node4_run_based_columns(self) -> None:
         """幂等轻量迁移：为 node4 表补齐 A-P0-7 双写对比列。

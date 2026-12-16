@@ -20,6 +20,7 @@ import pytest
 
 from src.got.node2.defensive_supply import (
     DefensiveSupply,
+    _detect_panel_trading_gaps,
     _fill_float_shares_from_xdxr,
     build_defensive_supply,
     build_macro_context_readonly,
@@ -770,3 +771,173 @@ def test_supply_meta_board_position_and_vol_surge_basis() -> None:
     )
     assert explicit.meta["board_position_source"] == "caller"
     assert "位置:MA60高位(P90)" in explicit.sectors["880001"]["semantic_card"]
+
+
+def test_sector_rows_expose_structured_ma60_fields(supply) -> None:
+    for code in ("880001", "880002", "880003"):
+        row = supply.sectors[code]
+        assert "ma60_position" in row
+        assert "ma60_bias" in row
+        assert "ma60_bias_pct" in row
+    row = supply.sectors["880001"]
+    assert isinstance(row["ma60_position"], str)
+    assert row["ma60_position"] != "NA"
+    assert 0.0 <= row["ma60_bias_pct"] <= 1.0
+    assert math.isfinite(row["ma60_bias"])
+    assert f"位置:MA60{row['ma60_position']}" in row["semantic_card"]
+    assert supply.meta["ma60_position_resolved"] == 3
+    assert supply.meta["ma60_position_coverage"] == pytest.approx(1.0)
+
+
+def test_sector_rows_caller_position_mapping_scalar_and_missing() -> None:
+    built = build_supply_for_date(
+        _make_panel(),
+        BOARD_MEMBERS,
+        AS_OF,
+        history_days=60,
+        board_position={
+            "880001": {"ma60_bias": 0.042, "ma60_bias_pct": 0.9},
+            "乙板块": 0.52,
+        },
+    )
+    first = built.sectors["880001"]
+    assert first["ma60_position"] == "高位(P90)"
+    assert first["ma60_bias"] == pytest.approx(0.042)
+    assert first["ma60_bias_pct"] == pytest.approx(0.9)
+    assert "位置:MA60高位(P90)" in first["semantic_card"]
+
+    second = built.sectors["880002"]
+    assert second["ma60_position"] == "中位(P52)"
+    assert second["ma60_bias"] is None
+    assert second["ma60_bias_pct"] == pytest.approx(0.52)
+    assert "位置:MA60中位(P52)" in second["semantic_card"]
+
+    third = built.sectors["880003"]
+    assert third["ma60_position"] is None
+    assert third["ma60_bias"] is None
+    assert third["ma60_bias_pct"] is None
+    assert "位置:MA60NA" in third["semantic_card"]
+
+    assert built.meta["board_position_source"] == "caller"
+    assert built.meta["ma60_position_resolved"] == 2
+    assert built.meta["ma60_position_coverage"] == pytest.approx(2.0 / 3.0)
+
+    empty = build_supply_for_date(_make_panel(), {}, AS_OF, history_days=60)
+    assert empty.meta["ma60_position_resolved"] == 0
+    assert empty.meta["ma60_position_coverage"] == 0.0
+
+
+def test_sector_rows_position_variants_and_nonfinite_values() -> None:
+    stocks = {
+        code: {
+            "amount": 100.0e6,
+            "close": 10.0,
+            "float_mv": 1.0e9,
+            "is_healthy_tradeable": True,
+            "pct_abn_turn": 0.5,
+            "pct_neg_surge": 0.5,
+        }
+        for code in ("000001", "000002", "000003", "000004", "000005", "000006")
+    }
+    table = build_sector_supply_table(
+        stocks,
+        BOARD_MEMBERS,
+        as_of=AS_OF,
+        board_position={
+            "880001": {
+                "ma60_position": "高位",
+                "ma60_bias": float("inf"),
+                "ma60_bias_pct": float("nan"),
+            },
+            "880002": {"ma60_bias": -0.03},
+            "880003": 52,
+        },
+    )
+    first = table["880001"]
+    assert first["ma60_position"] == "高位"
+    assert first["ma60_bias"] is None
+    assert first["ma60_bias_pct"] is None
+    assert "位置:MA60高位" in first["semantic_card"]
+
+    second = table["880002"]
+    assert second["ma60_position"] == "-3.0%"
+    assert second["ma60_bias"] == pytest.approx(-0.03)
+    assert second["ma60_bias_pct"] is None
+    assert "位置:MA60-3.0%" in second["semantic_card"]
+
+    third = table["880003"]
+    assert third["ma60_position"] == "中位(P52)"
+    assert third["ma60_bias"] is None
+    assert third["ma60_bias_pct"] == pytest.approx(0.52)
+    assert "位置:MA60中位(P52)" in third["semantic_card"]
+
+    nonfinite = build_sector_supply_table(
+        stocks,
+        {"880001": BOARD_MEMBERS["880001"]},
+        as_of=AS_OF,
+        board_position={"880001": float("nan")},
+    )["880001"]
+    assert nonfinite["ma60_position"] is None
+    assert nonfinite["ma60_bias"] is None
+    assert nonfinite["ma60_bias_pct"] is None
+    assert "位置:MA60NA" in nonfinite["semantic_card"]
+
+
+def test_detect_panel_trading_gaps_weekday_and_weekend_guard() -> None:
+    panel = pd.DataFrame(
+        {"trade_date": ["2026-08-24", "2026-08-25", "2026-08-27", "2026-08-28"]}
+    )
+    assert _detect_panel_trading_gaps(panel, is_trading_day=lambda day: True) == [
+        "2026-08-26"
+    ]
+    # 周末（8/29 周六、8/30 周日）即使谓词返回 True 也绝不标记为缺失
+    spanning = pd.DataFrame(
+        {"trade_date": ["2026-08-24", "2026-08-27", "2026-08-31"]}
+    )
+    assert _detect_panel_trading_gaps(spanning, is_trading_day=lambda day: True) == [
+        "2026-08-25",
+        "2026-08-26",
+        "2026-08-28",
+    ]
+    holiday = pd.Timestamp("2026-08-26").date()
+    assert (
+        _detect_panel_trading_gaps(panel, is_trading_day=lambda day: day != holiday)
+        == []
+    )
+
+
+def test_detect_panel_trading_gaps_calendar_error_fail_open(monkeypatch) -> None:
+    import src.core.trading_calendar as trading_calendar
+
+    panel = pd.DataFrame(
+        {"trade_date": ["2026-08-24", "2026-08-27", "2026-09-01"]}
+    )
+
+    def _raise(*_args, **_kwargs):
+        raise RuntimeError("calendar unavailable")
+
+    monkeypatch.setattr(trading_calendar, "is_market_open", _raise)
+    assert _detect_panel_trading_gaps(panel) == [
+        "2026-08-25",
+        "2026-08-26",
+        "2026-08-28",
+        "2026-08-31",
+    ]
+
+
+def test_build_supply_meta_reports_panel_trading_gaps(caplog) -> None:
+    panel = _make_panel()
+    clean = build_supply_for_date(panel, BOARD_MEMBERS, AS_OF, history_days=60)
+    assert clean.meta["panel_gap_detected"] is False
+    assert clean.meta["panel_missing_trading_day_count"] == 0
+    assert clean.meta["panel_missing_trading_days"] == []
+
+    gap_date = "2026-08-26"  # 周三（非节假日），位于 DATES 区间内
+    assert gap_date in DATES
+    holed = panel.loc[panel["trade_date"] != gap_date].reset_index(drop=True)
+    with caplog.at_level("WARNING", logger="src.got.node2.defensive_supply"):
+        built = build_supply_for_date(holed, BOARD_MEMBERS, AS_OF, history_days=60)
+    assert built.meta["panel_gap_detected"] is True
+    assert built.meta["panel_missing_trading_day_count"] == 1
+    assert built.meta["panel_missing_trading_days"] == [gap_date]
+    assert any(gap_date in record.getMessage() for record in caplog.records)

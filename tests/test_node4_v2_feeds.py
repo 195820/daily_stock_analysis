@@ -7,7 +7,8 @@
 - 公告流状态机：ok / empty / disabled / failed（异常 fail-open）；
 - 期货解析：``data.futures_list`` 规整、坏 payload 返回空；
 - 周累计涨跌：复合乘法、≤5 日窗口、空历史 None；
-- 商品事件：阈值触发、板块关键词映射、历史落盘/裁剪、异常 fail-open。
+- 商品窗口：1d/3d/5d 连续交易日复合、缺口返回 None、周末跳过；
+- 商品事件：阈值触发、板块关键词映射、覆盖度门禁 degraded、历史落盘/裁剪、异常 fail-open。
 零网络：``fetch_*`` 全部 monkeypatch。
 """
 
@@ -26,7 +27,9 @@ from src.got.node4.announcements import (
 )
 from src.got.node4.commodity import (
     build_commodity_events,
+    compute_commodity_windows,
     compute_weekly_change,
+    compute_window_change,
     parse_futures_payload,
 )
 from src.got.node4.lexicon import COMMODITY_BOARD_KEYWORDS
@@ -236,6 +239,64 @@ def test_compute_weekly_change_missing_code_is_none():
     assert compute_weekly_change({"2026-12-08": {"RB0": 1.0}}, "SC0") is None
 
 
+def _weekday_open(day):
+    return day.weekday() < 5
+
+
+def test_compute_window_change_exact_1d_3d_5d():
+    history = {
+        "2026-12-01": {"SC0": 1.0},   # 周二
+        "2026-12-02": {"SC0": 2.0},   # 周三
+        "2026-12-03": {"SC0": -1.0},  # 周四
+        "2026-12-04": {"SC0": 4.0},   # 周五
+        "2026-12-07": {"SC0": 3.0},   # 周一
+        "2026-12-08": {"SC0": 5.0},   # 周二
+    }
+    assert compute_window_change(history, "SC0", 1, "2026-12-08", is_trading_day=_weekday_open) == pytest.approx(5.0)
+    expected_3d = ((1.04 * 1.03 * 1.05) - 1) * 100
+    assert compute_window_change(history, "SC0", 3, "2026-12-08", is_trading_day=_weekday_open) == pytest.approx(expected_3d, abs=1e-4)
+    expected_5d = ((1.02 * 0.99 * 1.04 * 1.03 * 1.05) - 1) * 100
+    assert compute_window_change(history, "SC0", 5, "2026-12-08", is_trading_day=_weekday_open) == pytest.approx(expected_5d, abs=1e-4)
+    windows = compute_commodity_windows(history, "SC0", "2026-12-08", is_trading_day=_weekday_open)
+    assert windows["1d"] == pytest.approx(5.0)
+    assert windows["3d"] == pytest.approx(expected_3d, abs=1e-4)
+    assert windows["5d"] == pytest.approx(expected_5d, abs=1e-4)
+    assert windows["continuous_days"] == 5
+
+
+def test_compute_commodity_windows_sparse_gap_returns_none():
+    history = {
+        "2026-12-01": {"SC0": 1.0},
+        "2026-12-02": {"SC0": 2.0},
+        "2026-12-04": {"SC0": 3.0},
+        "2026-12-08": {"SC0": 4.0},
+    }
+    # 12-07 缺失，3d/5d 不允许跨缺口复合
+    windows = compute_commodity_windows(history, "SC0", "2026-12-08", is_trading_day=_weekday_open)
+    assert windows["1d"] == pytest.approx(4.0)
+    assert windows["3d"] is None
+    assert windows["5d"] is None
+    assert windows["continuous_days"] == 1
+    assert compute_window_change(history, "SC0", 3, "2026-12-08", is_trading_day=_weekday_open) is None
+
+
+def test_compute_commodity_windows_skips_weekend():
+    history = {
+        "2026-12-04": {"SC0": 2.0},  # 周五
+        "2026-12-07": {"SC0": 3.0},  # 周一
+    }
+    # 2 个交易日跨周末：12-05/12-06 非交易日不计入
+    assert compute_window_change(history, "SC0", 2, "2026-12-07", is_trading_day=_weekday_open) == pytest.approx(
+        ((1.02 * 1.03) - 1) * 100, abs=1e-4
+    )
+    # 周末锚点非交易日 -> None
+    assert compute_window_change(history, "SC0", 1, "2026-12-05", is_trading_day=_weekday_open) is None
+    windows = compute_commodity_windows(history, "SC0", "2026-12-07", is_trading_day=_weekday_open)
+    assert windows["1d"] == pytest.approx(3.0)
+    assert windows["3d"] is None
+    assert windows["continuous_days"] == 2
+
+
 # --------------------------------------------------------------------------- #
 # 商品事件
 # --------------------------------------------------------------------------- #
@@ -280,9 +341,10 @@ def test_build_commodity_events_threshold_and_mapping(tmp_path, monkeypatch, com
 def test_build_commodity_events_compounds_history(tmp_path, monkeypatch, commodity_vocab):
     name, vocab = commodity_vocab
     path = tmp_path / "commodity_history.json"
+    # 2026-12-04 周五、2026-12-07 周一、2026-12-08 周二：连续交易日
     path.write_text(json.dumps({
         "2026-12-04": {"C0": 2.0},
-        "2026-12-05": {"C0": 2.0},
+        "2026-12-07": {"C0": 2.0},
     }), encoding="utf-8")
     monkeypatch.setattr(
         commodity,
@@ -298,6 +360,11 @@ def test_build_commodity_events_compounds_history(tmp_path, monkeypatch, commodi
     expected = ((1.02 * 1.02 * 1.03) - 1) * 100
     assert events[0]["window_days"] == 3
     assert events[0]["change_pct"] == pytest.approx(expected, abs=1e-3)
+    assert events[0]["continuous_days"] == 3
+    assert events[0]["window_changes"]["1d"] == pytest.approx(3.0)
+    assert events[0]["window_changes"]["3d"] == pytest.approx(expected, abs=1e-3)
+    assert events[0]["window_changes"]["5d"] is None
+    assert events[0]["coverage"] == pytest.approx(1.0)
 
 
 def test_build_commodity_events_below_threshold_writes_history(tmp_path, monkeypatch, commodity_vocab):
@@ -356,3 +423,82 @@ def test_build_commodity_events_disabled(tmp_path, commodity_vocab):
     )
     assert events == [] and status == "disabled"
     assert not (tmp_path / "h.json").exists()
+
+
+def test_build_commodity_events_degraded_on_low_coverage_keeps_history(
+    tmp_path, monkeypatch, commodity_vocab
+):
+    name, vocab = commodity_vocab
+    path = tmp_path / "commodity_history.json"
+    original = {
+        "2026-12-07": {"C0": 1.0, "C1": 1.0, "C2": 1.0, "C3": 1.0, "C4": 1.0},
+    }
+    path.write_text(json.dumps(original), encoding="utf-8")
+    monkeypatch.setattr(
+        commodity,
+        "fetch_commodity_quotes",
+        lambda *args, **kwargs: [
+            {"name": name, "code": "C0", "change_pct": 5.0, "order": 1},
+            {"name": name, "code": "C1", "change_pct": 5.0, "order": 2},
+            {"name": name, "code": "C2", "change_pct": 5.0, "order": 3},
+        ],
+    )
+    events, status = build_commodity_events(
+        "2026-12-08", vocab, threshold_pct=3.0, history_path=path
+    )
+    assert events == [] and status == "degraded"
+    assert json.loads(path.read_text(encoding="utf-8")) == original
+
+
+def test_build_commodity_events_coverage_boundary_passes(
+    tmp_path, monkeypatch, commodity_vocab
+):
+    name, vocab = commodity_vocab
+    path = tmp_path / "commodity_history.json"
+    path.write_text(json.dumps({
+        "2026-12-07": {"C0": 1.0, "C1": 1.0, "C2": 1.0, "C3": 1.0, "C4": 1.0},
+    }), encoding="utf-8")
+    monkeypatch.setattr(
+        commodity,
+        "fetch_commodity_quotes",
+        lambda *args, **kwargs: [
+            {"name": name, "code": "C0", "change_pct": 1.0, "order": 1},
+            {"name": name, "code": "C1", "change_pct": 1.0, "order": 2},
+            {"name": name, "code": "C2", "change_pct": 1.0, "order": 3},
+            {"name": name, "code": "C3", "change_pct": 1.0, "order": 4},
+        ],
+    )
+    events, status = build_commodity_events(
+        "2026-12-08", vocab, threshold_pct=3.0, history_path=path
+    )
+    # 4/5 == 0.8，非 below-threshold 门禁拒绝
+    assert events == [] and status == "empty"
+    history = json.loads(path.read_text(encoding="utf-8"))
+    assert history["2026-12-08"] == {
+        "C0": 1.0, "C1": 1.0, "C2": 1.0, "C3": 1.0,
+    }
+
+
+def test_build_commodity_events_sparse_history_no_cross_gap_event(
+    tmp_path, monkeypatch, commodity_vocab
+):
+    name, vocab = commodity_vocab
+    path = tmp_path / "commodity_history.json"
+    path.write_text(json.dumps({
+        "2026-12-01": {"C0": 10.0},
+        "2026-12-02": {"C0": 10.0},
+        "2026-12-04": {"C0": 10.0},
+    }), encoding="utf-8")
+    monkeypatch.setattr(
+        commodity,
+        "fetch_commodity_quotes",
+        lambda *args, **kwargs: [
+            {"name": name, "code": "C0", "change_pct": 0.5, "order": 1},
+        ],
+    )
+    events, status = build_commodity_events(
+        "2026-12-08", vocab, threshold_pct=3.0, history_path=path
+    )
+    # 缺 12-07，仅 1d 有效且 0.5% 未达阈值；不得用跨缺口累计触发
+    assert status == "empty"
+    assert events == []

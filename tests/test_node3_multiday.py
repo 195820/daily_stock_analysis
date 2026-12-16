@@ -365,5 +365,131 @@ class TestLoadCapitalFlowSeriesRequireClean(unittest.TestCase):
         )
 
 
+class TestNode3V2HistoryWindow(unittest.TestCase):
+    """Node 3 v2.0：_apply_game_engine 必须显式传多周历史窗口，不得退回默认 6 天。"""
+
+    BOARD = "880001"
+    NAME = "半导体"
+
+    @staticmethod
+    def _write_archive(root, board: str) -> list[float]:
+        import json
+
+        ratios = [round(0.01 * (i + 1), 4) for i in range(12)]
+        for i, ratio in enumerate(ratios, start=1):
+            day = root / f"202601{i:02d}"
+            day.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "status": "normal",
+                "data_quality_metrics": {"zscore_blocked": False},
+                "board_capital_state": {
+                    board: {
+                        "layer1_flow": {
+                            "amt_share": 0.05,
+                            "leader_code": "600000",
+                            "leader_ret": 0.0,
+                        },
+                        "layer2_game": {"margin_balance": 10.0},
+                        "layer3_netflow": {"flow_ratio": ratio},
+                    }
+                },
+            }
+            with open(day / "capital.json", "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False)
+        return ratios
+
+    def test_v2_engine_passes_multiweek_window(self):
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        from src.got.node3 import flow_base as flow_base_mod
+        from src.got.node3.flow_base import V2_HISTORY_DAYS
+        from src.got.nodes.capital_analysis import CapitalAnalysisNode
+        from src.got.schemas import CapitalContext, CapitalEvidence
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ratios = self._write_archive(root, self.BOARD)
+            dirs = sorted((p for p in root.iterdir() if p.is_dir()), reverse=True)
+            supply = {
+                "as_of": "2026-01-31",
+                "macro": {"amount_total": 1.0e12},
+                "sectors": {
+                    self.BOARD: {
+                        "code": self.BOARD,
+                        "name": self.NAME,
+                        "type": "industry_t",
+                        "turnover_share": 0.05,
+                        "turnover_share_20d": 0.05,
+                        "turnover_share_pct60": 0.5,
+                    }
+                },
+                "stocks": {},
+            }
+            sector_context = SimpleNamespace(
+                sector_tiers={self.BOARD: "active_core"},
+                features=[
+                    SimpleNamespace(
+                        code=self.BOARD, name=self.NAME, today_change=0.5,
+                    )
+                ],
+                defensive_supply=supply,
+            )
+            result = CapitalContext(
+                status="normal",
+                institutional_attitude="neutral",
+                institutional_score=0.0,
+                evidence=CapitalEvidence(
+                    sector_flow={
+                        "sector_flow_all": {self.NAME: 7.0},
+                        "sector_flow_metrics": {},
+                        "gates": {
+                            "industry_rows": 90,
+                            "concept_rows": 320,
+                            "industry_ok": True,
+                            "concept_ok": True,
+                            "zscore_blocked": False,
+                        },
+                        "flow_metrics_meta": {},
+                    },
+                    position={},
+                ),
+            )
+            captured: dict = {}
+            real_loader = flow_base_mod.load_board_state_history
+
+            def _spy(codes, **kwargs):
+                captured.update(kwargs)
+                return real_loader(codes, **kwargs)
+
+            node = CapitalAnalysisNode(use_mock=False)
+            with patch.dict(os.environ, {"GOT_NODE3_GAME_ENGINE": "1"}), patch(
+                "src.got.persistence.list_archive_dirs",
+                side_effect=lambda reverse=True, before=None, base_dir=None: list(dirs),
+            ), patch(
+                "src.got.node3.flow_base.load_board_state_history",
+                side_effect=_spy,
+            ), patch.object(
+                CapitalAnalysisNode,
+                "_resolve_leaf_industry_codes",
+                staticmethod(lambda universe, as_of=None: [self.BOARD]),
+            ):
+                node._apply_game_engine(result, sector_context)
+
+        self.assertGreaterEqual(V2_HISTORY_DAYS, 20)
+        self.assertEqual(captured.get("days"), V2_HISTORY_DAYS)
+        layer3 = result.board_capital_state[self.BOARD].layer3_netflow
+        self.assertEqual(layer3["zscore_20d_n"], 13)  # 12 历史 + 当日，> 默认 6+1
+        current = 0.014
+        observations = ratios + [current]
+        mean = sum(observations) / len(observations)
+        variance = sum((value - mean) ** 2 for value in observations) / (
+            len(observations) - 1
+        )
+        expected = round((current - mean) / (variance ** 0.5), 4)
+        self.assertAlmostEqual(layer3["zscore_20d"], expected, places=4)
+
+
 if __name__ == "__main__":
     unittest.main()

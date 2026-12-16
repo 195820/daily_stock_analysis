@@ -147,7 +147,9 @@ class GOTOrchestrator:
                 holdings_ctx = None
 
         # Step 2: 并行执行两路
-        tech_path_task = self._run_tech_path(holdings_ctx)
+        tech_path_task = self._run_tech_path(
+            holdings_ctx, target_date=target_date, bar_complete=bar_complete,
+        )
         data_path_task = self._run_data_path(
             bar_complete, as_of=target_date, holdings_ctx=holdings_ctx,
         )
@@ -569,18 +571,32 @@ class GOTOrchestrator:
 
         return unified
 
-    async def _run_tech_path(self, holdings=None) -> tuple:
+    async def _run_tech_path(
+        self,
+        holdings=None,
+        target_date: Optional[date] = None,
+        bar_complete: bool = True,
+    ) -> tuple:
         """技术分析路：串行依赖（大盘 → 板块 → 资金面）
 
         holdings: H1 持仓上下文（None=mock/构建失败 → 节点按无持仓诉求运行）。
-        Node 1（大盘）与持仓无关，保持不传。
+        target_date: 业务日；显式透传 Node 1/Node 2，避免依赖宿主 date.today()。
+        bar_complete: 当日 bar 是否完整；与 Phase 2 同源透传。
+        Node 1（大盘）与持仓无关，保持不传 holdings。
         """
         logger.info("[GOT] 技术分析路：开始")
 
-        market_ctx = await self.market_node.run()
+        market_ctx = await self.market_node.run(
+            as_of=target_date, bar_complete=bar_complete,
+        )
         logger.info(f"[GOT]   Node 1 完成 — 科技成长: {market_ctx.tech_growth.trend}")
 
-        sector_ctx = await self.sector_node.run(market_context=market_ctx, holdings=holdings)
+        sector_ctx = await self.sector_node.run(
+            market_context=market_ctx,
+            holdings=holdings,
+            as_of=target_date,
+            bar_complete=bar_complete,
+        )
         if sector_ctx.status in ("degraded", "failed"):
             raise RuntimeError(
                 f"[GOT] Node 2 板块分析失败（status={sector_ctx.status}），"
@@ -623,7 +639,7 @@ class GOTOrchestrator:
                 as_of=as_of,
                 holdings_context=holdings_ctx,
             ),
-            self.sentiment_node.run(),
+            self.sentiment_node.run(as_of=as_of),
         )
 
         logger.info(f"[GOT]   Node 4 完成 — 消息面: {news_ctx.overall_impact}")

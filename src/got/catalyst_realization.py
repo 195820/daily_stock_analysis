@@ -14,7 +14,7 @@
 """
 
 import logging
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Dict, List, Optional, Tuple
 
 from sqlalchemy import func
@@ -29,6 +29,68 @@ from src.storage import (
 logger = logging.getLogger(__name__)
 
 
+def _parse_iso_date(value) -> Optional[date]:
+    """把 date / datetime / ISO 字符串规整成 date；无法解析返回 None。"""
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if len(text) >= 10:
+            try:
+                return date.fromisoformat(text[:10])
+            except ValueError:
+                return None
+    return None
+
+
+def _filter_kline_df_by_date_range(df, start: date, end: date):
+    """按日期范围筛选 K 线 DataFrame（不修改入参，异常返回 None）。"""
+    if "date" not in df.columns:
+        return df
+    try:
+        start_str = start.strftime("%Y-%m-%d")
+        end_str = end.strftime("%Y-%m-%d")
+
+        def _fmt(value) -> str:
+            if hasattr(value, "strftime"):
+                return value.strftime("%Y-%m-%d")
+            return str(value)[:10]
+
+        dates = df["date"].map(_fmt)
+        mask = (dates >= start_str) & (dates <= end_str)
+        filtered = df.loc[mask]
+        return filtered if not filtered.empty else None
+    except Exception:
+        return None
+
+
+def compute_interval_return(df, start_date, end_date) -> Optional[float]:
+    """计算 K 线区间涨跌幅（%，首行 open → 末行 close）。
+
+    复用现有 K 线日期筛选口径，纯函数、不修改入参；任何异常 fail-open 返回 None。
+    """
+    try:
+        if df is None or getattr(df, "empty", True):
+            return None
+        start_day = _parse_iso_date(start_date)
+        end_day = _parse_iso_date(end_date)
+        if start_day is None or end_day is None:
+            return None
+        filtered = _filter_kline_df_by_date_range(df, start_day, end_day)
+        if filtered is None or len(filtered) < 2:
+            return None
+        start_price = float(filtered.iloc[0]["open"])
+        end_price = float(filtered.iloc[-1]["close"])
+        if start_price <= 0:
+            return None
+        return ((end_price - start_price) / start_price) * 100
+    except Exception as exc:
+        logger.debug(f"[P6兑现] 计算区间收益失败: {exc}")
+        return None
+
+
 class CatalystRealizationTracker:
     """催化剂事件兑现追踪器
 
@@ -40,6 +102,10 @@ class CatalystRealizationTracker:
 
     def __init__(self):
         self.db = DatabaseManager()
+        # 区间收益缓存：key = (sector, start_iso, end_iso)
+        self._interval_return_cache: Dict[
+            Tuple[str, str, str], Optional[dict]
+        ] = {}
 
     # =================================================================
     # 核心：兑现检测与记录
@@ -468,21 +534,113 @@ class CatalystRealizationTracker:
             if df is None or df.empty:
                 return None
 
-            # 按日期筛选 [start_date, end_date]
-            df = self._filter_kline_by_date_range(df, start_date, end_date)
-            if df is None or len(df) < 2:
-                return None
-
-            start_price = float(df.iloc[0]["open"])
-            end_price = float(df.iloc[-1]["close"])
-            if start_price <= 0:
-                return None
-
-            return ((end_price - start_price) / start_price) * 100
+            return compute_interval_return(df, start_date, end_date)
 
         except Exception as exc:
             logger.debug(f"[P6兑现] 计算 {sector} 收益失败: {exc}")
             return None
+
+    def _resolve_interval_board_code(self, sector: str) -> Optional[str]:
+        """解析区间收益所需板块代码（支持直接传入 6 位板块代码或板块名）。"""
+        text = str(sector or "").strip()
+        if not text:
+            return None
+        if len(text) == 6 and text.isdigit():
+            return text
+        code, _source = self._get_board_code(text)
+        return code
+
+    def compute_sector_interval_return(
+        self,
+        sector: str,
+        start_date,
+        end_date,
+        *,
+        fetcher=None,
+        benchmark_symbol: str = "000300.SH",
+    ) -> Optional[dict]:
+        """计算板块区间累计收益、基准收益与超额收益（fail-open）。
+
+        Returns:
+            ``{sector_return_pct, benchmark_return_pct, excess_return_pct,
+            start_date, end_date}``；基准不可用时 benchmark/excess 为 None。
+            结果按 ``(sector, start, end)`` 缓存于实例字典，避免重复拉取。
+        """
+        try:
+            if not sector:
+                return None
+            start_day = _parse_iso_date(start_date)
+            end_day = _parse_iso_date(end_date)
+            if start_day is None or end_day is None:
+                return None
+            cache_key = (
+                str(sector).strip(), start_day.isoformat(), end_day.isoformat(),
+            )
+            if cache_key in self._interval_return_cache:
+                cached = self._interval_return_cache[cache_key]
+                return dict(cached) if isinstance(cached, dict) else None
+
+            result = self._compute_sector_interval_return_uncached(
+                sector, start_day, end_day,
+                fetcher=fetcher, benchmark_symbol=benchmark_symbol,
+            )
+            self._interval_return_cache[cache_key] = result
+            return dict(result) if isinstance(result, dict) else None
+        except Exception as exc:
+            logger.debug(f"[P6兑现] 计算 {sector} 区间超额收益失败: {exc}")
+            return None
+
+    def _compute_sector_interval_return_uncached(
+        self,
+        sector: str,
+        start_day: date,
+        end_day: date,
+        *,
+        fetcher=None,
+        benchmark_symbol: str = "000300.SH",
+    ) -> Optional[dict]:
+        board_code = self._resolve_interval_board_code(sector)
+        if not board_code:
+            return None
+
+        cal_days = (end_day - start_day).days + 5
+        trading_days = min(cal_days * 2, 60)
+        df = self._fetch_board_kline(board_code, trading_days)
+        sector_return = compute_interval_return(df, start_day, end_day)
+        if sector_return is None:
+            return None
+
+        benchmark_return = None
+        try:
+            bench_fetcher = fetcher
+            if bench_fetcher is None:
+                from data_provider.base import DataFetcherManager
+                bench_fetcher = DataFetcherManager()
+            if bench_fetcher is not None and benchmark_symbol:
+                bench_df = bench_fetcher.get_daily_data(
+                    benchmark_symbol, days=trading_days
+                )
+                benchmark_return = compute_interval_return(
+                    bench_df, start_day, end_day
+                )
+        except Exception as exc:
+            logger.debug(
+                f"[P6兑现] 获取基准 {benchmark_symbol} 收益失败（fail-open）: {exc}"
+            )
+            benchmark_return = None
+
+        excess_return = (
+            sector_return - benchmark_return
+            if benchmark_return is not None
+            else None
+        )
+        return {
+            "sector_return_pct": sector_return,
+            "benchmark_return_pct": benchmark_return,
+            "excess_return_pct": excess_return,
+            "start_date": start_day.isoformat(),
+            "end_date": end_day.isoformat(),
+        }
 
     def _compute_multi_window_returns(
         self, sector: str, event_date: date,
@@ -616,16 +774,7 @@ class CatalystRealizationTracker:
     @staticmethod
     def _filter_kline_by_date_range(df, start: date, end: date):
         """按日期范围筛选 K 线 DataFrame"""
-        if "date" not in df.columns:
-            return df
-        try:
-            mask = (df["date"] >= start.strftime("%Y-%m-%d")) & (
-                df["date"] <= end.strftime("%Y-%m-%d")
-            )
-            filtered = df.loc[mask]
-            return filtered if not filtered.empty else None
-        except Exception:
-            return None
+        return _filter_kline_df_by_date_range(df, start, end)
 
     @staticmethod
     def _find_event_date_index(df, event_date: date) -> Optional[int]:

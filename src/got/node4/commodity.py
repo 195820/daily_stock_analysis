@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -27,6 +27,8 @@ __all__ = [
     "fetch_commodity_quotes",
     "parse_futures_payload",
     "compute_weekly_change",
+    "compute_window_change",
+    "compute_commodity_windows",
     "build_commodity_events",
 ]
 
@@ -71,6 +73,36 @@ def _finite(value: Any) -> Optional[float]:
     if out != out or out in (float("inf"), float("-inf")):
         return None
     return out
+
+
+def _parse_iso_date(value: Any) -> Optional[date]:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value or "").strip()
+    if len(text) >= 10:
+        try:
+            return date.fromisoformat(text[:10])
+        except ValueError:
+            return None
+    return None
+
+
+def _default_is_trading_day(day: date) -> bool:
+    """周末硬跳过 + 真实 A 股交易日历；日历不可用/异常时 fail-open 视作交易日。"""
+    if day.weekday() >= 5:
+        return False
+    try:
+        from src.core.trading_calendar import is_market_open
+    except Exception as exc:  # noqa: BLE001 — 日历不可用 fail-open
+        logger.debug("[Node4/commodity] 交易日历不可用，按工作日放行: %s", exc)
+        return True
+    try:
+        return bool(is_market_open("cn", day))
+    except Exception as exc:  # noqa: BLE001 — 日历异常 fail-open
+        logger.debug("[Node4/commodity] 交易日判断异常，按工作日放行: %s", exc)
+        return True
 
 
 def _to_int(value: Any) -> int:
@@ -148,11 +180,147 @@ def compute_weekly_change(history: Mapping[str, Mapping], code: str) -> Optional
     return round((factor - 1.0) * 100.0, 4)
 
 
-def _window_days(history: Mapping[str, Mapping], code: str) -> int:
-    return min(
-        _WEEK_WINDOW,
-        sum(1 for row in history.values() if isinstance(row, Mapping) and code in row),
-    )
+def _history_by_date(history: Mapping[str, Mapping]) -> dict[date, Mapping]:
+    parsed: dict[date, Mapping] = {}
+    if not isinstance(history, Mapping):
+        return parsed
+    for key, row in history.items():
+        day = _parse_iso_date(key)
+        if day is None or not isinstance(row, Mapping):
+            continue
+        parsed[day] = row
+    return parsed
+
+
+def _value_for_day(
+    by_date: Mapping[date, Mapping], day: date, code: str
+) -> Optional[float]:
+    row = by_date.get(day)
+    if not isinstance(row, Mapping):
+        return None
+    return _finite(row.get(code))
+
+
+def _trading_sessions_ending(
+    anchor: date, count: int, checker: Any
+) -> Optional[list[date]]:
+    """自 ``anchor`` 向前收集连续 ``count`` 个交易日（降序）；不足/锚点非交易日返回 None。"""
+    if count <= 0:
+        return None
+    try:
+        if not checker(anchor):
+            return None
+    except Exception:  # noqa: BLE001 — 注入判定异常按非交易日处理
+        return None
+    sessions = [anchor]
+    cursor = anchor
+    scanned = 0
+    limit = count * 14 + 14
+    while len(sessions) < count and scanned < limit:
+        cursor -= timedelta(days=1)
+        scanned += 1
+        try:
+            is_open = bool(checker(cursor))
+        except Exception:  # noqa: BLE001
+            is_open = False
+        if is_open:
+            sessions.append(cursor)
+    if len(sessions) < count:
+        return None
+    return sessions
+
+
+def compute_window_change(
+    history: Mapping[str, Mapping],
+    code: str,
+    window_days: int,
+    as_of: Any = None,
+    *,
+    is_trading_day: Any = None,
+) -> Optional[float]:
+    """固定 N 个连续交易日复合涨跌幅（%），截至 ``as_of``。
+
+    - 锚点日为 ``as_of``（缺省取历史中最新日期），锚点必须是交易日且历史中存在有限值；
+    - 向前逐交易日回溯（非交易日如周末/节假日不计入），任一所需交易日缺数据返回 None；
+    - ``window_days=1`` 返回锚点当日涨跌幅。
+    """
+    if not history or not code:
+        return None
+    try:
+        count = int(window_days)
+    except (TypeError, ValueError):
+        return None
+    if count <= 0:
+        return None
+    by_date = _history_by_date(history)
+    if as_of is not None:
+        anchor = _parse_iso_date(as_of)
+    else:
+        anchor = max(by_date) if by_date else None
+    if anchor is None:
+        return None
+    checker = is_trading_day or _default_is_trading_day
+    sessions = _trading_sessions_ending(anchor, count, checker)
+    if not sessions:
+        return None
+    values: list[float] = []
+    for day in reversed(sessions):  # 时间正序
+        value = _value_for_day(by_date, day, code)
+        if value is None:
+            return None
+        values.append(value)
+    factor = 1.0
+    for pct in values:
+        factor *= 1.0 + pct / 100.0
+    return round((factor - 1.0) * 100.0, 4)
+
+
+def compute_commodity_windows(
+    history: Mapping[str, Mapping],
+    code: str,
+    as_of: Any = None,
+    *,
+    is_trading_day: Any = None,
+) -> dict:
+    """返回 JSON 安全的固定窗口涨跌幅与连续交易日数。"""
+    result: dict[str, Any] = {"1d": None, "3d": None, "5d": None, "continuous_days": 0}
+    if not history or not code:
+        return result
+    by_date = _history_by_date(history)
+    if as_of is not None:
+        anchor = _parse_iso_date(as_of)
+    else:
+        anchor = max(by_date) if by_date else None
+    if anchor is None:
+        return result
+    checker = is_trading_day or _default_is_trading_day
+    for count in (1, 3, 5):
+        result[f"{count}d"] = compute_window_change(
+            history, code, count, anchor, is_trading_day=checker
+        )
+    try:
+        anchor_open = bool(checker(anchor))
+    except Exception:  # noqa: BLE001
+        anchor_open = False
+    if not anchor_open or _value_for_day(by_date, anchor, code) is None:
+        return result
+    continuous = 0
+    cursor = anchor
+    scanned = 0
+    limit = 5 * 14 + 14
+    while continuous < _WEEK_WINDOW and scanned < limit:
+        try:
+            is_open = bool(checker(cursor))
+        except Exception:  # noqa: BLE001
+            is_open = False
+        if is_open:
+            if _value_for_day(by_date, cursor, code) is None:
+                break
+            continuous += 1
+        cursor -= timedelta(days=1)
+        scanned += 1
+    result["continuous_days"] = continuous
+    return result
 
 
 def _load_history(path: Path) -> dict[str, dict[str, float]]:
@@ -220,17 +388,28 @@ def build_commodity_events(
     enabled: bool = True,
     threshold_pct: float = 3.0,
     history_path: str | Path | None = None,
+    min_coverage: float = 0.8,
 ) -> tuple[list[dict], str]:
     """期货异动 → ``supply_shock`` 事件。
 
+    覆盖度门禁：若存在早于 ``as_of`` 的历史日期，比较最近历史日与当日品种代码集合，
+    ``coverage = |交集| / |前日代码数|``（前日空集按 1.0）。低于 ``min_coverage``
+    时返回 ``degraded`` 且不改写历史（防止稀疏快照污染序列）。
+
+    事件窗口：1d/3d/5d 中仅取数据连续且 ``abs(change) >= threshold`` 的窗口，
+    选 ``abs(change)`` 最大者；平绝对值按短窗口优先（1d → 3d → 5d）。
+
     Returns:
-        ``(events, status)``，status ∈ ``ok / empty / disabled / failed``。
+        ``(events, status)``，status ∈ ``ok / empty / disabled / failed / degraded``。
     """
     if not enabled:
         return [], "disabled"
     threshold = _finite(threshold_pct)
     if threshold is None:
         threshold = 3.0
+    min_cov = _finite(min_coverage)
+    if min_cov is None:
+        min_cov = 0.8
     day = _as_date(as_of).isoformat()
     path = Path(
         history_path
@@ -242,18 +421,47 @@ def build_commodity_events(
         if not quotes:
             return [], "failed"
         history = _load_history(path)
+        coverage = 1.0
+        prior_dates = [str(key) for key in history if str(key) < day]
+        if prior_dates:
+            prev_row = history[max(prior_dates)]
+            prev_codes = set(prev_row.keys()) if isinstance(prev_row, Mapping) else set()
+            if prev_codes:
+                current_codes = {quote["code"] for quote in quotes}
+                coverage = len(prev_codes & current_codes) / len(prev_codes)
+        if coverage < min_cov:
+            logger.warning(
+                "[Node4/commodity] 快照覆盖度不足 %.2f < %.2f（%s），跳过当日写入",
+                coverage,
+                min_cov,
+                day,
+            )
+            return [], "degraded"
         history[day] = {quote["code"]: quote["change_pct"] for quote in quotes}
         history = dict(sorted(history.items())[-_HISTORY_MAX_DATES:])
 
         events: list[dict] = []
         for quote in quotes:
-            change = compute_weekly_change(history, quote["code"])
-            if change is None or abs(change) < threshold:
+            windows = compute_commodity_windows(history, quote["code"], as_of=day)
+            window_changes = {
+                "1d": windows.get("1d"),
+                "3d": windows.get("3d"),
+                "5d": windows.get("5d"),
+            }
+            window = 0
+            change: Optional[float] = None
+            for candidate_days in (1, 3, 5):
+                candidate = windows.get(f"{candidate_days}d")
+                if candidate is None or abs(candidate) < threshold:
+                    continue
+                if change is None or abs(candidate) > abs(change):
+                    window = candidate_days
+                    change = candidate
+            if change is None:
                 continue
             board = _resolve_commodity_board(quote["name"], vocab)
             if board is None:
                 continue
-            window = _window_days(history, quote["code"])
             board_code = str(getattr(board, "code", "") or "")
             board_name = str(getattr(board, "name", "") or "")
             events.append({
@@ -278,6 +486,9 @@ def build_commodity_events(
                 "signal_bucket": "supply_shock",
                 "window_days": window,
                 "change_pct": change,
+                "window_changes": window_changes,
+                "continuous_days": windows.get("continuous_days", 0),
+                "coverage": coverage,
                 "as_of": day,
             })
         _write_history(path, history)

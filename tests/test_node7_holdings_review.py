@@ -24,6 +24,7 @@ from src.config import Config
 from src.got.node7.holdings_review import (
     HoldingDecision,
     apply_thesis_states,
+    close_orphan_theses,
     review_holdings,
     review_holdings_llm_shadow,
 )
@@ -261,6 +262,342 @@ def test_pnl_decimal_prefers_snapshot_then_price_fallback() -> None:
     assert by_symbol["600004"].pnl_pct_decimal == 0.0
 
 
+def test_time_stop_exits_after_20_trading_days_when_not_profitable() -> None:
+    """买入满 20 个交易日仍浮亏（pnl <= 0）触发时间止损；19 日不触发。"""
+    position = _position("600001", quantity=1000, avg_cost=10.0, last_price=9.8)
+    thesis = SimpleNamespace(
+        entry_date="2026-10-30",
+        drift_watch_since=None,
+        sector_name="合成板块",
+    )
+    triggered = review_holdings(
+        [position],
+        {},
+        -0.07,
+        theses={"600001": thesis},
+        name_resolver=_name_resolver,
+        as_of=date(2026, 11, 27),  # 10-30 后第 20 个交易日
+    )[0]
+
+    assert triggered.action == "EXIT"
+    assert triggered.reason_code == "time_stop"
+    assert triggered.thesis_state == "closed"
+    assert triggered.reduce_quantity == 1000
+    assert triggered.target_quantity == 0
+    assert triggered.alert_level == "hold"
+    assert "20 个交易日" in triggered.reason
+
+    not_yet = review_holdings(
+        [position],
+        {},
+        -0.07,
+        theses={"600001": thesis},
+        name_resolver=_name_resolver,
+        as_of=date(2026, 11, 26),  # 第 19 个交易日
+    )[0]
+    assert not_yet.action == "HOLD"
+    assert not_yet.reason_code == "no_alert"
+
+
+def test_time_stop_ignores_positive_pnl_but_triggers_on_zero_pnl() -> None:
+    positive = _position("600001", quantity=1000, avg_cost=10.0, last_price=10.2)
+    flat = _position("600002", quantity=1000, avg_cost=10.0, last_price=10.0)
+    theses = {
+        "600001": {"entry_date": date(2026, 10, 30)},
+        "600002": {"entry_date": date(2026, 10, 30)},
+    }
+
+    decisions = review_holdings(
+        [positive, flat],
+        {},
+        -0.07,
+        theses=theses,
+        name_resolver=_name_resolver,
+        as_of=date(2026, 11, 27),
+    )
+    by_symbol = {d.symbol: d for d in decisions}
+
+    assert by_symbol["600001"].action == "HOLD"
+    assert by_symbol["600001"].reason_code == "no_alert"
+    assert by_symbol["600001"].thesis_state == "intact"
+
+    assert by_symbol["600002"].action == "EXIT"
+    assert by_symbol["600002"].reason_code == "time_stop"
+    assert by_symbol["600002"].thesis_state == "closed"
+    assert by_symbol["600002"].reduce_quantity == 1000
+    assert by_symbol["600002"].target_quantity == 0
+
+
+def test_drift_timeout_at_5_trading_days_and_weekend_aware_age() -> None:
+    """漂移观察满 5 个交易日清仓；周五到下周四仅 4 个交易日不触发。"""
+    position = _position("600001", quantity=1000, avg_cost=10.0, last_price=10.2)
+    timed_out = review_holdings(
+        [position],
+        {},
+        -0.07,
+        theses={
+            "600001": SimpleNamespace(
+                entry_date=None,
+                drift_watch_since=date(2026, 11, 2),
+                sector_name="合成板块",
+            )
+        },
+        name_resolver=_name_resolver,
+        as_of=date(2026, 11, 9),  # 11-02 后第 5 个交易日
+    )[0]
+
+    assert timed_out.action == "EXIT"
+    assert timed_out.reason_code == "drift_timeout"
+    assert timed_out.thesis_state == "closed"
+    assert timed_out.reduce_quantity == 1000
+    assert timed_out.target_quantity == 0
+    assert timed_out.alert_level == "hold"
+
+    # 周五进入漂移，下周四自然日 6 天但仅 4 个交易日，不得按自然日误触发
+    not_yet = review_holdings(
+        [position],
+        {},
+        -0.07,
+        theses={
+            "600001": SimpleNamespace(
+                entry_date=None,
+                drift_watch_since=date(2026, 11, 6),
+                sector_name="合成板块",
+            )
+        },
+        name_resolver=_name_resolver,
+        as_of=date(2026, 11, 12),
+    )[0]
+    assert not_yet.action == "HOLD"
+    assert not_yet.reason_code == "no_alert"
+    assert not_yet.thesis_state == "intact"
+
+
+def test_hard_stop_wins_over_time_stop_drift_and_decay_context() -> None:
+    position = _position("600001", quantity=1000, avg_cost=10.0, last_price=8.0)
+    thesis = SimpleNamespace(
+        entry_date=date(2026, 1, 5),
+        drift_watch_since=date(2026, 1, 6),
+        sector_name="半导体",
+    )
+
+    decision = review_holdings(
+        [position],
+        {},
+        -0.07,
+        theses={"600001": thesis},
+        name_resolver=_name_resolver,
+        as_of=date(2026, 12, 2),
+        sector_weak_days={"半导体": 10},
+        catalyst_stale={"600001": True},
+    )[0]
+
+    assert decision.action == "EXIT"
+    assert decision.reason_code == "stop_loss"
+    assert decision.thesis_state == "closed"
+    assert decision.reduce_quantity == 1000
+    assert decision.target_quantity == 0
+
+
+def test_time_stop_precedes_reduce_alert_and_preserves_alert_level() -> None:
+    decision = review_holdings(
+        [_position("600001", quantity=750, avg_cost=10.0, last_price=9.8)],
+        {"600001": _alert("reduce")},
+        -0.07,
+        theses={
+            "600001": SimpleNamespace(
+                entry_date=date(2026, 10, 30),
+                drift_watch_since=None,
+                sector_name="合成板块",
+            )
+        },
+        name_resolver=_name_resolver,
+        as_of=date(2026, 11, 27),
+    )[0]
+
+    assert decision.action == "EXIT"
+    assert decision.reason_code == "time_stop"
+    assert decision.alert_level == "reduce"
+    assert decision.thesis_state == "closed"
+
+
+def test_sector_decay_reduces_half_and_exits_below_one_lot_with_negative_pnl() -> None:
+    thesis = {"entry_date": "2026-12-01", "sector_name": "半导体"}
+    reduced = review_holdings(
+        [_position("600001", quantity=750, avg_cost=10.0, last_price=9.8)],
+        {"600001": _alert("alert", reasons=("量价背离",), sector_name="半导体")},
+        -0.07,
+        theses={"600001": thesis},
+        name_resolver=_name_resolver,
+        as_of=date(2026, 12, 2),
+        sector_weak_days={"半导体": 3},
+    )[0]
+
+    assert reduced.action == "REDUCE"
+    assert reduced.reason_code == "sector_decay_reduce"
+    assert reduced.reduce_quantity == 300
+    assert reduced.target_quantity == 450
+    assert reduced.freeze_add is True
+    assert reduced.thesis_state == "thesis_broken"
+    assert reduced.alert_level == "alert"  # 原有告警级别如实保留
+    assert reduced.sector_name == "半导体"
+    assert "连续 3 个交易日" in reduced.reason
+    assert "半导体" in reduced.reason
+
+    cleared = review_holdings(
+        [_position("600002", quantity=150, avg_cost=10.0, last_price=9.8)],
+        {},
+        -0.07,
+        theses={"600002": thesis},
+        name_resolver=_name_resolver,
+        as_of=date(2026, 12, 2),
+        sector_weak_days={"半导体": 3},
+    )[0]
+
+    assert cleared.action == "EXIT"
+    assert cleared.reason_code == "sector_decay_to_zero"
+    assert cleared.reduce_quantity == 150
+    assert cleared.target_quantity == 0
+    assert cleared.freeze_add is True
+    assert cleared.thesis_state == "closed"
+    assert "连续 3 个交易日" in cleared.reason
+    assert "半导体" in cleared.reason
+
+
+def test_sector_decay_holds_when_pnl_non_negative_or_symbol_days_below_threshold() -> None:
+    thesis = {"entry_date": "2026-12-01", "sector_name": "半导体"}
+    positions = [
+        _position("600001", quantity=750, avg_cost=10.0, last_price=10.2),
+        _position("600002", quantity=750, avg_cost=10.0, last_price=10.0),
+    ]
+    theses = {"600001": thesis, "600002": thesis}
+    decisions = review_holdings(
+        positions,
+        {},
+        -0.07,
+        theses=theses,
+        name_resolver=_name_resolver,
+        as_of=date(2026, 12, 2),
+        sector_weak_days={"半导体": 5},
+    )
+    assert [d.action for d in decisions] == ["HOLD", "HOLD"]
+    assert all(d.reason_code == "no_alert" for d in decisions)
+    assert all(d.thesis_state == "intact" for d in decisions)
+
+    # symbol 优先：标的自身仅 1 天时不回退到板块 5 天
+    symbol_first = review_holdings(
+        [_position("600003", quantity=750, avg_cost=10.0, last_price=9.8)],
+        {},
+        -0.07,
+        theses={"600003": {"entry_date": "2026-12-01", "sector_name": "半导体"}},
+        name_resolver=_name_resolver,
+        as_of=date(2026, 12, 2),
+        sector_weak_days={"600003": 1, "半导体": 5},
+    )[0]
+    assert symbol_first.action == "HOLD"
+    assert symbol_first.reason_code == "no_alert"
+
+
+def test_catalyst_stale_reduces_half_and_exits_below_one_lot_with_negative_pnl() -> None:
+    positions = [
+        _position("600001", quantity=750, avg_cost=10.0, last_price=9.8),
+        _position("600002", quantity=150, avg_cost=10.0, last_price=9.8),
+        _position("600003", quantity=750, avg_cost=10.0, last_price=10.2),
+        _position("600004", quantity=750, avg_cost=10.0, last_price=9.8),
+    ]
+    stale = {
+        "600001": True,
+        "600002": True,
+        "600003": True,
+        "600004": False,
+    }
+    decisions = review_holdings(
+        positions,
+        {},
+        -0.07,
+        name_resolver=_name_resolver,
+        as_of=date(2026, 12, 2),
+        catalyst_stale=stale,
+    )
+    by_symbol = {d.symbol: d for d in decisions}
+
+    reduced = by_symbol["600001"]
+    assert reduced.action == "REDUCE"
+    assert reduced.reason_code == "catalyst_stale_reduce"
+    assert reduced.reduce_quantity == 300
+    assert reduced.target_quantity == 450
+    assert reduced.freeze_add is True
+    assert reduced.thesis_state == "thesis_broken"
+
+    cleared = by_symbol["600002"]
+    assert cleared.action == "EXIT"
+    assert cleared.reason_code == "catalyst_stale_to_zero"
+    assert cleared.reduce_quantity == 150
+    assert cleared.target_quantity == 0
+    assert cleared.freeze_add is True
+    assert cleared.thesis_state == "closed"
+
+    # 非负盈亏或催化未过期均维持持有
+    assert by_symbol["600003"].action == "HOLD"
+    assert by_symbol["600003"].reason_code == "no_alert"
+    assert by_symbol["600003"].thesis_state == "intact"
+    assert by_symbol["600004"].action == "HOLD"
+    assert by_symbol["600004"].reason_code == "no_alert"
+    assert by_symbol["600004"].thesis_state == "intact"
+
+
+def test_as_of_none_disables_time_logic_and_decay_paths() -> None:
+    thesis = SimpleNamespace(
+        entry_date=date(2026, 1, 5),
+        drift_watch_since=date(2026, 1, 6),
+        sector_name="半导体",
+    )
+    context = dict(
+        theses={"600001": thesis},
+        name_resolver=_name_resolver,
+        sector_weak_days={"半导体": 10},
+        catalyst_stale={"600001": True},
+    )
+    position = _position("600001", quantity=750, avg_cost=10.0, last_price=9.8)
+
+    held = review_holdings([position], {}, -0.07, **context)[0]
+    assert held.action == "HOLD"
+    assert held.reason_code == "no_alert"
+    assert held.thesis_state == "intact"
+    assert held.freeze_add is False
+
+    # 未提供 as_of 时既有 reduce 告警行为保持原样
+    reduced = review_holdings(
+        [position],
+        {"600001": _alert("reduce")},
+        -0.07,
+        **context,
+    )[0]
+    assert reduced.action == "REDUCE"
+    assert reduced.reason_code == "watch_reduce"
+    assert reduced.thesis_state == "thesis_broken"
+
+
+def test_invalid_or_missing_thesis_dates_are_ignored() -> None:
+    thesis = SimpleNamespace(
+        entry_date="not-a-date",
+        drift_watch_since="2026-13-40",
+        sector_name="合成板块",
+    )
+    decision = review_holdings(
+        [_position("600001", quantity=500, avg_cost=10.0, last_price=9.8)],
+        {},
+        -0.07,
+        theses={"600001": thesis},
+        name_resolver=_name_resolver,
+        as_of=date(2026, 12, 2),
+    )[0]
+
+    assert decision.action == "HOLD"
+    assert decision.reason_code == "no_alert"
+    assert decision.thesis_state == "intact"
+
+
 # ── apply_thesis_states ──────────────────────────────────────────────────
 
 
@@ -393,6 +730,108 @@ def test_same_day_buy_upsert_updates_existing_and_avoids_duplicates(isolated_db)
     assert created.source == "got_buy"
     assert created.lifecycle_state == "intact"
     assert created.is_open is True
+
+
+# ── close_orphan_theses ──────────────────────────────────────────────────
+
+
+def test_close_orphan_theses_closes_only_omitted_symbols(isolated_db) -> None:
+    _add_thesis(
+        isolated_db,
+        "688598",
+        drift_watch_since=date(2026, 12, 2),
+        drift_family="孤儿家族",
+    )
+    _add_thesis(isolated_db, "600519")
+
+    result = close_orphan_theses({" 600519 ", ""}, date(2026, 12, 9))
+
+    assert result == {"closed": 1, "symbols": ["688598"], "errors": []}
+
+    session = isolated_db.get_session()
+    try:
+        rows = {row.symbol: row for row in session.query(HoldingThesisRecord).all()}
+    finally:
+        session.close()
+
+    orphan = rows["688598"]
+    assert orphan.is_open is False
+    assert orphan.lifecycle_state == "closed"
+    # 保留既有复盘/漂移字段
+    assert orphan.sector_name == "初始板块"
+    assert orphan.entry_price == pytest.approx(10.0)
+    assert orphan.drift_watch_since == date(2026, 12, 2)
+    assert orphan.drift_family == "孤儿家族"
+
+    active = rows["600519"]
+    assert active.is_open is True
+    assert active.lifecycle_state == "intact"
+
+
+def test_close_orphan_theses_empty_active_closes_all_and_is_idempotent(
+    isolated_db,
+) -> None:
+    _add_thesis(isolated_db, "688598")
+    _add_thesis(isolated_db, "600519")
+
+    first = close_orphan_theses([], date(2026, 12, 9))
+    assert first == {
+        "closed": 2,
+        "symbols": ["600519", "688598"],
+        "errors": [],
+    }
+
+    second = close_orphan_theses([], date(2026, 12, 9))
+    assert second == {"closed": 0, "symbols": [], "errors": []}
+
+
+def test_close_orphan_theses_external_session_not_committed_by_helper(
+    isolated_db,
+) -> None:
+    _add_thesis(isolated_db, "688598")
+    _add_thesis(isolated_db, "600519")
+
+    session = isolated_db.get_session()
+    try:
+        result = close_orphan_theses({"600519"}, date(2026, 12, 9), session=session)
+        assert result == {"closed": 1, "symbols": ["688598"], "errors": []}
+        # flush 后调用方 session 可见
+        orphan = (
+            session.query(HoldingThesisRecord)
+            .filter(HoldingThesisRecord.symbol == "688598")
+            .one()
+        )
+        assert orphan.is_open is False
+        assert orphan.lifecycle_state == "closed"
+
+        # helper 未提交：回滚后数据库仍为 open
+        session.rollback()
+    finally:
+        session.close()
+
+    verify = isolated_db.get_session()
+    try:
+        still_open = (
+            verify.query(HoldingThesisRecord)
+            .filter(HoldingThesisRecord.symbol == "688598")
+            .one()
+        )
+        assert still_open.is_open is True
+        assert still_open.lifecycle_state == "intact"
+    finally:
+        verify.close()
+
+
+def test_close_orphan_theses_fail_open_on_db_exception() -> None:
+    class _BrokenSession:
+        def query(self, *args, **kwargs):
+            raise RuntimeError("db down")
+
+    result = close_orphan_theses({"600519"}, date(2026, 12, 9), session=_BrokenSession())
+
+    assert result["closed"] == 0
+    assert result["symbols"] == []
+    assert any("db down" in err for err in result["errors"])
 
 
 # ── review_holdings_llm_shadow ───────────────────────────────────────────

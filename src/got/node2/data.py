@@ -4,16 +4,248 @@ from __future__ import annotations
 
 import asyncio
 import bisect
+import json
+import math
+import os
+from pathlib import Path
 import pandas as pd
 from data_provider.tdx_board_mapping import get_boards_by_category
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from src.got.board_filter import is_noise_board as _is_noise_board
 from src.got.schemas import DataQuality, MarketContext, SectorDetail
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 import logging
 from src.got.node2.constants import PHASE_FETCH_BUDGET, _CATEGORY_GROUP, _CONCURRENT_FETCHES, _FRAME_GROUP, _KLINE_LOOKBACK_DAYS, _LAUNCH_MISSING_MAX_RATIO, _LAUNCH_UNIVERSE_MIN, _LIFECYCLE_CAL_LOOKBACK_DAYS, _QUICK_TOP_N, _build_frame_group
 
 logger = logging.getLogger(__name__)
+
+# =============================================================================
+# 同花顺板块热度历史（Batch 3 / Item 3）
+# =============================================================================
+
+THS_HOT_SECTOR_HISTORY_PATH = Path("data/got_timeseries/ths_hot_sector_history.json")
+_THS_HOT_SECTOR_MAX_DATES = 30
+
+
+def _coerce_iso_date(value: Any) -> date:
+    """date/datetime/ISO 字符串 → date；非法值 fail-open 到今日。"""
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value or "").strip()[:10]
+    if text:
+        try:
+            return date.fromisoformat(text)
+        except ValueError:
+            pass
+    return date.today()
+
+
+def _finite_float(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(out):
+        return None
+    return out
+
+
+def _previous_trading_day(
+    as_of: date,
+    is_trading_day: Any = None,
+) -> date:
+    """返回 as_of 前最近交易日；默认仅按周末休市（fail-open），可注入日历判定。"""
+    checker = is_trading_day
+    if checker is None:
+        def checker(day: date) -> bool:  # type: ignore[no-redef]
+            return day.weekday() < 5
+    candidate = as_of - timedelta(days=1)
+    for _ in range(30):
+        try:
+            if bool(checker(candidate)):
+                return candidate
+        except Exception:  # noqa: BLE001 — 日历判定失败 fail-open 到自然日前一日
+            return as_of - timedelta(days=1)
+        candidate -= timedelta(days=1)
+    return as_of - timedelta(days=1)
+
+
+def build_ths_hot_sector_snapshot(
+    sectors: Any,
+    as_of: Any,
+    history: Optional[Mapping[str, Any]] = None,
+    *,
+    is_trading_day: Any = None,
+) -> tuple[dict, dict]:
+    """构建单日同花顺板块热度快照并合并历史（保留最近 30 个日期）。
+
+    Args:
+        sectors: ``[{name, rate/heat}, ...]`` 或 ``{name: heat}`` 映射
+        as_of: 快照日期（date / ISO 字符串）
+        history: 既有历史 ``{YYYY-MM-DD: {板块名: {heat, rank, consecutive_days, ...}}}``
+        is_trading_day: 可选交易日判定函数（默认仅跳过周末）
+
+    Returns:
+        ``(snapshot, updated_history)``；snapshot 为 ``{板块名: 指标字典}``，按热度降序排名。
+    """
+    day = _coerce_iso_date(as_of)
+    day_key = day.isoformat()
+
+    # 归一化输入 → {板块名: 热度}
+    heat_map: dict[str, float] = {}
+    if isinstance(sectors, Mapping):
+        for raw_name, raw_value in sectors.items():
+            name = str(raw_name or "").strip()
+            if not name:
+                continue
+            if isinstance(raw_value, Mapping):
+                raw_value = raw_value.get("heat", raw_value.get("rate"))
+            heat = _finite_float(raw_value)
+            if heat is not None:
+                heat_map[name] = heat
+    elif sectors:
+        for item in sectors:
+            if not isinstance(item, Mapping):
+                continue
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            raw = item.get("rate")
+            if _finite_float(raw) is None:
+                raw = item.get("heat")
+            heat = _finite_float(raw)
+            if heat is not None:
+                heat_map[name] = heat
+
+    # 仅当历史最新日期恰为「上一交易日」时才做连续/环比计算，否则自然断档重置
+    prev_snapshot: Mapping[str, Any] = {}
+    if isinstance(history, Mapping):
+        earlier: list[tuple[date, Mapping[str, Any]]] = []
+        for raw_key, row in history.items():
+            if not isinstance(row, Mapping):
+                continue
+            try:
+                row_day = date.fromisoformat(str(raw_key)[:10])
+            except ValueError:
+                continue
+            if row_day < day:
+                earlier.append((row_day, row))
+        if earlier:
+            last_day, last_row = max(earlier, key=lambda item: item[0])
+            expected_prev = _previous_trading_day(day, is_trading_day)
+            if last_day == expected_prev:
+                prev_snapshot = last_row
+
+    snapshot: dict[str, dict] = {}
+    ranked = sorted(heat_map.items(), key=lambda item: (-item[1], item[0]))
+    for rank, (name, heat) in enumerate(ranked, start=1):
+        prev_row = prev_snapshot.get(name)
+        prev_heat: Optional[float] = None
+        consecutive_days = 1
+        if isinstance(prev_row, Mapping):
+            prev_consec = _finite_float(prev_row.get("consecutive_days"))
+            base = max(1, int(prev_consec)) if prev_consec is not None else 1
+            consecutive_days = base + 1
+            prev_heat = _finite_float(prev_row.get("heat"))
+
+        heat_change_ratio = None
+        heat_change_pct = None
+        if prev_heat is not None and prev_heat > 0:
+            ratio_raw = _finite_float(heat / prev_heat)
+            if ratio_raw is not None:
+                heat_change_ratio = round(ratio_raw, 4)
+                pct_raw = _finite_float((ratio_raw - 1.0) * 100.0)
+                if pct_raw is not None:
+                    heat_change_pct = round(pct_raw, 4)
+
+        snapshot[name] = {
+            "heat": round(float(heat), 4),
+            "rank": int(rank),
+            "consecutive_days": int(consecutive_days),
+            "heat_change_ratio": heat_change_ratio,
+            "heat_change_pct": heat_change_pct,
+        }
+
+    updated_history: dict[str, dict] = {}
+    if isinstance(history, Mapping):
+        for raw_key, row in history.items():
+            if not isinstance(row, Mapping):
+                continue
+            try:
+                row_day = date.fromisoformat(str(raw_key)[:10])
+            except ValueError:
+                continue
+            updated_history[row_day.isoformat()] = dict(row)
+    updated_history[day_key] = snapshot
+    ordered_days = sorted(updated_history.items(), key=lambda item: item[0])
+    updated_history = dict(ordered_days[-_THS_HOT_SECTOR_MAX_DATES:])
+    return snapshot, updated_history
+
+
+def load_ths_hot_sector_history(path: Any = None) -> dict:
+    """读取同花顺板块热度历史；缺失/损坏/异常 fail-open 返回 {}。"""
+    p = Path(path) if path is not None else THS_HOT_SECTOR_HISTORY_PATH
+    try:
+        if not p.exists():
+            return {}
+        payload = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001 — 旁路历史读取失败不阻断 Node 2
+        logger.warning("[Node 2] 同花顺板块热度历史读取失败（fail-open）: %s", exc)
+        return {}
+    if not isinstance(payload, Mapping):
+        return {}
+    history: dict[str, dict] = {}
+    for raw_key, row in payload.items():
+        if not isinstance(row, Mapping):
+            continue
+        try:
+            row_day = date.fromisoformat(str(raw_key)[:10])
+        except ValueError:
+            continue
+        history[row_day.isoformat()] = {
+            str(name): dict(metrics) if isinstance(metrics, Mapping) else metrics
+            for name, metrics in row.items()
+        }
+    return history
+
+
+def save_ths_hot_sector_history(history: Mapping[str, Any], path: Any = None) -> bool:
+    """原子写盘（tmp + os.replace），保留最近 30 个日期；失败 fail-open 返回 False。"""
+    p = Path(path) if path is not None else THS_HOT_SECTOR_HISTORY_PATH
+    tmp: Optional[Path] = None
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        clean: dict[str, dict] = {}
+        if isinstance(history, Mapping):
+            for raw_key, row in history.items():
+                if not isinstance(row, Mapping):
+                    continue
+                try:
+                    row_day = date.fromisoformat(str(raw_key)[:10])
+                except ValueError:
+                    continue
+                clean[row_day.isoformat()] = dict(row)
+        ordered_days = sorted(clean.items(), key=lambda item: item[0])
+        clean = dict(ordered_days[-_THS_HOT_SECTOR_MAX_DATES:])
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(
+            json.dumps(clean, ensure_ascii=False, sort_keys=True, indent=2),
+            encoding="utf-8",
+        )
+        os.replace(tmp, p)
+        return True
+    except Exception as exc:  # noqa: BLE001 — 旁路历史写盘失败不阻断 Node 2
+        logger.warning("[Node 2] 同花顺板块热度历史写入失败（fail-open）: %s", exc)
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:  # noqa: BLE001
+                pass
+        return False
 
 
 class DataMixin:
@@ -732,10 +964,11 @@ class DataMixin:
         )
         return details, coverage
 
-    async def _fetch_ths_hot_sectors(self) -> dict[str, float]:
+    async def _fetch_ths_hot_sectors(self, as_of: Optional[date] = None) -> dict[str, float]:
         """获取同花顺板块热度排行，返回 {板块名: 热度值} 字典。
 
         作为板块强度评分的辅助维度：高热度板块获得情绪加成。
+        旁路：按日写入板块热度历史（含排名/连续天数/热度环比），失败 fail-open。
         降级：采集失败返回空字典（不影响主流程）。
         """
         try:
@@ -749,11 +982,21 @@ class DataMixin:
             # 转为 {板块名: 热度值} 字典
             hot_map = {s["name"]: s["rate"] for s in sectors if s.get("name")}
             logger.info("[Node 2] 同花顺板块热度: %d 条", len(hot_map))
-            return hot_map
-
         except Exception as exc:
             logger.warning("[Node 2] 同花顺板块热度采集失败: %s", exc)
             return {}
+
+        # 历史快照旁路：任何异常都不影响 raw hot_map 返回
+        try:
+            day = as_of or date.today()
+            history = load_ths_hot_sector_history()
+            _snapshot, updated_history = build_ths_hot_sector_snapshot(
+                sectors, day, history=history,
+            )
+            save_ths_hot_sector_history(updated_history)
+        except Exception as exc:  # noqa: BLE001 — 历史旁路 fail-open
+            logger.warning("[Node 2] 同花顺板块热度历史快照失败（fail-open）: %s", exc)
+        return hot_map
 
     @staticmethod
     def _match_board_code(name: str, name_to_code: dict[str, str]) -> Optional[str]:

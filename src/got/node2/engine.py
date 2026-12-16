@@ -72,7 +72,13 @@ class SectorAnalysisNode(Node2Constants, DataMixin, FeaturesMixin, LifecycleMixi
             self._fetcher_manager = DataFetcherManager()
         return self._fetcher_manager
 
-    async def run(self, market_context: MarketContext, holdings=None) -> SectorContext:
+    async def run(
+        self,
+        market_context: MarketContext,
+        holdings=None,
+        as_of: Optional[date] = None,
+        bar_complete: bool = True,
+    ) -> SectorContext:
         """执行板块分析。
 
         流程：获取数据 → 5维强度 → 启动信号 → 过热信号 → 状态判定 → 分级 → 生命周期 → LLM reasoning
@@ -80,11 +86,14 @@ class SectorAnalysisNode(Node2Constants, DataMixin, FeaturesMixin, LifecycleMixi
         holdings: H1 持仓上下文（`src.got.holdings_context.HoldingsContext`，None=无持仓诉求）。
         仅用于「持仓板块兜底追踪」：诉求板块若未被当日候选集覆盖，补拉 K 线单独评分，
         结果落 `holdings_sectors`/`holdings_coverage`，**不参与**主线/埋伏分类与截面排名分母。
+        as_of: 业务日（缺省 = date.today()）；补齐历史日时所有持久化/供数/日历均跟随业务日。
+        bar_complete: 当日 bar 是否完整；透传生命周期证据，盘中 False 只推进日历年龄。
         """
         if self.use_mock:
             logger.info("[Node 2] 使用 mock 数据")
             return self._mock_output()
 
+        business_date = as_of or date.today()
         logger.info("[Node 2] 开始真实板块分析...")
 
         quality = DataQuality()
@@ -109,7 +118,7 @@ class SectorAnalysisNode(Node2Constants, DataMixin, FeaturesMixin, LifecycleMixi
                 )
 
             # Step 1.5: 加载板块趋势历史（跨日连续性）
-            prev_trends = self._load_all_sector_trends(sectors_raw)
+            prev_trends = self._load_all_sector_trends(sectors_raw, as_of=business_date)
 
             # Step 1.51: 连续相位运行期缓存（enabled）
             # 交易日历一次性构造（覆盖最早锚日..今日），不逐板块扫描日历
@@ -119,7 +128,7 @@ class SectorAnalysisNode(Node2Constants, DataMixin, FeaturesMixin, LifecycleMixi
             for trend in prev_trends.values():
                 anchors.append(trend.get("lifecycle_anchor_date"))
                 anchors.append(trend.get("wave_start_date"))
-            self._ensure_lifecycle_calendar(anchors, date.today())
+            self._ensure_lifecycle_calendar(anchors, business_date)
 
             # Step 1.52: 成分股涨跌幅批量预取（v2 过热 D7/D9 数据源，计划 §4.1）
             # 只对前日 actionable + 今日大涨板块预取，失败降级为代理口径
@@ -208,6 +217,8 @@ class SectorAnalysisNode(Node2Constants, DataMixin, FeaturesMixin, LifecycleMixi
                     market_direction=early_direction,
                     all_scores_today=all_scores_today,
                     vol20_pct=vol20_pct_by_code.get(sector_info["code"]),
+                    as_of=business_date,
+                    bar_complete=bar_complete,
                 )
                 if detail is not None:
                     analyzed.append(detail)
@@ -245,7 +256,7 @@ class SectorAnalysisNode(Node2Constants, DataMixin, FeaturesMixin, LifecycleMixi
                 _supply_date = (
                     os.getenv("GOT_DEFENSIVE_SUPPLY_DATE")
                     or os.getenv("GOT_NODE2_TIER_DATE")
-                    or date.today()
+                    or business_date
                 )
                 _supply = load_supply_snapshot(_supply_date)
                 if _supply is not None:
@@ -302,7 +313,7 @@ class SectorAnalysisNode(Node2Constants, DataMixin, FeaturesMixin, LifecycleMixi
             try:
                 fe_report = await family_embed.resolve_family_overrides(
                     [{"code": s.code, "name": s.name} for s in analyzed],
-                    date.today(),
+                    business_date,
                     min_score=fe_min_score,
                     min_margin=fe_min_margin,
                 )
@@ -428,6 +439,8 @@ class SectorAnalysisNode(Node2Constants, DataMixin, FeaturesMixin, LifecycleMixi
             self._save_sector_trends(
                 analyzed,
                 lifecycle_override=self._raw_lifecycle_by_code,
+                as_of=business_date,
+                bar_complete=bar_complete,
             )
 
             # Step 4: LLM 生成 reasoning
@@ -507,6 +520,8 @@ class SectorAnalysisNode(Node2Constants, DataMixin, FeaturesMixin, LifecycleMixi
         market_direction: str = "分化",
         all_scores_today: Optional[list[float]] = None,
         vol20_pct: Optional[float] = None,
+        as_of: Optional[date] = None,
+        bar_complete: bool = True,
     ) -> Optional[SectorDetail]:
         """对单个板块执行特征计算：强度 → RRG → 相位 → 风险/车道标签。
 
@@ -519,6 +534,8 @@ class SectorAnalysisNode(Node2Constants, DataMixin, FeaturesMixin, LifecycleMixi
             ths_hot_sectors: 同花顺板块热度字典 {板块名: 热度值}（辅助加成）
             all_scores_today: 当日全部板块 strength_score（供 RRG RS-Ratio 截面排名）
             vol20_pct: 当日 matched 候选集内的 vol20 截面分位（P1 启动条件；None=不启动）
+            as_of: 业务日（缺省 = date.today()）；生命周期证据 trade_date
+            bar_complete: 当日 bar 是否完整；透传生命周期证据
         """
         klines = sector_info.get("klines", [])
         df = self._klines_to_df(klines)
@@ -556,7 +573,7 @@ class SectorAnalysisNode(Node2Constants, DataMixin, FeaturesMixin, LifecycleMixi
         launch = self._detect_launch_signal(df, sector_info, market_direction=market_direction)
 
         # 4) 相位时间输入 → 一次过热 → 破位输入 → 相位转移 → 风险状态
-        trade_date = date.today()
+        trade_date = as_of or date.today()
         calendar = self._lifecycle_calendar or []
         r5_pct = sector_info.get("r5_pct")
         trend_window = self._measure_trend_window(df, r5_pct=r5_pct)
@@ -565,11 +582,11 @@ class SectorAnalysisNode(Node2Constants, DataMixin, FeaturesMixin, LifecycleMixi
         legacy_wave_start = (prev_trend or {}).get("wave_start_date")
         legacy_mainline_days = (prev_trend or {}).get("mainline_days")
         # 时间输入只用 anchor/日历（不含当日风险判定，避免与 break_signals 循环）
-        # Node 2 固定 13:20 盘中执行；P1 按当日快照评估，bar_complete 只作归档
-        # meta 标记，不作启动闸门（用户裁决 2026-11-10）。
+        # bar_complete 由编排器按业务日与当前时刻计算：盘中 False 仅推进日历年龄，
+        # 不把未收盘 bar 当完整观测（用户裁决 2026-11-10）。
         seed = build_lifecycle_evidence(
             trade_date,
-            bar_complete=True,
+            bar_complete=bar_complete,
             trend_window=trend_window,
             r5_pct=r5_pct,
             vol20_pct=vol20_pct,
@@ -608,7 +625,7 @@ class SectorAnalysisNode(Node2Constants, DataMixin, FeaturesMixin, LifecycleMixi
         is_defensive = self._check_defensive(sector_info, market_context, df, strength_score)
         lifecycle_evidence = build_lifecycle_evidence(
             trade_date,
-            bar_complete=True,
+            bar_complete=bar_complete,
             trend_window=trend_window,
             r5_pct=r5_pct,
             vol20_pct=vol20_pct,

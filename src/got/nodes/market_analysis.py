@@ -15,7 +15,8 @@ Node 1: 大盘分析节点
 
 import asyncio
 import logging
-from datetime import datetime
+import os
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Dict, Optional, Tuple
 
 import numpy as np
@@ -36,6 +37,156 @@ from src.got.schemas import (
 from src.got.indicators import calculate_all_indicators, clip
 
 logger = logging.getLogger(__name__)
+
+
+# Node 1 盘中 T-0 未收盘日线量价口径策略
+INTRADAY_BAR_POLICY_ENV = "GOT_NODE1_INTRADAY_BAR_POLICY"
+INTRADAY_BAR_POLICIES = ("exclude", "scale", "keep")
+DEFAULT_INTRADAY_BAR_POLICY = "exclude"
+DEFAULT_INTRADAY_VOLUME_SCALE = 0.75
+
+_SHANGHAI_TZ = timezone(timedelta(hours=8), "Asia/Shanghai")
+_MARKET_OPEN = time(9, 30)
+_MORNING_CLOSE = time(11, 30)
+_AFTERNOON_OPEN = time(13, 0)
+_MARKET_CLOSE = time(15, 0)
+# 上午成交通常更集中；权重校准使 13:30 对应 0.75 的日内成交量进度
+_MORNING_SESSION_WEIGHT = 2.0 / 3.0
+_AFTERNOON_SESSION_WEIGHT = 1.0 / 3.0
+
+
+def _now_shanghai() -> datetime:
+    return datetime.now(_SHANGHAI_TZ)
+
+
+def _to_shanghai_datetime(value: datetime) -> datetime:
+    """将 datetime 转为上海时区；naive 输入按上海本地时间解释。"""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=_SHANGHAI_TZ)
+    return value.astimezone(_SHANGHAI_TZ)
+
+
+def _normalize_as_of_date(as_of: Optional[date]) -> Optional[date]:
+    if as_of is None:
+        return None
+    if isinstance(as_of, datetime):
+        return as_of.date()
+    return as_of
+
+
+def get_node1_intraday_bar_policy() -> str:
+    """读取 GOT_NODE1_INTRADAY_BAR_POLICY；缺省/非法值回退 exclude。"""
+    raw = os.environ.get(INTRADAY_BAR_POLICY_ENV)
+    if raw is None or not raw.strip():
+        return DEFAULT_INTRADAY_BAR_POLICY
+    value = raw.strip().lower()
+    if value in INTRADAY_BAR_POLICIES:
+        return value
+    logger.warning(
+        f"[Node 1] 未知 {INTRADAY_BAR_POLICY_ENV}={raw!r}，回退为 {DEFAULT_INTRADAY_BAR_POLICY}"
+    )
+    return DEFAULT_INTRADAY_BAR_POLICY
+
+
+def _minutes_since(t: time, start_hour: int, start_minute: int) -> float:
+    current = t.hour * 60 + t.minute + t.second / 60.0 + t.microsecond / 60_000_000.0
+    return current - (start_hour * 60 + start_minute)
+
+
+def _trading_session_progress(now: Optional[datetime] = None) -> float:
+    """A 股交易时段进度（0~1），13:30 → 0.75。
+
+    now 缺失时返回确定性默认值 0.75。
+    """
+    if now is None:
+        return DEFAULT_INTRADAY_VOLUME_SCALE
+    t = _to_shanghai_datetime(now).time()
+    if t < _MARKET_OPEN:
+        return 0.0
+    if t <= _MORNING_CLOSE:
+        return (_minutes_since(t, 9, 30) / 120.0) * _MORNING_SESSION_WEIGHT
+    if t < _AFTERNOON_OPEN:
+        return _MORNING_SESSION_WEIGHT
+    if t <= _MARKET_CLOSE:
+        return _MORNING_SESSION_WEIGHT + (
+            _minutes_since(t, 13, 0) / 120.0
+        ) * _AFTERNOON_SESSION_WEIGHT
+    return 1.0
+
+
+def _resolve_t0_bar_complete(
+    as_of: Optional[date] = None,
+    bar_complete: Optional[bool] = None,
+    now: Optional[datetime] = None,
+) -> bool:
+    """解析 T-0 日线是否已收盘。
+
+    - 显式 bar_complete 优先。
+    - 否则仅当 as_of 为今天且上海本地时间早于 15:00 时视为未收盘；
+      过去日期一律视为已收盘。
+    """
+    if bar_complete is not None:
+        return bool(bar_complete)
+    now_sh = _to_shanghai_datetime(now) if now is not None else _now_shanghai()
+    today = now_sh.date()
+    business_date = _normalize_as_of_date(as_of) or today
+    if business_date != today:
+        return True
+    return now_sh.time() >= _MARKET_CLOSE
+
+
+def _get_last_bar_date(df: Optional[pd.DataFrame]) -> Optional[date]:
+    if df is None or len(df) == 0 or "date" not in df.columns:
+        return None
+    raw = df["date"].iloc[-1]
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    try:
+        ts = pd.to_datetime(raw, errors="coerce")
+    except (TypeError, ValueError):
+        return None
+    if pd.isna(ts):
+        return None
+    return ts.date()
+
+
+def _is_t0_bar_incomplete(
+    df: Optional[pd.DataFrame],
+    as_of: Optional[date] = None,
+    bar_complete: Optional[bool] = None,
+    now: Optional[datetime] = None,
+) -> bool:
+    """最后一根 K 线是否为业务日 T-0 且尚未收盘。"""
+    now_sh = _to_shanghai_datetime(now) if now is not None else _now_shanghai()
+    business_date = _normalize_as_of_date(as_of) or now_sh.date()
+    if _get_last_bar_date(df) != business_date:
+        return False
+    return not _resolve_t0_bar_complete(business_date, bar_complete, now_sh)
+
+
+def _resolve_intraday_volume_price_settings(
+    df: Optional[pd.DataFrame],
+    *,
+    business_as_of: date,
+    t0_bar_complete: bool,
+    policy: str,
+    now: Optional[datetime] = None,
+) -> Tuple[bool, Optional[float]]:
+    """返回 (exclude_last_bar, last_bar_volume_scale) 供量价指标使用。"""
+    if policy == "keep" or t0_bar_complete:
+        return False, None
+    if _get_last_bar_date(df) != business_as_of:
+        return False, None
+    if policy == "exclude":
+        return True, None
+    if policy == "scale":
+        scale = _trading_session_progress(now)
+        if scale <= 0:
+            scale = 0.05
+        return False, scale
+    return False, None
 
 
 # 指数配置
@@ -75,17 +226,34 @@ class MarketAnalysisNode:
             self._fetcher = DataFetcherManager()
         return self._fetcher
 
-    async def run(self) -> MarketContext:
-        """执行大盘分析"""
+    async def run(
+        self,
+        as_of: Optional[date] = None,
+        bar_complete: Optional[bool] = None,
+    ) -> MarketContext:
+        """执行大盘分析。
+
+        as_of/bar_complete 用于识别业务日 T-0 未收盘日线，兼容无参调用。
+        """
         if self.use_mock:
             logger.info("[Node 1] 使用 mock 数据")
             return self._mock_output()
 
         logger.info("[Node 1] 获取真实数据")
-        return await self._run_real()
+        return await self._run_real(as_of=as_of, bar_complete=bar_complete)
 
-    async def _run_real(self) -> MarketContext:
+    async def _run_real(
+        self,
+        as_of: Optional[date] = None,
+        bar_complete: Optional[bool] = None,
+    ) -> MarketContext:
         """真实数据逻辑"""
+        now_sh = _now_shanghai()
+        business_as_of = _normalize_as_of_date(as_of) or now_sh.date()
+        intraday_policy = get_node1_intraday_bar_policy()
+        t0_bar_complete = _resolve_t0_bar_complete(
+            business_as_of, bar_complete, now_sh
+        )
         fetcher = self._get_fetcher()
         available_fields = []
         missing_fields = []
@@ -110,19 +278,43 @@ class MarketAnalysisNode:
         if not index_data:
             raise RuntimeError("无法获取任何指数数据")
 
-        # Step 2: 计算各指数技术指标
+        # Step 2: 计算各指数技术指标（T-0 未收盘日线按策略调整量价口径）
+        volume_price_settings = {}
+        for code, df in index_data.items():
+            volume_price_settings[code] = _resolve_intraday_volume_price_settings(
+                df,
+                business_as_of=business_as_of,
+                t0_bar_complete=t0_bar_complete,
+                policy=intraday_policy,
+                now=now_sh,
+            )
+
         indicator_results = {}
         for code, df in index_data.items():
             try:
-                indicators = calculate_all_indicators(df)
+                exclude_last_bar, last_bar_volume_scale = volume_price_settings[code]
+                indicators = calculate_all_indicators(
+                    df,
+                    exclude_last_bar=exclude_last_bar,
+                    last_bar_volume_scale=last_bar_volume_scale,
+                )
                 indicator_results[code] = indicators
             except Exception as e:
                 logger.error(f"计算指数 {code} 指标失败: {e}")
 
         # Step 3: 风格组合并
-        tech_growth = self._aggregate_style_group("tech_growth", indicator_results, index_data)
-        mid_small_cap = self._aggregate_style_group("mid_small_cap", indicator_results, index_data)
-        large_cap = self._aggregate_style_group("large_cap", indicator_results, index_data)
+        tech_growth = self._aggregate_style_group(
+            "tech_growth", indicator_results, index_data,
+            volume_price_settings=volume_price_settings,
+        )
+        mid_small_cap = self._aggregate_style_group(
+            "mid_small_cap", indicator_results, index_data,
+            volume_price_settings=volume_price_settings,
+        )
+        large_cap = self._aggregate_style_group(
+            "large_cap", indicator_results, index_data,
+            volume_price_settings=volume_price_settings,
+        )
 
         # Step 4: 多时间框架 mini GOT（科技成长）— score 级矛盾检测
         timeframe_got = self._aggregate_timeframe_signals(
@@ -303,7 +495,13 @@ class MarketAnalysisNode:
 
         return None
 
-    def _aggregate_style_group(self, style: str, indicator_results: dict, index_data: dict) -> dict:
+    def _aggregate_style_group(
+        self,
+        style: str,
+        indicator_results: dict,
+        index_data: dict,
+        volume_price_settings: Optional[dict] = None,
+    ) -> dict:
         """风格组合并：加权平均 + 一致性折扣"""
         config = INDEX_CONFIG[style]
         indices = config["indices"]
@@ -370,7 +568,14 @@ class MarketAnalysisNode:
         # 多时间框架信号：用不同 lookback 独立计算
         first_df = index_data.get(first_code)
         if first_df is not None:
-            signals = self._calculate_timeframe_signals(first_df)
+            exclude_last_bar, last_bar_volume_scale = (
+                volume_price_settings or {}
+            ).get(first_code, (False, None))
+            signals = self._calculate_timeframe_signals(
+                first_df,
+                exclude_last_bar=exclude_last_bar,
+                last_bar_volume_scale=last_bar_volume_scale,
+            )
         else:
             signals = TimeframeSignals(
                 short_term=Signal(trend="neutral", score=0.0),
@@ -396,7 +601,13 @@ class MarketAnalysisNode:
             ),
         }
 
-    def _calculate_timeframe_signals(self, df: pd.DataFrame) -> TimeframeSignals:
+    def _calculate_timeframe_signals(
+        self,
+        df: pd.DataFrame,
+        *,
+        exclude_last_bar: bool = False,
+        last_bar_volume_scale: Optional[float] = None,
+    ) -> TimeframeSignals:
         """计算多时间框架信号：用完整数据，不同框架用不同参数敏感度"""
         from src.got.indicators import (
             calculate_ma_alignment_score,
@@ -415,7 +626,12 @@ class MarketAnalysisNode:
             macd_score = calculate_macd_score(df)
 
             # 量价：用不同 recent_days 观察近期行为
-            volume_price_score = calculate_volume_price_score(df, lookback=recent_days)
+            volume_price_score = calculate_volume_price_score(
+                df,
+                lookback=recent_days,
+                exclude_last_bar=exclude_last_bar,
+                last_bar_volume_scale=last_bar_volume_scale,
+            )
 
             # 布林带：用完整数据
             bollinger_score = calculate_bollinger_score(df)

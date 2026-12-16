@@ -404,20 +404,42 @@ def calculate_macd_score(df: pd.DataFrame) -> float:
     return clip(score, -1.0, 1.0)
 
 
-def calculate_volume_price_score(df: pd.DataFrame, lookback: int = 5) -> float:
+def calculate_volume_price_score(
+    df: pd.DataFrame,
+    lookback: int = 5,
+    *,
+    exclude_last_bar: bool = False,
+    last_bar_volume_scale: Optional[float] = None,
+) -> float:
     """
     量价关系评分
 
     - 放量上涨 / 缩量回调 → +1
     - 放量下跌 / 缩量反弹 → -1
     - 缩量横盘 → 0
+
+    盘中半日 K 线处理（默认关闭，保持既有输出）：
+    - exclude_last_bar=True：丢弃最后一根（未收盘 T-0）K 线后重新计算，
+      要求剩余数据仍满足 lookback+1，否则返回 0.0。
+    - last_bar_volume_scale>0：将最后一根 K 线成交量除以会话进度比例
+      （裁剪到 0.05..1.0）后再计算量比，不修改调用方 DataFrame。
     """
-    if len(df) < lookback + 1:
+    work_df = df.iloc[:-1] if exclude_last_bar else df
+    if len(work_df) < lookback + 1:
         return 0.0
 
-    price_change = df['close'].iloc[-1] - df['close'].iloc[-lookback]
-    volume_avg = df['volume'].rolling(lookback).mean().iloc[-1]
-    volume_current = df['volume'].iloc[-1]
+    price_change = work_df['close'].iloc[-1] - work_df['close'].iloc[-lookback]
+
+    if last_bar_volume_scale is not None and last_bar_volume_scale > 0:
+        scale = clip(float(last_bar_volume_scale), 0.05, 1.0)
+        volume_series = work_df['volume'].astype(float).copy()
+        volume_series.iloc[-1] = volume_series.iloc[-1] / scale
+        volume_avg = volume_series.rolling(lookback).mean().iloc[-1]
+        volume_current = volume_series.iloc[-1]
+    else:
+        volume_avg = work_df['volume'].rolling(lookback).mean().iloc[-1]
+        volume_current = work_df['volume'].iloc[-1]
+
     volume_ratio = volume_current / volume_avg if volume_avg > 0 else 1.0
 
     # 价格趋势
@@ -616,7 +638,12 @@ def bb_width_percentile(df: pd.DataFrame, period: int = 20, lookback: int = 252)
 # 综合指标计算
 # =============================================================================
 
-def calculate_all_indicators(df: pd.DataFrame) -> dict:
+def calculate_all_indicators(
+    df: pd.DataFrame,
+    *,
+    exclude_last_bar: bool = False,
+    last_bar_volume_scale: Optional[float] = None,
+) -> dict:
     """
     计算所有技术指标 + ADX 动态调权
 
@@ -649,7 +676,11 @@ def calculate_all_indicators(df: pd.DataFrame) -> dict:
     ma_score = calculate_ma_alignment_score(df)
     macd_score = calculate_macd_score(df)
     macd_phase = classify_macd_phase(df)
-    volume_price_score = calculate_volume_price_score(df)
+    volume_price_score = calculate_volume_price_score(
+        df,
+        exclude_last_bar=exclude_last_bar,
+        last_bar_volume_scale=last_bar_volume_scale,
+    )
     bollinger_score = calculate_bollinger_score(df)
 
     # 加权求和（4 维）

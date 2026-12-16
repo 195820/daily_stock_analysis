@@ -17,6 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - [改进] **D2 方案 B：13:30 供数改日线 + 13:30 快照代理 `vol_surge_ret_15d`，板块 MA60 位置现算（2026-12-15）**：`src/got/node2/defensive_supply.py` 新增 `compute_daily_vol_surge_proxy`（最近 15 交易日、成交额 Top20% 日收益均值，历史不足保持 `None`，不伪造 0）并在 `build_stock_hygiene` 为缺失日补齐代理；`scripts/collect_intraday_1330_snapshot.py` 新增 `--vol-surge-mode {daily_proxy,30m}`（缺省 `daily_proxy`，30m 仅显式/离线口径），`build_window` 缺省用代理填充 `as_of` 行并保留历史行原值；新增 `compute_board_position_ma60` 自动计算板块 MA60 偏离/截面分位并接入供数表与 `meta`（`status`/`board_position_source`/`vol_surge_basis`/`vol_surge_resolved`），`build_supply` 透传 `board_position`；同步更新 `docs/got/{architecture,verification,plans/GOT_D2_30M_CROWDED_DIVERGENCE_20261210}.md`。
 
+- [修复] **2026-12-16 GOT 时间维度 P0 修复**：Node 3 `zscore_20d` 改为 20 交易日干净窗口（残缺日 `zscore_blocked` 不入基准）；Node 4 `node4_raw_news` 归属读取改为时间戳滚动窗口（T-1 15:00 → T 13:30 上海时间）并上报滚动源 `source_coverage`；统一 `as_of` 贯穿编排/节点并校验 `reconcile` 的 `execution_mode`/`valid_until`（immediate 不过期、conditional 过期判 `expired`），清理清仓后的孤立 thesis；Node 1 新增 `GOT_NODE1_INTRADAY_BAR_POLICY`（缺省 `exclude`，可选 `scale`/`keep`）处理 13:30 未完成 T-0 指数 bar 量价口径。
+
+- [改进] **2026-12-16 GOT 跨日策略供数 P1**：Node 3 状态机输出阶段路径/存续天数/转换与昨日博弈兑现 `game_realization`；Node 4 Pull 证据补齐首见日期、交易日年龄、板块/基准/超额收益与 `priced_in`，日历事件标注 `days_to_event`/`event_phase` 并供 Node 6 渲染；Node 6 新增 `board_memory`（跨日续读）、`wake_episode` 3 日无跟随到期、`lead_lag` 时序标签与结构化 MA60 位置回退，Node 2 供数输出结构化 `ma60_position`/`ma60_bias`/`ma60_bias_pct` 与面板缺口 `meta`。
+
+- [新功能] **2026-12-16 GOT 持仓时间维度与数据厚度 P2**：Node 7 持仓处置新增 `time_stop` / `drift_timeout` / `sector_decay_*` / `catalyst_stale_*`、硬止损 5 交易日选股冷却与持续超配渐进降仓（状态文件 `GOT_NODE7_RISK_STATE_PATH`，缺省 `data/got_node7/risk_state.json`），`decision_plan` 纳入 `execution_mode`/`fill_price`/`executed_at`/`valid_until` 语义；Node 4 商品期货补齐历史连续性/覆盖度门禁与 1d/3d/5d 窗口；Node 5 归档 `sector_heat_series`（Node 2 同花顺板块热度历史 `data/got_timeseries/ths_hot_sector_history.json`）与 `hard_sentiment_series`（`data/got_timeseries/hard_sentiment_series.json`，其中 `broken_board_rate` 为涨停池开板 reopened 占比代理）。
+
 > 2026-12-15 前本地 GOT 历史变更条目已清理，不再披露；历史见 git 记录。
 
 ### 上游同步（daily_stock_analysis 开源主线）

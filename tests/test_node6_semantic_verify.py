@@ -597,3 +597,25 @@ def test_cap_only_dormant_woken_confirming_still_downgrades():
     )
     assert mapping == {"880600": "watch"}
     assert summary["capital_only_downgrade"] == 1
+
+
+def test_build_verify_prompt_exposes_lead_lag_card_and_evidence():
+    cards = [dict(CARDS[0], lead_lag="news_first_early")]
+    index = {
+        "cap:880491": {
+            "board_code": "880491",
+            "kind": "capital",
+            "phase": "confirming",
+            "title": "资金:确认 | 宽度:55% | 3日份额:+1.20%",
+            "source": "capital",
+            "date": "2026-12-09",
+            "summary": "资金确认",
+            "lead_lag": "price_ahead_priced_in",
+        },
+    }
+
+    prompt = build_verify_prompt(cards, EVENTS, CAPITAL, MIGRATION, index)
+
+    assert '"lead_lag": "news_first_early"' in prompt
+    assert "时序: price_ahead_priced_in" in prompt
+    assert "price_ahead_priced_in=价格领先/已计价" in prompt

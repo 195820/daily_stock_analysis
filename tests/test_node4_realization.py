@@ -382,6 +382,171 @@ class TestGetPeadAnalysisReport(unittest.TestCase):
         self.assertIn("drift", report["by_category_tag"])
 
 
+class TestComputeIntervalReturn(unittest.TestCase):
+    """测试纯函数 compute_interval_return 区间收益计算。"""
+
+    def test_percent_return_and_date_filtering(self):
+        """按 [start, end] 过滤，首行 open → 末行 close 计算百分比收益。"""
+        from src.got.catalyst_realization import compute_interval_return
+
+        df = _make_kline_df([
+            ("2026-07-31", 50, 51),    # 区间前，应排除
+            ("2026-08-03", 100, 102),  # start
+            ("2026-08-04", 102, 104),
+            ("2026-08-05", 104, 110),  # end
+            ("2026-08-06", 110, 200),  # 区间后，应排除
+        ])
+        ret = compute_interval_return(df, date(2026, 8, 3), date(2026, 8, 5))
+        self.assertAlmostEqual(ret, (110 - 100) / 100 * 100, places=6)
+
+    def test_no_row_mutation(self):
+        from src.got.catalyst_realization import compute_interval_return
+
+        df = _make_kline_df([
+            ("2026-08-03", 100, 102),
+            ("2026-08-04", 102, 105),
+        ])
+        original = df.copy(deep=True)
+        ret = compute_interval_return(df, date(2026, 8, 3), date(2026, 8, 4))
+        self.assertIsNotNone(ret)
+        self.assertTrue(df.equals(original))
+        self.assertEqual(list(df.columns), ["date", "open", "close"])
+
+    def test_fail_open_none(self):
+        from src.got.catalyst_realization import compute_interval_return
+
+        start, end = date(2026, 8, 3), date(2026, 8, 5)
+        self.assertIsNone(compute_interval_return(None, start, end))
+        self.assertIsNone(compute_interval_return(pd.DataFrame(), start, end))
+        # 区间内不足两行
+        one_row = _make_kline_df([("2026-08-03", 100, 102)])
+        self.assertIsNone(compute_interval_return(one_row, start, end))
+        # 无重叠日期
+        outside = _make_kline_df([
+            ("2026-07-01", 100, 102),
+            ("2026-07-02", 102, 104),
+        ])
+        self.assertIsNone(compute_interval_return(outside, start, end))
+        # 起始 open 非正
+        zero_open = _make_kline_df([
+            ("2026-08-03", 0, 102),
+            ("2026-08-04", 102, 104),
+        ])
+        self.assertIsNone(compute_interval_return(zero_open, start, end))
+        # 非法日期 / 缺列
+        self.assertIsNone(compute_interval_return(
+            _make_kline_df([("2026-08-03", 100, 102), ("2026-08-04", 102, 104)]),
+            "not-a-date", end,
+        ))
+        bad_cols = pd.DataFrame([{"date": "2026-08-03"}])
+        self.assertIsNone(compute_interval_return(bad_cols, start, end))
+
+
+class TestComputeSectorIntervalReturn(unittest.TestCase):
+    """测试 compute_sector_interval_return 基准超额与缓存。"""
+
+    def setUp(self):
+        from src.got.catalyst_realization import CatalystRealizationTracker
+        self.tracker = CatalystRealizationTracker()
+
+    def _sector_df(self):
+        return _make_kline_df([
+            ("2026-07-31", 50, 51),
+            ("2026-08-03", 100, 102),
+            ("2026-08-04", 102, 104),
+            ("2026-08-05", 104, 110),
+            ("2026-08-06", 110, 120),
+        ])
+
+    def test_benchmark_excess_and_caching(self):
+        fetcher = MagicMock()
+        fetcher.get_daily_data.return_value = _make_kline_df([
+            ("2026-08-03", 100, 101),
+            ("2026-08-04", 101, 101),
+            ("2026-08-05", 101, 102),
+        ])
+        with patch.object(
+            self.tracker, "_get_board_code", return_value=("880001", "exact"),
+        ), patch.object(
+            self.tracker, "_fetch_board_kline", return_value=self._sector_df(),
+        ):
+            first = self.tracker.compute_sector_interval_return(
+                "半导体", date(2026, 8, 3), date(2026, 8, 5),
+                fetcher=fetcher,
+            )
+            second = self.tracker.compute_sector_interval_return(
+                "半导体", "2026-08-03", "2026-08-05", fetcher=fetcher,
+            )
+
+        self.assertIsNotNone(first)
+        self.assertAlmostEqual(first["sector_return_pct"], 10.0, places=6)
+        self.assertAlmostEqual(first["benchmark_return_pct"], 2.0, places=6)
+        self.assertAlmostEqual(first["excess_return_pct"], 8.0, places=6)
+        self.assertEqual(first["start_date"], "2026-08-03")
+        self.assertEqual(first["end_date"], "2026-08-05")
+        self.assertEqual(second, first)
+        # 缓存命中：不重复拉取板块/基准 K 线
+        fetcher.get_daily_data.assert_called_once_with("000300.SH", days=14)
+
+    def test_benchmark_unavailable_still_returns_sector(self):
+        fetcher = MagicMock()
+        fetcher.get_daily_data.side_effect = RuntimeError("benchmark down")
+        with patch.object(
+            self.tracker, "_get_board_code", return_value=("880001", "exact"),
+        ), patch.object(
+            self.tracker, "_fetch_board_kline", return_value=self._sector_df(),
+        ):
+            result = self.tracker.compute_sector_interval_return(
+                "半导体", date(2026, 8, 3), date(2026, 8, 5),
+                fetcher=fetcher,
+            )
+
+        self.assertIsNotNone(result)
+        self.assertAlmostEqual(result["sector_return_pct"], 10.0, places=6)
+        self.assertIsNone(result["benchmark_return_pct"])
+        self.assertIsNone(result["excess_return_pct"])
+
+    def test_accepts_board_code_directly(self):
+        fetcher = MagicMock()
+        fetcher.get_daily_data.return_value = _make_kline_df([
+            ("2026-08-03", 100, 100),
+            ("2026-08-05", 100, 100),
+        ])
+        with patch.object(
+            self.tracker, "_fetch_board_kline", return_value=self._sector_df(),
+        ) as fetch_kline:
+            result = self.tracker.compute_sector_interval_return(
+                "880001", date(2026, 8, 3), date(2026, 8, 5),
+                fetcher=fetcher,
+            )
+        self.assertIsNotNone(result)
+        fetch_kline.assert_called_once_with("880001", 14)
+
+    def test_fail_open_on_sector_fetch_error(self):
+        fetcher = MagicMock()
+        with patch.object(
+            self.tracker, "_get_board_code", return_value=("880001", "exact"),
+        ), patch.object(
+            self.tracker, "_fetch_board_kline", side_effect=RuntimeError("kline down"),
+        ):
+            result = self.tracker.compute_sector_interval_return(
+                "半导体", date(2026, 8, 3), date(2026, 8, 5),
+                fetcher=fetcher,
+            )
+        self.assertIsNone(result)
+
+    def test_compute_sector_return_refactored_contract_unchanged(self):
+        with patch.object(
+            self.tracker, "_get_board_code", return_value=("880001", "exact"),
+        ), patch.object(
+            self.tracker, "_fetch_board_kline", return_value=self._sector_df(),
+        ):
+            ret = self.tracker._compute_sector_return(
+                "半导体", date(2026, 8, 3), date(2026, 8, 5),
+            )
+        self.assertAlmostEqual(ret, 10.0, places=6)
+
+
 class TestCatalystRealizationRecordBackwardCompat(unittest.TestCase):
     """测试 CatalystRealizationRecord 新字段向后兼容。"""
 

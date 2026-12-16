@@ -2,8 +2,8 @@
 """Node 7 v2.0 持仓防御（100% 确定性处置 + 局部 LLM 复核纯影子）。
 
 职责边界：
-- ``review_holdings``：纯函数动作表（硬止损 > reduce 告警 > alert 告警 > 默认持有），
-  不做任何 IO，便于单测逐行核对；
+- ``review_holdings``：纯函数动作表（硬止损 > 时间止损/漂移超时 > reduce 告警 >
+  板块衰减/催化过期 > alert 告警 > 默认持有），不做任何 IO，便于单测逐行核对；
 - ``load_open_theses`` / ``apply_thesis_states``：``holding_thesis_snapshots`` 四态
   确定性读写（intact / drift_watch / thesis_broken / closed），失败一律 fail-open；
 - ``review_holdings_llm_shadow``：仅对非硬止损的红灯持仓做局部 LLM 复核留痕，
@@ -22,7 +22,7 @@ import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Iterable, Optional
 
 logger = logging.getLogger(__name__)
@@ -30,6 +30,12 @@ logger = logging.getLogger(__name__)
 SHADOW_ENV_KEY = "GOT_HOLDINGS_LLM_REVIEW_SHADOW"
 _VALID_SHADOW_ACTIONS = {"HOLD", "REDUCE", "EXIT"}
 _VALID_THESIS_STATES = {"intact", "drift_watch", "thesis_broken", "closed"}
+
+# 时间/逻辑止损与板块-催化衰减阈值（交易日口径）
+TIME_STOP_TRADING_DAYS = 20
+DRIFT_TIMEOUT_TRADING_DAYS = 5
+SECTOR_WEAK_REDUCE_DAYS = 3
+_MISSING = object()
 
 
 @dataclass
@@ -43,7 +49,7 @@ class HoldingDecision:
     last_price: float
     pnl_pct_decimal: float
     action: str              # HOLD / REDUCE / EXIT
-    reason_code: str         # stop_loss / watch_reduce / watch_alert / no_alert / reduce_to_zero
+    reason_code: str         # stop_loss / time_stop / drift_timeout / watch_reduce / watch_alert / no_alert / reduce_to_zero / sector_decay_* / catalyst_stale_*
     reason: str
     alert_level: str         # hold / alert / reduce
     freeze_add: bool
@@ -172,25 +178,185 @@ def _thesis_sector_name(thesis: Any) -> str:
     return str(_attr(thesis, "sector_name", "") or "").strip()
 
 
+def _normalize_date(value: Any) -> Optional[date]:
+    """把 date / datetime / ISO 字符串归一化为 ``date``；非法值返回 None。"""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return date.fromisoformat(text)
+        except ValueError:
+            try:
+                return datetime.fromisoformat(text.replace("Z", "+00:00")).date()
+            except ValueError:
+                return None
+    return None
+
+
+def _is_trading_day(check_date: date) -> bool:
+    """周末硬保护；工作日走交易日历，日历异常时按工作日 fail-open。"""
+    if check_date.weekday() >= 5:
+        return False
+    try:
+        from src.core.trading_calendar import is_market_open
+
+        return bool(is_market_open("cn", check_date))
+    except Exception:  # noqa: BLE001 — 日历不可用时按工作日 fail-open
+        return True
+
+
+def _trading_day_age(start: Any, end: Any) -> Optional[int]:
+    """统计 ``(start, end]`` 区间内的交易日数（同日 0，下一交易日 1）。"""
+    start_date = _normalize_date(start)
+    end_date = _normalize_date(end)
+    if start_date is None or end_date is None:
+        return None
+    if end_date <= start_date:
+        return 0
+    age = 0
+    cursor = start_date + timedelta(days=1)
+    while cursor <= end_date:
+        if _is_trading_day(cursor):
+            age += 1
+        cursor += timedelta(days=1)
+    return age
+
+
+def _safe_get(mapping: Any, key: str) -> Any:
+    """Mapping 取值，缺失返回 ``_MISSING``（避免 None 与缺键混淆）。"""
+    if mapping is None or not key:
+        return _MISSING
+    try:
+        getter = getattr(mapping, "get", None)
+        if callable(getter):
+            sentinel = object()
+            value = getter(key, sentinel)
+            return _MISSING if value is sentinel else value
+        if key in mapping:
+            return mapping[key]
+    except Exception:  # noqa: BLE001 — 上下文映射异常按缺失处理
+        return _MISSING
+    return _MISSING
+
+
+def _sector_weak_days(
+    symbol: str,
+    sector_candidates: Iterable[str],
+    sector_weak_days: Any,
+) -> int:
+    """先按 symbol 再按板块名查连续走弱天数；缺失/非法按 0。"""
+    value = _safe_get(sector_weak_days, symbol)
+    if value is _MISSING:
+        for sector in sector_candidates:
+            if not sector:
+                continue
+            value = _safe_get(sector_weak_days, sector)
+            if value is not _MISSING:
+                break
+    if value is _MISSING or value is None:
+        return 0
+    return max(_to_int(value), 0)
+
+
+def _half_reduce_decision(
+    *,
+    symbol: str,
+    name: str,
+    quantity: int,
+    avg_cost: float,
+    last_price: float,
+    pnl_pct: float,
+    alert_level: str,
+    sector_name: str,
+    reduce_reason_code: str,
+    exit_reason_code: str,
+    base_reason: str,
+    freeze_add: bool = False,
+) -> HoldingDecision:
+    """半仓减仓/不足 1 手清仓的统一构造（100 股整手向下取整）。"""
+    reduce_qty = int(quantity * 0.5 / 100) * 100
+    if reduce_qty <= 0 or quantity - reduce_qty < 100:
+        return HoldingDecision(
+            symbol=symbol,
+            name=name,
+            quantity=quantity,
+            avg_cost=avg_cost,
+            last_price=last_price,
+            pnl_pct_decimal=pnl_pct,
+            action="EXIT",
+            reason_code=exit_reason_code,
+            reason=f"{base_reason}，减半后不足 1 手，全部清仓",
+            alert_level=alert_level,
+            freeze_add=freeze_add,
+            reduce_quantity=quantity,
+            target_quantity=0,
+            thesis_state="closed",
+            sector_name=sector_name,
+        )
+    return HoldingDecision(
+        symbol=symbol,
+        name=name,
+        quantity=quantity,
+        avg_cost=avg_cost,
+        last_price=last_price,
+        pnl_pct_decimal=pnl_pct,
+        action="REDUCE",
+        reason_code=reduce_reason_code,
+        reason=(
+            f"{base_reason}，减半仓 {reduce_qty} 股，保留 {quantity - reduce_qty} 股"
+        ),
+        alert_level=alert_level,
+        freeze_add=freeze_add,
+        reduce_quantity=reduce_qty,
+        target_quantity=quantity - reduce_qty,
+        thesis_state="thesis_broken",
+        sector_name=sector_name,
+    )
+
+
 def review_holdings(
     portfolio: Any,
     watch_alerts: Mapping[str, Any],
     stop_loss_threshold: float,
     theses: Optional[Mapping[str, Any]] = None,
     name_resolver: Optional[Any] = None,
+    *,
+    as_of: Optional[date] = None,
+    sector_weak_days: Optional[Mapping[str, int]] = None,
+    catalyst_stale: Optional[Mapping[str, bool]] = None,
 ) -> list[HoldingDecision]:
     """确定性的持仓处置表（无 IO、无 LLM、无随机性）。
 
     严格顺序（命中即返回，不叠加）：
     1. ``pnl < stop_loss_threshold`` → EXIT（stop_loss）；
-    2. 告警 ``reduce`` → 减半仓（100 股向下取整）；减后不足 1 手 → EXIT（reduce_to_zero）；
-    3. 告警 ``alert`` → HOLD + 冻结加仓 + drift_watch；
-    4. 其余 → HOLD（no_alert）+ intact。
+    2. 提供 ``as_of`` + 有效 ``entry_date`` + 交易日年龄 >= 20 且 ``pnl <= 0``
+       → EXIT（time_stop，closed）；
+    3. 提供 ``as_of`` + 有效 ``drift_watch_since`` + 交易日年龄 >= 5
+       → EXIT（drift_timeout，closed）；
+    4. 告警 ``reduce`` → 减半仓（100 股向下取整）；减后不足 1 手 → EXIT（reduce_to_zero）；
+    5. 提供 ``as_of`` + 板块连续走弱 >= 3 个交易日且 ``pnl < 0`` →
+       减半仓（sector_decay_reduce）；不足 1 手 → EXIT（sector_decay_to_zero）；
+    6. 提供 ``as_of`` + 催化过期且 ``pnl < 0`` →
+       减半仓（catalyst_stale_reduce）；不足 1 手 → EXIT（catalyst_stale_to_zero）；
+    7. 告警 ``alert`` → HOLD + 冻结加仓 + drift_watch；
+    8. 其余 → HOLD（no_alert）+ intact。
+
+    ``as_of`` 为 None 时完全关闭 2/3/5/6 新增时间与逻辑路径，保持既有行为。
     """
     alerts = watch_alerts or {}
     thesis_map = theses or {}
     resolver = name_resolver or resolve_holding_name
     threshold = _to_float(stop_loss_threshold, 0.0)
+    as_of_date = _normalize_date(as_of) if as_of is not None else None
+    weak_map = sector_weak_days if isinstance(sector_weak_days, Mapping) else {}
+    stale_map = catalyst_stale if isinstance(catalyst_stale, Mapping) else {}
 
     decisions: list[HoldingDecision] = []
     for position in _merged_positions(portfolio):
@@ -220,6 +386,8 @@ def review_holdings(
         thesis_sector = _thesis_sector_name(thesis)
         sector_name = alert_sector or thesis_sector
         reasons_text = _alert_reasons_text(alert)
+        entry_date = _normalize_date(_attr(thesis, "entry_date", None))
+        drift_since = _normalize_date(_attr(thesis, "drift_watch_since", None))
 
         # 1) 体制硬止损优先，压过一切告警
         if pnl_pct < threshold:
@@ -246,10 +414,14 @@ def review_holdings(
             )
             continue
 
-        # 2) reduce 告警：固定减半仓；减后不足 1 手直接清仓
-        if alert_level == "reduce":
-            reduce_qty = int(quantity * 0.5 / 100) * 100
-            if reduce_qty <= 0 or quantity - reduce_qty < 100:
+        # 2) 时间止损：买入满 20 个交易日仍未盈利（pnl <= 0）
+        if as_of_date is not None and entry_date is not None:
+            age = _trading_day_age(entry_date, as_of_date)
+            if (
+                age is not None
+                and age >= TIME_STOP_TRADING_DAYS
+                and pnl_pct <= 0
+            ):
                 decisions.append(
                     HoldingDecision(
                         symbol=symbol,
@@ -259,10 +431,10 @@ def review_holdings(
                         last_price=last_price,
                         pnl_pct_decimal=pnl_pct,
                         action="EXIT",
-                        reason_code="reduce_to_zero",
+                        reason_code="time_stop",
                         reason=(
-                            f"触发 reduce 告警（{reasons_text or '无明细'}），"
-                            f"减半后不足 1 手，全部清仓"
+                            f"持有满 {age} 个交易日（买入日 {entry_date.isoformat()}）"
+                            f"浮动盈亏 {pnl_pct:.2%} 未转正，触发时间止损，全部清仓"
                         ),
                         alert_level=alert_level,
                         freeze_add=False,
@@ -272,7 +444,15 @@ def review_holdings(
                         sector_name=sector_name,
                     )
                 )
-            else:
+                continue
+
+        # 3) 漂移超时：进入 drift_watch 满 5 个交易日仍未修复
+        if as_of_date is not None and drift_since is not None:
+            drift_age = _trading_day_age(drift_since, as_of_date)
+            if (
+                drift_age is not None
+                and drift_age >= DRIFT_TIMEOUT_TRADING_DAYS
+            ):
                 decisions.append(
                     HoldingDecision(
                         symbol=symbol,
@@ -281,23 +461,99 @@ def review_holdings(
                         avg_cost=avg_cost,
                         last_price=last_price,
                         pnl_pct_decimal=pnl_pct,
-                        action="REDUCE",
-                        reason_code="watch_reduce",
+                        action="EXIT",
+                        reason_code="drift_timeout",
                         reason=(
-                            f"触发 reduce 告警（{reasons_text or '无明细'}），"
-                            f"减半仓 {reduce_qty} 股，保留 {quantity - reduce_qty} 股"
+                            f"进入漂移观察已满 {drift_age} 个交易日"
+                            f"（自 {drift_since.isoformat()} 起），论点未修复，"
+                            f"触发漂移超时，全部清仓"
                         ),
                         alert_level=alert_level,
                         freeze_add=False,
-                        reduce_quantity=reduce_qty,
-                        target_quantity=quantity - reduce_qty,
-                        thesis_state="thesis_broken",
+                        reduce_quantity=quantity,
+                        target_quantity=0,
+                        thesis_state="closed",
                         sector_name=sector_name,
                     )
                 )
+                continue
+
+        # 4) reduce 告警：固定减半仓；减后不足 1 手直接清仓
+        if alert_level == "reduce":
+            decisions.append(
+                _half_reduce_decision(
+                    symbol=symbol,
+                    name=name,
+                    quantity=quantity,
+                    avg_cost=avg_cost,
+                    last_price=last_price,
+                    pnl_pct=pnl_pct,
+                    alert_level=alert_level,
+                    sector_name=sector_name,
+                    reduce_reason_code="watch_reduce",
+                    exit_reason_code="reduce_to_zero",
+                    base_reason=f"触发 reduce 告警（{reasons_text or '无明细'}）",
+                    freeze_add=False,
+                )
+            )
             continue
 
-        # 3) alert 告警：维持持有但冻结加仓，进入漂移观察
+        # 5) 板块衰减：连续走弱 >= 3 个交易日且持仓浮亏 → 减半/清仓
+        if as_of_date is not None and weak_map:
+            weak_days = _sector_weak_days(
+                symbol,
+                (thesis_sector, alert_sector, sector_name),
+                weak_map,
+            )
+            if weak_days >= SECTOR_WEAK_REDUCE_DAYS and pnl_pct < 0:
+                decisions.append(
+                    _half_reduce_decision(
+                        symbol=symbol,
+                        name=name,
+                        quantity=quantity,
+                        avg_cost=avg_cost,
+                        last_price=last_price,
+                        pnl_pct=pnl_pct,
+                        alert_level=alert_level,
+                        sector_name=sector_name,
+                        reduce_reason_code="sector_decay_reduce",
+                        exit_reason_code="sector_decay_to_zero",
+                        base_reason=(
+                            f"所属板块 {sector_name or '未知板块'} 连续 "
+                            f"{weak_days} 个交易日走弱且浮动盈亏 {pnl_pct:.2%} 为负，"
+                            f"触发板块衰减"
+                        ),
+                        freeze_add=True,
+                    )
+                )
+                continue
+
+        # 6) 催化过期：标的催化 stale 且持仓浮亏 → 减半/清仓
+        if as_of_date is not None and stale_map:
+            stale_value = _safe_get(stale_map, symbol)
+            if stale_value is not _MISSING and bool(stale_value) and pnl_pct < 0:
+                decisions.append(
+                    _half_reduce_decision(
+                        symbol=symbol,
+                        name=name,
+                        quantity=quantity,
+                        avg_cost=avg_cost,
+                        last_price=last_price,
+                        pnl_pct=pnl_pct,
+                        alert_level=alert_level,
+                        sector_name=sector_name,
+                        reduce_reason_code="catalyst_stale_reduce",
+                        exit_reason_code="catalyst_stale_to_zero",
+                        base_reason=(
+                            f"催化逻辑过期（catalyst stale）且浮动盈亏 "
+                            f"{pnl_pct:.2%} 为负，触发催化衰减"
+                        ),
+                        freeze_add=True,
+                    )
+                )
+                continue
+
+        # 7) alert 告警：维持持有但冻结加仓，进入漂移观察
         if alert_level == "alert":
             decisions.append(
                 HoldingDecision(
@@ -323,7 +579,7 @@ def review_holdings(
             )
             continue
 
-        # 4) 未命中红灯：默认持有，论点 intact
+        # 8) 未命中红灯：默认持有，论点 intact
         decisions.append(
             HoldingDecision(
                 symbol=symbol,
@@ -563,6 +819,85 @@ def apply_thesis_states(
             except Exception:  # noqa: BLE001
                 pass
 
+    finally:
+        if own_session and session is not None:
+            try:
+                session.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    return result
+
+
+def close_orphan_theses(
+    active_symbols: Iterable[str],
+    as_of: date,
+    session: Any = None,
+) -> dict:
+    """清理不在权威持仓集合中的 open thesis（清仓后的孤立论点）。
+
+    - ``active_symbols`` 为空表示当前无持仓，全部 open thesis 视为孤立行；
+    - 仅置 ``is_open=False`` 与 ``lifecycle_state='closed'``，保留其余复盘字段；
+    - 一律 fail-open：异常仅 ``logger.warning``，返回 ``{closed, symbols, errors}``；
+    - 外部 session 生命周期归调用方（只 flush，不 commit/close）；自身 session 自行
+      commit/close，失败回滚，closed 只反映已提交行数。
+    """
+    as_of_date = _coerce_as_of(as_of)
+    result: dict[str, Any] = {"closed": 0, "symbols": [], "errors": []}
+
+    normalized: set[str] = set()
+    for raw in active_symbols or []:
+        if raw is None:
+            continue
+        symbol = str(raw).strip()
+        if symbol:
+            normalized.add(symbol)
+
+    own_session = session is None
+    try:
+        from src.storage import DatabaseManager, HoldingThesisRecord
+
+        if own_session:
+            session = DatabaseManager().get_session()
+
+        query = session.query(HoldingThesisRecord).filter(
+            HoldingThesisRecord.is_open == True,  # noqa: E712
+        )
+        if normalized:
+            query = query.filter(HoldingThesisRecord.symbol.notin_(sorted(normalized)))
+        rows = query.all()
+
+        closed_symbols: set[str] = set()
+        for row in rows:
+            row.is_open = False
+            row.lifecycle_state = "closed"
+            closed_symbols.add(str(row.symbol))
+            result["closed"] += 1
+
+        if own_session:
+            session.commit()
+        else:
+            session.flush()
+
+        result["symbols"] = sorted(closed_symbols)
+        if result["closed"]:
+            logger.info(
+                "[Node7] 孤立持仓论点已闭环: closed=%d as_of=%s",
+                result["closed"],
+                as_of_date,
+            )
+    except Exception as exc:  # noqa: BLE001 — 清理失败降级，绝不阻断 Phase 2
+        logger.warning(
+            "[Node7] 孤立持仓论点清理失败（降级，不阻塞 Phase 2）: %s", exc
+        )
+        result["errors"].append(str(exc))
+        result["closed"] = 0
+        result["symbols"] = []
+        if own_session and session is not None:
+            try:
+                session.rollback()
+            except Exception:  # noqa: BLE001
+                pass
     finally:
         if own_session and session is not None:
             try:

@@ -26,6 +26,7 @@ LAYER3_KEYS = (
     "flow_ratio",
     "inflow_breadth",
     "zscore_20d",
+    "zscore_20d_n",
     "streak_days",
     "divergence_tag",
     "mapped_sector_name",
@@ -35,6 +36,8 @@ LAYER3_KEYS = (
 )
 
 ZSCORE_MIN_OBS = 5          # 历史自算 z-score 的最少观测数（含当日）
+# z-score 基准最多取最近 20 个干净历史观测（+ 当日 = 最多 21 个观测）。
+ZSCORE_HISTORY_DAYS = 20
 FLOW_SOURCE_THS = "ths_sector"
 FLOW_SOURCE_MISSING = "missing"
 
@@ -140,6 +143,7 @@ def _history_rows(history: Optional[Mapping[str, Any]], code: str) -> list[dict]
 
 
 def _clean_flow_ratios(rows: Sequence[Mapping]) -> list[float]:
+    """升序历史中提取干净 ``flow_ratio``，最多保留最近 ``ZSCORE_HISTORY_DAYS`` 条。"""
     values: list[float] = []
     for row in rows:
         if not row.get("clean"):
@@ -147,6 +151,8 @@ def _clean_flow_ratios(rows: Sequence[Mapping]) -> list[float]:
         ratio = _as_float(row.get("flow_ratio"))
         if ratio is not None:
             values.append(ratio)
+    if len(values) > ZSCORE_HISTORY_DAYS:
+        values = values[-ZSCORE_HISTORY_DAYS:]
     return values
 
 
@@ -165,19 +171,38 @@ def _history_streak(rows: Sequence[Mapping], net: float) -> int:
     return streak
 
 
-def _history_zscore(rows: Sequence[Mapping], current_ratio: Optional[float]) -> Optional[float]:
-    """干净历史 ``flow_ratio`` + 当日观测的样本 z-score（ddof=1）。"""
-    if current_ratio is None:
-        return None
+def _history_observations(
+    rows: Sequence[Mapping], current_ratio: Optional[float]
+) -> list[float]:
+    """干净历史（≤20 条）+ 当日观测；总数最多 21。"""
     observations = _clean_flow_ratios(rows)
-    observations.append(current_ratio)
-    if len(observations) < ZSCORE_MIN_OBS:
+    if current_ratio is not None:
+        observations.append(current_ratio)
+    return observations
+
+
+def _zscore_from_observations(
+    observations: Sequence[float], current_ratio: Optional[float]
+) -> Optional[float]:
+    """对观测样本计算当日 z-score（ddof=1）；样本不足 5 或零方差返回 None。"""
+    if current_ratio is None or len(observations) < ZSCORE_MIN_OBS:
         return None
     mean = sum(observations) / len(observations)
-    variance = sum((value - mean) ** 2 for value in observations) / (len(observations) - 1)
+    variance = sum((value - mean) ** 2 for value in observations) / (
+        len(observations) - 1
+    )
     if variance <= 0:
         return None
     return round((current_ratio - mean) / math.sqrt(variance), 4)
+
+
+def _history_zscore(rows: Sequence[Mapping], current_ratio: Optional[float]) -> Optional[float]:
+    """干净历史 ``flow_ratio``（≤20 条）+ 当日观测的样本 z-score（ddof=1）。"""
+    if current_ratio is None:
+        return None
+    return _zscore_from_observations(
+        _history_observations(rows, current_ratio), current_ratio
+    )
 
 
 # =============================================================================
@@ -292,6 +317,7 @@ def build_layer3_netflow(
 
         # ---- z-score / 连续流入 ----
         zscore: Optional[float] = None
+        zscore_n = 0
         streak: Optional[int] = None
         if net is not None:
             metric_key = _match_name(candidates, metric_rows, metric_index)
@@ -307,7 +333,13 @@ def build_layer3_netflow(
 
                 hist_rows = _history_rows(history, code)
                 if zscore is None:
-                    zscore = _history_zscore(hist_rows, flow_ratio)
+                    observations = _history_observations(hist_rows, flow_ratio)
+                    zscore = _zscore_from_observations(observations, flow_ratio)
+                    zscore_n = len(observations)
+                else:
+                    # 指标行来自旧多日链路，样本数优先用其自带元数据；缺失记 0
+                    metric_n = _as_int(metric_row.get("zscore_20d_n"))
+                    zscore_n = max(0, metric_n) if metric_n is not None else 0
                 if streak is None:
                     streak = _history_streak(hist_rows, net)
             else:
@@ -330,6 +362,7 @@ def build_layer3_netflow(
             "flow_ratio": flow_ratio,
             "inflow_breadth": None,
             "zscore_20d": zscore,
+            "zscore_20d_n": zscore_n,
             "streak_days": streak,
             "divergence_tag": _divergence_tag(net, pct60, board_ret, zscore, streak),
             "mapped_sector_name": mapped_sector_name,

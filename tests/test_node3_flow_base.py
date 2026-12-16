@@ -17,10 +17,15 @@ from unittest.mock import patch
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from src.got.node3.flow_base import (  # noqa: E402
+    V2_HISTORY_DAYS,
     build_layer1_flow,
     build_migration_summary,
     load_board_state_history,
     resolve_board_universe,
+)
+from src.got.node3.netflow import (  # noqa: E402
+    ZSCORE_HISTORY_DAYS,
+    build_layer3_netflow,
 )
 
 LAYER1_KEYS = {
@@ -609,6 +614,24 @@ class TestLoadBoardStateHistory(unittest.TestCase):
         self.assertAlmostEqual(first["leader_ret"], 0.03)
         self.assertAlmostEqual(first["margin_balance"], 5.0)
         self.assertAlmostEqual(first["flow_ratio"], 0.2)
+        self.assertIsNone(first["capital_phase"])
+        self.assertIsNone(first["position_game_tag"])
+
+    def test_exposes_capital_phase_and_position_game_tag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with_phase = self._payload(0.10)
+            state = with_phase["board_capital_state"]["880001"]
+            state["capital_phase"] = "confirming"
+            state["layer2_game"]["position_game_tag"] = "inst_led"
+            self._write(root, "20260105", with_phase)
+            self._write(root, "20260106", self._payload(0.11))
+            hist = load_board_state_history(["880001"], days=6, archive_dir=root)
+        first, second = hist["880001"]
+        self.assertEqual(first["capital_phase"], "confirming")
+        self.assertEqual(first["position_game_tag"], "inst_led")
+        self.assertIsNone(second["capital_phase"])
+        self.assertIsNone(second["position_game_tag"])
 
     def test_days_limit_keeps_latest_ascending(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -633,6 +656,152 @@ class TestLoadBoardStateHistory(unittest.TestCase):
         self.assertEqual(
             load_board_state_history(["880001"], days=0, archive_dir=Path(tempfile.gettempdir())),
             {"880001": []},
+        )
+
+    def test_default_days_remains_six(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for i in range(8):
+                self._write(root, f"202602{i + 1:02d}", self._payload(0.10 + i * 0.001))
+            hist = load_board_state_history(["880001"], archive_dir=root)
+        self.assertEqual(
+            [row["date"] for row in hist["880001"]],
+            ["20260203", "20260204", "20260205", "20260206", "20260207", "20260208"],
+        )
+
+
+class TestLayer3ZscoreHistoryWindow(unittest.TestCase):
+    """Node 3 v2.0 Layer 3：cross-day z-score 使用最多 20 个干净历史观测 + 当日。"""
+
+    BOARD = "880491"
+    BOARD_NAME = "算力"
+    MARKET_TOTAL = 1.0e12
+    AMT_SHARE = 0.05
+    CURRENT_NET = 7.0  # flow_ratio = 7 / (0.05 * 1e12 / 1e8) = 0.014
+    CURRENT_RATIO = 0.014
+
+    def _write(self, root: Path, date_str: str, flow_ratio: float, *, clean: bool = True) -> None:
+        day = root / date_str
+        day.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "status": "normal" if clean else "degraded_industry_only",
+            "data_quality_metrics": {"zscore_blocked": not clean},
+            "board_capital_state": {
+                self.BOARD: {
+                    "layer1_flow": {"amt_share": self.AMT_SHARE},
+                    "layer2_game": {},
+                    "layer3_netflow": {"flow_ratio": flow_ratio},
+                }
+            },
+        }
+        with open(day / "capital.json", "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False)
+
+    def _load(self, root: Path, *, days: int) -> list[dict]:
+        return load_board_state_history(
+            [self.BOARD], days=days, archive_dir=root
+        )[self.BOARD]
+
+    def _layer3(self, history: list[dict]) -> dict:
+        universe = {
+            self.BOARD: {
+                "code": self.BOARD,
+                "name": self.BOARD_NAME,
+                "type": "concept",
+                "supply": None,
+                "today_change": 0.5,
+            }
+        }
+        return build_layer3_netflow(
+            universe,
+            {self.BOARD_NAME: self.CURRENT_NET},
+            layer1={
+                self.BOARD: {
+                    "amt_share": self.AMT_SHARE,
+                    "amt_share_pct_60d": 0.5,
+                    "board_ret": 0.02,
+                }
+            },
+            gates={"concept_ok": True, "zscore_blocked": False},
+            history={self.BOARD: history},
+            market_amount_total=self.MARKET_TOTAL,
+        )[self.BOARD]
+
+    @staticmethod
+    def _expected_zscore(history_ratios: list[float], current: float) -> float:
+        observations = list(history_ratios) + [current]
+        mean = sum(observations) / len(observations)
+        variance = sum((value - mean) ** 2 for value in observations) / (
+            len(observations) - 1
+        )
+        return round((current - mean) / math.sqrt(variance), 4)
+
+    def test_twenty_clean_history_days_plus_current(self):
+        ratios = [round(0.01 * (i + 1), 4) for i in range(20)]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for i, ratio in enumerate(ratios, start=1):
+                self._write(root, f"202601{i:02d}", ratio)
+            history = self._load(root, days=V2_HISTORY_DAYS)
+            row = self._layer3(history)
+        self.assertEqual(len(history), 20)
+        self.assertEqual(row["zscore_20d_n"], 21)
+        self.assertFalse(row["warmup"])
+        self.assertAlmostEqual(
+            row["zscore_20d"],
+            self._expected_zscore(ratios, self.CURRENT_RATIO),
+            places=4,
+        )
+        _assert_finite(row)
+
+    def test_dirty_days_excluded_from_clean_zscore(self):
+        clean_ratios = [round(0.01 * (i + 1), 4) for i in range(20)]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for i, ratio in enumerate(clean_ratios, start=1):
+                self._write(root, f"202601{i:02d}", ratio)
+            for i in range(5):
+                self._write(root, f"202601{21 + i:02d}", 9.0, clean=False)
+            history = self._load(root, days=V2_HISTORY_DAYS)
+            row = self._layer3(history)
+        self.assertEqual(sum(1 for item in history if not item["clean"]), 5)
+        self.assertEqual(row["zscore_20d_n"], 21)
+        self.assertFalse(row["warmup"])
+        self.assertAlmostEqual(
+            row["zscore_20d"],
+            self._expected_zscore(clean_ratios, self.CURRENT_RATIO),
+            places=4,
+        )
+        _assert_finite(row)
+
+    def test_fewer_than_five_clean_observations_stays_warmup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for i, ratio in enumerate((0.01, 0.02, 0.03), start=1):
+                self._write(root, f"202601{i:02d}", ratio)
+            for i in range(2):
+                self._write(root, f"202601{4 + i:02d}", 9.0, clean=False)
+            history = self._load(root, days=V2_HISTORY_DAYS)
+            row = self._layer3(history)
+        # 3 个干净历史 + 当日 = 4 < ZSCORE_MIN_OBS(5)
+        self.assertEqual(row["zscore_20d_n"], 4)
+        self.assertIsNone(row["zscore_20d"])
+        self.assertTrue(row["warmup"])
+
+    def test_more_than_twenty_clean_days_caps_at_latest_twenty(self):
+        ratios = [round(0.01 * (i + 1), 4) for i in range(25)]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for i, ratio in enumerate(ratios, start=1):
+                self._write(root, f"202601{i:02d}", ratio)
+            history = self._load(root, days=V2_HISTORY_DAYS)
+            row = self._layer3(history)
+        self.assertEqual(len(history), 25)
+        self.assertEqual(row["zscore_20d_n"], ZSCORE_HISTORY_DAYS + 1)
+        self.assertAlmostEqual(
+            row["zscore_20d"],
+            self._expected_zscore(ratios[-ZSCORE_HISTORY_DAYS:], self.CURRENT_RATIO),
+            places=4,
         )
 
 
