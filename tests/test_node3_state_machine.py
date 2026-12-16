@@ -250,6 +250,74 @@ class TestBuildBoardStates(unittest.TestCase):
         state = build_board_states(universe, l1, {}, {})["880001"]
         self.assertNotEqual(state["capital_phase"], "confirming")
 
+    def test_confirming_allows_high_pct60_without_volume_expansion(self):
+        universe = {"880001": {"code": "880001", "name": "半导体"}}
+        l1 = {
+            "880001": {
+                "amt_share_delta_3d": 0.01,
+                "amt_share_pct_60d": 0.983,
+                "amt_ratio_20d": 1.193,
+                "pv_confirm_score": 0.3,
+                "board_ret": 0.01,
+                "up_breadth": 0.68,
+                "ex_top2_median_ret": 0.018,
+                "leader_continuity_3d": True,
+            }
+        }
+        state = build_board_states(universe, l1, {}, {})["880001"]
+        self.assertEqual(state["capital_phase"], "confirming")
+
+    def test_high_pct60_with_volume_expansion_stays_climax_or_fading(self):
+        universe = {"880001": {"code": "880001", "name": "半导体"}}
+        base = {
+            "amt_share_delta_3d": 0.01,
+            "amt_share_pct_60d": 0.983,
+            "amt_ratio_20d": 1.5,
+            "pv_confirm_score": 0.3,
+            "board_ret": 0.01,
+            "up_breadth": 0.68,
+            "ex_top2_median_ret": 0.018,
+            "leader_continuity_3d": True,
+        }
+        state = build_board_states(universe, {"880001": base}, {}, {})["880001"]
+        self.assertEqual(state["capital_phase"], "climax")
+        failing = dict(base, board_ret=-0.02, up_breadth=0.3)
+        state = build_board_states(universe, {"880001": failing}, {}, {})["880001"]
+        self.assertEqual(state["capital_phase"], "fading")
+
+    def test_high_pct60_missing_ratio_stays_silent(self):
+        universe = {"880001": {"code": "880001", "name": "半导体"}}
+        l1 = {
+            "880001": {
+                "amt_share_delta_3d": 0.01,
+                "amt_share_pct_60d": 0.983,
+                "pv_confirm_score": 0.3,
+                "board_ret": 0.01,
+                "up_breadth": 0.68,
+                "ex_top2_median_ret": 0.018,
+                "leader_continuity_3d": True,
+            }
+        }
+        state = build_board_states(universe, l1, {}, {})["880001"]
+        self.assertEqual(state["capital_phase"], "silent")
+
+    def test_confirming_high_pct60_leader_false_still_blocked(self):
+        universe = {"880001": {"code": "880001", "name": "半导体"}}
+        l1 = {
+            "880001": {
+                "amt_share_delta_3d": 0.01,
+                "amt_share_pct_60d": 0.983,
+                "amt_ratio_20d": 0.95,
+                "pv_confirm_score": 0.3,
+                "board_ret": 0.01,
+                "up_breadth": 0.68,
+                "ex_top2_median_ret": 0.018,
+                "leader_continuity_3d": False,
+            }
+        }
+        state = build_board_states(universe, l1, {}, {})["880001"]
+        self.assertNotEqual(state["capital_phase"], "confirming")
+
     def test_confirming_beats_probing(self):
         universe = {"880001": {"code": "880001", "name": "半导体"}}
         l1 = {
@@ -764,11 +832,40 @@ class TestSemanticCard(unittest.TestCase):
         card = build_semantic_card(state)
         self.assertLessEqual(len(card), 80)
         self.assertIn("阶段:确认", card)
-        self.assertIn("流动:3日蓄水(占比P72)", card)
+        self.assertIn("净流:3日连入(Z=+1.85)", card)
+        self.assertNotIn("流动:", card)
         for token in ("None", "none", "NaN", "nan", "inf"):
             self.assertNotIn(token, card)
         self.assertFalse(card.endswith("|"))
         self.assertFalse(card.endswith(" "))
+
+    def test_card_truncation_priority_keeps_netflow_and_phase_note(self):
+        state = {
+            "capital_phase": "fading",
+            "phase_note": "distribution_climax",
+            "layer1_flow": {
+                "amt_share_delta_3d": -0.01,
+                "amt_share_pct_60d": 0.92,
+                "up_breadth": 0.68,
+                "ex_top2_median_ret": 0.018,
+            },
+            "layer2_game": {
+                "position_game_tag": "inst_led",
+                "inst_net_buy_count": 4,
+                "margin_growth_1d": 0.04,
+                "block_trade_discount_alert": True,
+            },
+            "layer3_netflow": {
+                "divergence_tag": "distributing",
+                "zscore_20d": -1.4,
+            },
+        }
+        card = build_semantic_card(state)
+        self.assertLessEqual(len(card), 80)
+        self.assertIn("阶段:退潮", card)
+        self.assertIn("派发:高潮拥挤", card)
+        self.assertIn("净流:派发背离(Z=-1.40)", card)
+        self.assertNotIn("流动:", card)
 
     def test_card_omits_unavailable_segments(self):
         card = build_semantic_card({"capital_phase": "silent"})

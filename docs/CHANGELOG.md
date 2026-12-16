@@ -29,6 +29,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - [新功能] **2026-12-16 GOT 持仓时间维度与数据厚度 P2**：Node 7 持仓处置新增 `time_stop` / `drift_timeout` / `sector_decay_*` / `catalyst_stale_*`、硬止损 5 交易日选股冷却与持续超配渐进降仓（状态文件 `GOT_NODE7_RISK_STATE_PATH`，缺省 `data/got_node7/risk_state.json`），`decision_plan` 纳入 `execution_mode`/`fill_price`/`executed_at`/`valid_until` 语义；Node 4 商品期货补齐历史连续性/覆盖度门禁与 1d/3d/5d 窗口；Node 5 归档 `sector_heat_series`（Node 2 同花顺板块热度历史 `data/got_timeseries/ths_hot_sector_history.json`）与 `hard_sentiment_series`（`data/got_timeseries/hard_sentiment_series.json`，其中 `broken_board_rate` 为涨停池开板 reopened 占比代理）。
 
+- [修复] **2026-12-16 GOT Step 5 语义核验截断与失败态可见**：Node 6 语义核验 `max_tokens` 由 1800 提至 4096；运行层 `finish_reason=length` 透传为 `verify.reason` 中的 `finish_reason=length`，与真实空响应 `empty_response` 区分；`reasoning.md` Level 1 顶表在 `verify.status=failed` 且无 `verify_label` 时于「说明」列渲染 `LLM核验失败(Fail-Closed)`。
+- [修复] **2026-12-16 Node 4 发酵簇与公告/原始新闻噪音门禁**：发酵簇方向平票归 `neutral`，仅 `direction=positive` 且 `positive_ratio>0.5` 可唤醒休眠板块；过滤大盘午报/收评及海外宏观摘要标题，并按台账规模以 `ceil(rows/500)` 抬高提及门槛；公告解析豁免中介机构问询函程序性回复/核查意见/法律意见/评估报告并按 `(股票, 事件类型, 公告日)` 去重；`node4_raw_news` 台账挂载过滤谣言/传闻标记、低信任社媒/热搜源及今日头条疑问式标题。
+- [修复] **2026-12-16 Node 2/3 盘中供数与状态机**：Node 2 盘中 `bar_complete=False` 时 `candidate_universe` 放行 `transition_reason=missing_bar/bootstrap_unknown` 的 `data_status=unknown` 板块；Node 3 语义卡按 `阶段→派发注记→共识→净流→博弈→迁移` 优先级截断，80 字内优先保留 `净流:Z`；`confirming` 支持 `pct60>=0.90` 且 `amt_ratio_20d<1.3` 的高位未放量分支。
+- [修复] **2026-12-16 D2 派发占比覆盖口径与时序规则**：`defensive_supply` 的 `distribution_risk` 由单成分缺失整板 NA 改为按已覆盖成分计算，要求有效流通市值覆盖率 >= 85% 且有效成分 >= min(5, 成分数)，不足时保留 `None` + `partial/missing`；Lead-Lag 去掉 `landing` + `climax/fading` 单独推断 `price_ahead_priced_in` 的分支；候选明细标签 `拥挤` 改为 `热榜热度`。
+- [修复] **2026-12-16 交易计划旧卖单清理与对账日志**：装配新卖出计划时自动将同标的更早 pending 卖单置 `expired`；reconcile 对 legacy `holding_reduce`（`execution_mode=NULL` 且 `target_quantity<=0` 推断 immediate）按 `valid_until` 过期，保留 `holding_exit` immediate 不过期契约；`reconcile_log_lines` 每条状态行追加 `id` 与 `plan_date`。
+
 > 2026-12-15 前本地 GOT 历史变更条目已清理，不再披露；历史见 git 记录。
 
 ### 上游同步（daily_stock_analysis 开源主线）

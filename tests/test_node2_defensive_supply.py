@@ -625,6 +625,155 @@ def test_missing_pct_inputs_render_explicit_na() -> None:
     assert "派发占比:NA(缺失)" in row["semantic_card"]
 
 
+def test_distribution_risk_coverage_observed_excludes_missing_mv() -> None:
+    """大板块覆盖 >=85% 且覆盖家数 >=5：缺失成分不进分母，仍产出 observed。"""
+    codes = [f"0001{index:02d}" for index in range(10)]
+    stocks = {
+        code: {
+            "amount": 100.0e6,
+            "close": 10.0,
+            "float_mv": 10.0e9,
+            "is_healthy_tradeable": True,
+            "pct_abn_turn": 0.20,
+            "pct_neg_surge": 0.20,
+        }
+        for code in codes
+    }
+    for code in codes[:4]:
+        stocks[code]["pct_abn_turn"] = 0.90
+        stocks[code]["pct_neg_surge"] = 0.90
+    # 唯一缺失成分市值 5e9：分母 95e9、已覆盖 90e9，覆盖率 94.7%。
+    stocks[codes[-1]]["float_mv"] = 5.0e9
+    stocks[codes[-1]]["pct_abn_turn"] = None
+    stocks[codes[-1]]["pct_neg_surge"] = None
+    members = {
+        "881001": {"name": "覆盖板块", "type": "concept_t", "codes": codes}
+    }
+    row = build_sector_supply_table(stocks, members, as_of=AS_OF)["881001"]
+    expected = 40.0e9 / 90.0e9
+    assert row["distribution_risk"] == pytest.approx(expected, abs=6e-5)
+    assert row["distribution_risk"] != pytest.approx(40.0e9 / 95.0e9, abs=1e-4)
+    assert row["distribution_risk_weighted"] == row["distribution_risk"]
+    assert row["distribution_risk_basis"] == "observed"
+    assert row["soft_downgrade"] is True
+    assert "distribution_risk" in row["semantic_reasons"]
+
+
+def test_distribution_risk_coverage_or_count_below_threshold_is_partial() -> None:
+    codes = [f"0002{index:02d}" for index in range(10)]
+    stocks = {
+        code: {
+            "amount": 100.0e6,
+            "close": 10.0,
+            "float_mv": 10.0e9,
+            "is_healthy_tradeable": True,
+            "pct_abn_turn": 0.90,
+            "pct_neg_surge": 0.90,
+        }
+        for code in codes
+    }
+    # 覆盖 8 家 80e9，缺失 2 家各 20e9：覆盖率 66.7% < 85%。
+    for code in codes[8:]:
+        stocks[code]["float_mv"] = 20.0e9
+        stocks[code]["pct_neg_surge"] = None
+    members = {
+        "882001": {"name": "低覆盖板块", "type": "concept_t", "codes": codes}
+    }
+    row = build_sector_supply_table(stocks, members, as_of=AS_OF)["882001"]
+    assert row["distribution_risk"] is None
+    assert row["distribution_risk_weighted"] is None
+    assert row["distribution_risk_basis"] == "partial"
+    assert row["soft_downgrade"] is False
+    assert "distribution_risk" not in row["semantic_reasons"]
+    assert "派发占比:NA(缺失)" in row["semantic_card"]
+    assert "0%(" not in row["semantic_card"]
+
+    # 覆盖率 93%（40e9/43e9）但仅覆盖 4 家 < min(5, 10)，仍显式 partial。
+    count_stocks = {
+        code: {
+            "amount": 100.0e6,
+            "close": 10.0,
+            "float_mv": 10.0e9,
+            "is_healthy_tradeable": True,
+            "pct_abn_turn": 0.90,
+            "pct_neg_surge": 0.90,
+        }
+        for code in codes
+    }
+    for code in codes[4:]:
+        count_stocks[code]["float_mv"] = 0.5e9
+        count_stocks[code]["pct_neg_surge"] = None
+    count_members = {
+        "882002": {"name": "少数覆盖板块", "type": "concept_t", "codes": codes}
+    }
+    count_row = build_sector_supply_table(
+        count_stocks, count_members, as_of=AS_OF
+    )["882002"]
+    assert count_row["distribution_risk"] is None
+    assert count_row["distribution_risk_basis"] == "partial"
+
+
+def test_distribution_risk_missing_when_no_covered_and_tiny_board_observed() -> None:
+    codes = [f"0003{index:02d}" for index in range(6)]
+    no_covered = {
+        code: {
+            "amount": 100.0e6,
+            "close": 10.0,
+            "float_mv": 10.0e9,
+            "is_healthy_tradeable": True,
+            "pct_abn_turn": None,
+            "pct_neg_surge": None,
+        }
+        for code in codes
+    }
+    members = {
+        "883001": {"name": "无覆盖板块", "type": "concept_t", "codes": codes}
+    }
+    row = build_sector_supply_table(no_covered, members, as_of=AS_OF)["883001"]
+    assert row["distribution_risk"] is None
+    assert row["distribution_risk_weighted"] is None
+    assert row["distribution_risk_basis"] == "missing"
+    assert row["soft_downgrade"] is False
+    assert "派发占比:NA(缺失)" in row["semantic_card"]
+    assert "0%(" not in row["semantic_card"]
+
+    # 小样本板块（2 家 < 5）全员覆盖时仍可观测，risk 用 covered_mv 作分母。
+    tiny_codes = ["000401", "000402"]
+    tiny_stocks = {
+        code: {
+            "amount": 100.0e6,
+            "close": 10.0,
+            "float_mv": 10.0e9,
+            "is_healthy_tradeable": True,
+            "pct_abn_turn": 0.90,
+            "pct_neg_surge": 0.90,
+        }
+        for code in tiny_codes
+    }
+    tiny_stocks["000402"]["pct_abn_turn"] = 0.20
+    tiny_stocks["000402"]["pct_neg_surge"] = 0.20
+    tiny_members = {
+        "883002": {"name": "小样本板块", "type": "concept_t", "codes": tiny_codes}
+    }
+    tiny_row = build_sector_supply_table(
+        tiny_stocks, tiny_members, as_of=AS_OF
+    )["883002"]
+    assert tiny_row["distribution_risk"] == pytest.approx(0.5, abs=1e-4)
+    assert tiny_row["distribution_risk_basis"] == "observed"
+    assert tiny_row["soft_downgrade"] is True
+
+    # 小样本板块部分覆盖仍未达 min(5, n_members)，显式 partial。
+    tiny_partial = {
+        code: dict(record) for code, record in tiny_stocks.items()
+    }
+    tiny_partial["000402"]["pct_abn_turn"] = None
+    tiny_partial_row = build_sector_supply_table(
+        tiny_partial, tiny_members, as_of=AS_OF
+    )["883002"]
+    assert tiny_partial_row["distribution_risk"] is None
+    assert tiny_partial_row["distribution_risk_basis"] == "partial"
+
+
 def _proxy_panel() -> pd.DataFrame:
     dates = [
         day.strftime("%Y-%m-%d")

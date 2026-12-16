@@ -347,7 +347,9 @@ class SectorAnalysisNode(Node2Constants, DataMixin, FeaturesMixin, LifecycleMixi
                 for s in analyzed
                 if s.name and s.lifecycle is not None
             }
-            result.candidate_universe = self._build_candidate_universe(analyzed, bars_by_code)
+            result.candidate_universe = self._build_candidate_universe(
+                analyzed, bars_by_code, bar_complete=bar_complete,
+            )
             if _tier_report is not None:
                 _allowed = _tier_report.active_codes
                 _before = list(result.candidate_universe)

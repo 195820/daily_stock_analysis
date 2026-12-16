@@ -223,6 +223,56 @@ class TestCandidateUniverse(TestCase):
             self.node._build_candidate_universe([short, unknown, no_lifecycle], bars), [],
         )
 
+    def test_intraday_preclose_accepts_missing_bar_and_bootstrap_unknown(self):
+        missing = detail("880020", "缺当日bar", lifecycle=launch_info(phase=PHASE_EXPANSION))
+        missing.lifecycle.data_status = "unknown"
+        missing.lifecycle.transition_reason = "missing_bar"
+        bootstrap = detail("880021", "冷启动", lifecycle=launch_info(phase=PHASE_DORMANT))
+        bootstrap.lifecycle.data_status = "unknown"
+        bootstrap.lifecycle.transition_reason = "bootstrap_unknown"
+        bars = {"880020": 20, "880021": 25}
+        self.assertEqual(
+            self.node._build_candidate_universe(
+                [missing, bootstrap], bars, bar_complete=False,
+            ),
+            ["880020", "880021"],
+        )
+
+    def test_intraday_preclose_rejects_other_unknown_reason(self):
+        anomaly = detail("880022", "数据异常", lifecycle=launch_info(phase=PHASE_EXPANSION))
+        anomaly.lifecycle.data_status = "unknown"
+        anomaly.lifecycle.transition_reason = "hard_break"
+        bars = {"880022": 40}
+        self.assertEqual(
+            self.node._build_candidate_universe([anomaly], bars, bar_complete=False),
+            [],
+        )
+
+    def test_intraday_preclose_still_rejects_short_history(self):
+        missing = detail("880023", "短史缺bar", lifecycle=launch_info(phase=PHASE_EXPANSION))
+        missing.lifecycle.data_status = "unknown"
+        missing.lifecycle.transition_reason = "missing_bar"
+        bars = {"880023": 19}
+        self.assertEqual(
+            self.node._build_candidate_universe([missing], bars, bar_complete=False),
+            [],
+        )
+
+    def test_complete_bar_rejects_unknown_even_for_missing_bar(self):
+        missing = detail("880024", "缺当日bar", lifecycle=launch_info(phase=PHASE_EXPANSION))
+        missing.lifecycle.data_status = "unknown"
+        missing.lifecycle.transition_reason = "missing_bar"
+        bars = {"880024": 40}
+        self.assertEqual(
+            self.node._build_candidate_universe([missing], bars, bar_complete=True),
+            [],
+        )
+        # 默认参数保持向后兼容（等同 bar_complete=True）
+        self.assertEqual(
+            self.node._build_candidate_universe([missing], bars),
+            [],
+        )
+
     def test_universe_sorted_by_code(self):
         boards = [
             detail("880003", "c", lifecycle=launch_info(phase=PHASE_EXPANSION)),

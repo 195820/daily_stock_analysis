@@ -117,6 +117,36 @@ def test_reconcile_records_readable_after_session_close(isolated_db) -> None:
         assert check.query(TradePlanRecord).one().execution_status == "executed"
 
 
+def test_reconcile_log_lines_include_plan_id_and_date(isolated_db) -> None:
+    as_of = date(2026, 10, 26)
+    session = isolated_db.get_session()
+    session.add(
+        TradePlanRecord(
+            plan_date=as_of,
+            symbol="600519",
+            name="贵州茅台",
+            lane="mainline",
+            action="buy",
+            target_quantity=100.0,
+            target_value=150000.0,
+            execution_status="pending",
+            valid_until=as_of + timedelta(days=3),
+        )
+    )
+    session.commit()
+    session.close()
+
+    updated = reconcile(as_of, {"600519": 100})
+    lines = reconcile_log_lines(as_of, updated)
+    with isolated_db.get_session() as check:
+        plan_id = check.query(TradePlanRecord).one().id
+
+    assert lines == [
+        "昨日对账(2026-10-26): 1 条状态回填",
+        f"- [mainline] 600519 buy → executed (id={plan_id}, plan_date=2026-10-26)",
+    ]
+
+
 def test_reconcile_cancelled_buy_closes_open_anchors(isolated_db) -> None:
     """I-4：买入计划 cancelled 后，对应 open thesis 必须关闭。
 
@@ -367,6 +397,170 @@ def test_reconcile_scans_older_pending_plans_still_valid(isolated_db) -> None:
     assert updated[0].execution_status == "executed"
     with isolated_db.get_session() as check:
         assert check.query(TradePlanRecord).one().execution_status == "executed"
+
+
+def test_assemble_sell_expires_older_pending_sell_plans(isolated_db) -> None:
+    """新卖单装配时过期同标的更早 pending 卖单，保留买单/他标的/当日行。"""
+    today = date(2026, 11, 5)
+    session = isolated_db.get_session()
+    session.add_all([
+        # 002311 旧减仓单：应被新卖单过期
+        TradePlanRecord(
+            plan_date=today - timedelta(days=2),
+            symbol="002311",
+            name="海大集团",
+            lane="holding_reduce",
+            action="sell",
+            target_quantity=100.0,
+            target_value=1000.0,
+            execution_status="pending",
+            execution_mode="conditional",
+            valid_until=today + timedelta(days=1),
+        ),
+        # 002311 旧清仓单：应被新卖单过期
+        TradePlanRecord(
+            plan_date=today - timedelta(days=1),
+            symbol="002311",
+            name="海大集团",
+            lane="holding_exit",
+            action="sell",
+            target_quantity=200.0,
+            target_value=2000.0,
+            execution_status="pending",
+            execution_mode="immediate",
+            valid_until=today - timedelta(days=1),
+        ),
+        # 002311 旧买单：不得被动
+        TradePlanRecord(
+            plan_date=today - timedelta(days=1),
+            symbol="002311",
+            name="海大集团",
+            lane="mainline",
+            action="buy",
+            target_quantity=100.0,
+            target_value=1000.0,
+            execution_status="pending",
+            valid_until=today + timedelta(days=2),
+        ),
+        # 其他标的旧卖单：不得被动
+        TradePlanRecord(
+            plan_date=today - timedelta(days=1),
+            symbol="000858",
+            name="五粮液",
+            lane="holding_reduce",
+            action="reduce",
+            target_quantity=50.0,
+            target_value=500.0,
+            execution_status="pending",
+            execution_mode="conditional",
+            valid_until=today + timedelta(days=1),
+        ),
+    ])
+    session.commit()
+    session.close()
+
+    alloc = _allocation(
+        symbol="002311",
+        name="海大集团",
+        action="sell",
+        current_quantity=1000,
+        target_quantity=800,
+        quantity_delta=-200,
+        target_value=2000.0,
+        price_range=(10.0, 10.5),
+    )
+    written = assemble(_decision([alloc]), SimpleNamespace(), today)
+    assert len(written) == 1
+    assert written[0].lane == "holding_reduce"
+    assert written[0].execution_status == "pending"
+
+    with isolated_db.get_session() as check:
+        old_reduce = check.query(TradePlanRecord).filter_by(
+            symbol="002311", plan_date=today - timedelta(days=2)
+        ).one()
+        assert old_reduce.lane == "holding_reduce"
+        assert old_reduce.execution_status == "expired"
+        old_exit = check.query(TradePlanRecord).filter_by(
+            symbol="002311",
+            lane="holding_exit",
+            plan_date=today - timedelta(days=1),
+        ).one()
+        assert old_exit.execution_status == "expired"
+        old_buy = check.query(TradePlanRecord).filter_by(
+            symbol="002311",
+            lane="mainline",
+            plan_date=today - timedelta(days=1),
+        ).one()
+        assert old_buy.execution_status == "pending"
+        other_sell = check.query(TradePlanRecord).filter_by(symbol="000858").one()
+        assert other_sell.execution_status == "pending"
+        current = check.query(TradePlanRecord).filter_by(
+            symbol="002311", plan_date=today
+        ).one()
+        assert current.execution_status == "pending"
+        current_id = current.id
+
+    # 同日重跑不得把当日新卖单自己过期
+    rerun = assemble(_decision([alloc]), SimpleNamespace(), today)
+    assert len(rerun) == 1
+    assert rerun[0].execution_status == "pending"
+    with isolated_db.get_session() as check:
+        current_rows = check.query(TradePlanRecord).filter_by(
+            symbol="002311", plan_date=today
+        ).all()
+        assert len(current_rows) == 1
+        assert current_rows[0].id == current_id
+        assert current_rows[0].execution_status == "pending"
+
+
+def test_reconcile_legacy_holding_reduce_expires_while_exit_control_evaluates(
+    isolated_db,
+) -> None:
+    """legacy holding_reduce(target_quantity<=0, execution_mode=NULL) 过期优先；
+    holding_exit immediate 对照仍按持仓快照评估（票消失 → executed）。
+    """
+    as_of = date(2026, 11, 6)
+    old_date = date(2026, 11, 5)
+    session = isolated_db.get_session()
+    session.add_all([
+        TradePlanRecord(
+            plan_date=old_date,
+            symbol="002311",
+            name="海大集团",
+            lane="holding_reduce",
+            action="sell",
+            target_quantity=0.0,
+            target_value=0.0,
+            execution_status="pending",
+            execution_mode=None,
+            valid_until=as_of - timedelta(days=1),
+        ),
+        TradePlanRecord(
+            plan_date=old_date,
+            symbol="600001",
+            name="测试清仓",
+            lane="holding_exit",
+            action="sell",
+            target_quantity=4200.0,
+            target_value=29022.0,
+            execution_status="pending",
+            execution_mode=None,
+            valid_until=as_of - timedelta(days=1),
+        ),
+    ])
+    session.commit()
+    session.close()
+
+    updated = reconcile(as_of, {})
+    assert {plan.symbol: plan.execution_status for plan in updated} == {
+        "002311": "expired",
+        "600001": "executed",
+    }
+    with isolated_db.get_session() as check:
+        legacy = check.query(TradePlanRecord).filter_by(symbol="002311").one()
+        assert legacy.execution_status == "expired"
+        control = check.query(TradePlanRecord).filter_by(symbol="600001").one()
+        assert control.execution_status == "executed"
 
 
 def test_migration_adds_trade_plan_timing_columns_idempotently(tmp_path) -> None:

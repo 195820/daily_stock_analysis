@@ -17,12 +17,23 @@ from typing import Optional
 from src.got.node2.constants import get_mainline_entry_max_dist
 from src.got.node2.constants import _entry_distance
 from src.got.schemas import SectorDetail
-from src.got.sector_lifecycle import PHASE_LAUNCH
+from src.got.sector_lifecycle import (
+    PHASE_LAUNCH,
+    REASON_BOOTSTRAP_UNKNOWN,
+    REASON_MISSING_BAR,
+)
 
 logger = logging.getLogger(__name__)
 
 # 候选宇宙最低 K 线根数（与 `_analyze_single_sector` 的评分下限一致）
 NODE2_UNIVERSE_MIN_BARS = 20
+
+# 盘中未收盘（bar_complete=False）可放行的 unknown 原因：仅缺当日 bar / 冷启动 bootstrap，
+# 不含真正数据异常（如 hard_break 等）。
+_INTRADAY_UNKNOWN_ALLOWED_REASONS = frozenset({
+    REASON_MISSING_BAR,
+    REASON_BOOTSTRAP_UNKNOWN,
+})
 
 
 class OutputMixin:
@@ -32,12 +43,19 @@ class OutputMixin:
     def _build_candidate_universe(
         analyzed: list[SectorDetail],
         bars_by_code: dict[str, int],
+        *,
+        bar_complete: bool = True,
     ) -> list[str]:
         """高召回候选板块 code 清单（零阈值，仅数据有效性门槛）。
 
         入选条件（精确）：
         - `bars_by_code[code] >= NODE2_UNIVERSE_MIN_BARS`（>=20 根有效收盘）
-        - `lifecycle is not None` 且 `lifecycle.data_status == "ok"`
+        - `lifecycle is not None` 且：
+          - `lifecycle.data_status == "ok"`；或
+          - `bar_complete is False` 且 `lifecycle.data_status == "unknown"` 且
+            `lifecycle.transition_reason` 为 `missing_bar` / `bootstrap_unknown`
+            （盘中未收盘的 pre-close 放宽：缺当日 bar 不算数据异常；真正的
+            data anomaly 仍被排除）
 
         **不施加** `strength_score` / `lane_hint` / `accumulation_score` 阈值——排序与截断
         是 Node 6 的职责（`PRE_RANK_K`）。数据缺失/失败的板块不进 universe，只落
@@ -48,8 +66,15 @@ class OutputMixin:
             if bars_by_code.get(detail.code, 0) < NODE2_UNIVERSE_MIN_BARS:
                 continue
             lifecycle = detail.lifecycle
-            if lifecycle is None or lifecycle.data_status != "ok":
+            if lifecycle is None:
                 continue
+            if lifecycle.data_status != "ok":
+                if not (
+                    not bar_complete
+                    and lifecycle.data_status == "unknown"
+                    and lifecycle.transition_reason in _INTRADAY_UNKNOWN_ALLOWED_REASONS
+                ):
+                    continue
             codes.append(detail.code)
         return sorted(codes)
 

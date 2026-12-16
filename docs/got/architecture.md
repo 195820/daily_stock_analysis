@@ -51,6 +51,7 @@ GOT 是市场级多节点决策系统：Phase 1 并行/串行产出市场、板�
 - 供数入口：`node2/defensive_supply.py` 读取每日 PIT 成分与 13:30 快照，生成 `data/defensive_supply/YYYY-MM-DD.json`。
 - 分层：`node2/sector_tiers.py` 实现 `Ind-1+Con-A2`，缺省 `GOT_NODE2_TIER_SCHEME=ind1_cona2`；输出 `active_core` / `dormant` / `veto_shell` / `unclassified`。
 - 输出 `SectorContext`：`features`、`candidate_universe`、`diagnostics`、`sector_tiers`、`defensive_supply`（数据缺失时 fail-open 并标注）。
+- 盘中候选宇宙：`bar_complete=False`（如 13:30 跑批）时 `_build_candidate_universe` 允许 `lifecycle.data_status == "unknown"` 且 `transition_reason in {"missing_bar", "bootstrap_unknown"}` 的板块进入候选宇宙（仍要求有效 K 线 >= 20 根）；收盘后 `bar_complete=True` 或其它 unknown 异常继续剔除。
 - `vol_surge_ret_15d`（D2 方案 B）：生产默认由 `node2/defensive_supply.py::compute_daily_vol_surge_proxy` 基于日线 + 13:30 快照计算（最近 15 个交易日、成交额最高 20% 日收益均值，`basis=daily_proxy_1330`），不依赖全市场 30m 库；`node2/intraday_30m_factors.py` 读取 `data/_intraday_30m/` + `src/got/v7/intraday_window.py` 仅作为 `--vol-surge-mode 30m` 显式/离线口径保留，缺失返回 `None` 不填 0。
 - 板块位置：`node2/defensive_supply.py::compute_board_position_ma60` 从日线面板现算板块 MA60 偏离（成分股中位数）与截面分位（`ma60_bias_pct`，至少 20 个有效收盘），`build_sector_supply_table` 输出结构化 `ma60_position` / `ma60_bias` / `ma60_bias_pct`；调用方未传 `board_position` 时自动计算。供数 `meta` 记录 `ma60_position_resolved`、`ma60_position_coverage` 与面板缺口信息 `panel_gap_detected` / `panel_missing_trading_day_count` / `panel_missing_trading_days`。
 - 同花顺板块热度历史：`node2/data.py` 采集板块热度时按日落盘 `data/got_timeseries/ths_hot_sector_history.json`（保留最近 30 个日期，快照含 `heat` / `rank` / `consecutive_days` / `heat_change_ratio` / `heat_change_pct`；仅当上一记录为上一交易日时续算连续天数与环比，断档重置）。
@@ -61,6 +62,7 @@ GOT 是市场级多节点决策系统：Phase 1 并行/串行产出市场、板�
 - 模块：`flow_base.py`（314 板块成交占比/迁徙/分位/宽度/龙头连续性）、`position_game.py`（机构/游资/杠杆/大宗按板块聚合）、`netflow.py`（同花顺净流映射与背离）、`state_machine.py`（`probing/confirming/climax/fading/silent` 五态 + `semantic_card` + 持仓 alerts）、`margin_cache.py`（SSE 两融 T-1 本地缓存）。
 - 水位字段：`zscore_20d` 以 20 日干净历史为基准（归档清洗序列末 20 日 + 当日，总计 ≤21 个观测，至少 5 个观测解锁，样本标准差），同时输出 `zscore_20d_n` / `streak_days` / `flow_history_days`；残缺日（THS 降级/截断）标记 `zscore_blocked` 并禁止写入/清空该读数。
 - 状态机跨日字段：`phase_dwell_days`、`phase_path`、`phase_transition` 与 `game_realization`（昨日博弈标签对今日资金/价格的确定性兑现判定：`confirmed` / `diverged` / `missing`）。
+- 状态机路由：`climax > fading > confirming > probing > silent`；`confirming` 需 `pct60 < 0.90`，或 `pct60 >= 0.90` 且 `amt_ratio_20d` 存在并 `< 1.3`（高位未放量），其余价格/宽度/去头/龙头/资金确认门不变。语义卡按 `阶段 -> 派发注记 -> 共识 -> 净流 -> 博弈 -> 迁移` 优先级在 80 字内整段截断，优先保留 `净流:Z`。
 - 所有旁路异常 fail-open，不阻断主链。
 
 ### Node 4 消息面（`src/got/nodes/news_analysis.py` → `src/got/node4/`）
@@ -70,6 +72,7 @@ GOT 是市场级多节点决策系统：Phase 1 并行/串行产出市场、板�
 - Pull 证据：`pull.py` 为带 `first_seen`/`first_seen_date` 的台账证据行补充 `first_seen_date`、`trading_days_since_first_seen`、`sector_return_pct`、`benchmark_return_pct`、`sector_excess_return_pct` 与 `priced_in`（首见满 3 交易日且板块超额 ≥8% 判已计价；缺失输入为 `None`）。
 - 事件时点：`catalyst_calendar.py::annotate_event_timing` 为 `CatalystEvent` 标注 `days_to_event` 与 `event_phase`（交易日距离：1–5 → `pre_run`，-1–0 → `landing`，>5 → `far`，更早 → `past`），供 Node 6 渲染与领涨/滞后判定。
 - 商品期货：`commodity.py` 基于最近 10 个历史日期计算 1d/3d/5d 窗口与 `continuous_days`，事件携带 `window_days` / `change_pct` / `window_changes` / `continuous_days` / `coverage`；与前一历史日品种代码覆盖度低于 `min_coverage=0.8` 时返回 `degraded` 且不改写历史。
+- 噪音门禁：发酵簇只聚合非宏观摘要标题，并输出 `direction_counts` / `positive_ratio`；`v5_defensive` 仅允许 `direction == "positive"` 且 `positive_ratio > 0.5` 的簇唤醒休眠板块；台账行规模按 `ceil(rows / 500)` 抬高提及门槛。公告解析豁免中介机构对问询函的程序性回复/核查意见/法律意见/评估报告，并按 `(股票, 事件类型, 公告日)` 去重同日簇；`node4_raw_news` 台账挂载过滤谣言/传闻标记、低信任社媒/热搜源及今日头条疑问式标题。
 - 输出 `NewsContext`（事件、证据、日历、负面事件）并落 `node4_v2_trace.json`；日历事件写入 `catalyst_events`，原始新闻写入 `node4_raw_news`。
 
 ### Node 5 情绪面（`src/got/nodes/sentiment_analysis.py`）
@@ -82,10 +85,13 @@ GOT 是市场级多节点决策系统：Phase 1 并行/串行产出市场、板�
 - **唯一核心：`v5_defensive.py`**，配合 `semantic_verify.py`、`regime.py`、`policy.py`，以及 `evidence.py` / `identity.py` / `flow_lookup.py` / `output.py` / `score.py`。
 - **硬删只有两类**：`tier == "veto_shell"` 与 Node 4 实质利空（`sector_wide` / `leader_spillover` 且置信度达门槛）。高位/过热/拥挤只做软 caution，不硬杀。
 - **双轴小池**：第一梯队 = `confirming` ∪ 高置信正向 Push/发酵簇唤醒 ∪ 持仓；第二梯队 = `active_core` 的 `probing` 按 `up_breadth`/`amt_share_delta_3d` 确定性截断；`climax` 与软降级仅 caution；`fading`/`silent`（未唤醒）出池。
+- **发酵簇唤醒门**：仅 `direction == "positive"` 且 `positive_ratio > 0.5` 的发酵簇可唤醒；旧测试/兼容簇缺比例时仅 `positive` 方向视为全正向，tie 方向归 `neutral`。
 - **持仓旁路**：`HoldingBrief.board_codes` 穿透 dormant / veto_shell，输出 `watch_alerts`；Node 3 缺失与供数缺失显式区分。
 - **Fail-Closed**：只有 `resonance_confirm` 可进入 `actionable`；LLM 缺失/异常/解析失败时 `actionable=0` 并落失败状态。
+- **语义核验失败可见性**：Step 5 语义核验 `max_tokens=4096`；`finish_reason=length` 透传为 `verify.reason` 中的 `finish_reason=length`（区别于真实 `empty_response`）；`reasoning.md` Level 1 表 `verify.status=failed` 且无 `verify_label` 时在「说明」列渲染 `LLM核验失败(Fail-Closed)`。
 - **跨日 board memory 与唤醒回合**：`board_memory` 结构为 `{as_of, boards}`，每板块记录 `classification` / `group` / `capital_phase` / `lead_lag_tag` / `wake_episode`；启动时 `load_previous_board_memory` 读取严格早于 `as_of` 的最近归档，`wake_episode` 记录 `active` / `start_date` / `no_followup_days`，连续 3 个交易日无 followup 自动到期（仅剩消息唤醒时抑制）；语义核验降级后 `_sync_board_memory` 同步结果供次日续读。
 - **时序证据与卡片**：`lead_lag` 按 `price_ahead_priced_in` > `news_first_early` > `capital_first_confirm` > `unclear` 输出标签及 `news_age_days` / `priced_in` / `sector_excess_return_pct` / `days_to_event` / `event_phase` / `capital_phase` / `phase_dwell_days` / `phase_transition` / `game_realization_status` 等证据；节点卡片渲染事件时点与 `lead_lag`；板块 MA60 位置优先取结构化 `ma60_position`，缺失回退 `ma60_bias_pct` / `ma60_bias`。
+- **时序规则收紧**：`price_ahead_priced_in` 只由 `priced_in=true` 或 `excess>=8% 且 news_age>=3` 触发，不再因 `event_phase=landing` 且资金 `climax/fading` 单独推断。
 - 输出 `UnifiedContext`：`node6_v5_meta`、`watch_alerts`、`confirmed_sectors`、`holdings_intel`、`narrative_context` 等；写 `data/got_daily/YYYYMMDD/node6_v5_defensive.json`。
 - 主题观察账本：`GOT_THEME_LEDGER` 缺省 `off`；`shadow`/`enabled` 时写 `theme_ledger.json` 并挂 `theme_watch_shadow`（trace，不参与决策）。
 
@@ -99,7 +105,7 @@ Node 7 v2.0 是薄壳编排层，不读取 Node 1–5 原始字段：
 4. `selector.select_candidates`：PIT 板块成分内纯本地粗选容量中军（先剔除 `defensive_supply` 排雷票与冷却标的）。
 5. `allocator.allocate`：等权整手配仓与下游兼容投影。
 
-输出 `PortfolioDecision` 落 `portfolio_decision.json` / `trading_recommendations.md`；`decision_plan.py` 完成昨日 reconcile 与当日 `trade_plans` assemble：`execution_mode` 对 `holding_exit` 写 `immediate`、其余写 `conditional`；`valid_until` 对 immediate 为当日、conditional 为当日 + 3 交易日；reconcile 时 immediate 不按 `valid_until` 过期，conditional 过期且仍 pending 判 `expired`；`fill_price` / `executed_at` 为保留列本版不写；存量旧行 `execution_mode=NULL` 按 lane/action 推断。`P6` 由 `catalyst_realization.py` 做兑现追踪。
+- 输出 `PortfolioDecision` 落 `portfolio_decision.json` / `trading_recommendations.md`；`decision_plan.py` 完成昨日 reconcile 与当日 `trade_plans` assemble：`execution_mode` 对 `holding_exit` 写 `immediate`、其余写 `conditional`；`valid_until` 对 immediate 为当日、conditional 为当日 + 3 交易日；reconcile 时 immediate 不按 `valid_until` 过期，conditional 过期且仍 pending 判 `expired`，legacy `holding_reduce`（`execution_mode=NULL` 且 `target_quantity<=0` 被推断为 immediate）仍按 `valid_until` 过期；装配新卖出计划时自动将同标的更早 pending 卖单置 `expired`；`reconcile_log_lines` 输出计划 `id` 与 `plan_date`；`fill_price` / `executed_at` 为保留列本版不写；存量旧行 `execution_mode=NULL` 按 lane/action 推断。`P6` 由 `catalyst_realization.py` 做兑现追踪。
 
 ## 5. 数据供给、归档与派生
 

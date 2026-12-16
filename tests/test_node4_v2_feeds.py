@@ -123,6 +123,35 @@ def test_parse_announcement_bad_payload_is_empty():
     assert parse_announcement_payload({"data": {"list": "x"}}, "2026-12-08") == []
     assert parse_announcement_payload([], "2026-12-08") == []
 
+def test_parse_announcement_skips_procedural_inquiry_replies_but_keeps_receipt():
+    payload = {"data": {"list": [
+        _notice("P1", "关于对深圳证券交易所问询函回复的公告", "2026-12-08 09:00:00", stock_code="002859"),
+        _notice("P2", "关于深圳证券交易所问询函的核查意见", "2026-12-08 09:01:00", stock_code="002859"),
+        _notice("P3", "关于问询函涉及事项的法律意见书", "2026-12-08 09:02:00", stock_code="002859"),
+        _notice("P4", "关于问询函的评估报告", "2026-12-08 09:03:00", stock_code="002859"),
+        _notice("P5", "关于问询函中财务事项的说明", "2026-12-08 09:04:00", stock_code="002859"),
+        _notice("P6", "关于收到监管问询函的公告", "2026-12-08 09:05:00", stock_code="002859"),
+    ]}}
+    events = parse_announcement_payload(payload, "2026-12-08")
+    assert [event["evidence_ids"][0] for event in events] == ["ann:P6"]
+
+
+def test_parse_announcement_dedupes_same_stock_type_day_cluster():
+    payload = {"data": {"list": [
+        _notice("Q1", "股东拟减持不超过2%股份", "2026-12-08 09:00:00", stock_code="600519"),
+        _notice("Q2", "控股股东减持计划", "2026-12-08 09:10:00", stock_code="600519"),
+        _notice("Q3", "公司被立案调查", "2026-12-08 09:20:00", stock_code="600519"),
+        _notice("Q4", "股东拟减持", "2026-12-07 09:00:00", stock_code="600519"),
+        _notice("Q5", "股东拟减持", "2026-12-08 09:30:00", stock_code="000001"),
+    ]}}
+    events = parse_announcement_payload(payload, "2026-12-08")
+    assert [event["evidence_ids"][0] for event in events] == [
+        "ann:Q1",
+        "ann:Q3",
+        "ann:Q4",
+        "ann:Q5",
+    ]
+
 
 # --------------------------------------------------------------------------- #
 # 公告板块映射 / 状态机

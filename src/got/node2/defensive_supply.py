@@ -58,6 +58,8 @@ _HEALTHY_MIN = 3
 _DORMANT_QUANTILE = 0.30
 _DISTRIBUTION_PCT = 0.75
 _DISTRIBUTION_ALERT = 0.35
+_DISTRIBUTION_COVERAGE_MIN = 0.85
+_DISTRIBUTION_MIN_COVERED = 5
 _HARD_MIN_AMOUNT = 1e8
 _MIN_LISTED_DAYS = 60
 _CHASING_RATIO = 0.70
@@ -1245,7 +1247,8 @@ def build_sector_supply_table(
         numerator_mv = 0.0
         denominator_mv = 0.0
         denominator_count = 0
-        denominator_missing_pct = 0
+        covered_mv = 0.0
+        covered_count = 0
         board_amount = 0.0
         for record in member_records:
             board_amount += _amount_of(record)
@@ -1266,25 +1269,26 @@ def build_sector_supply_table(
             pct_abn = _finite_float(record.get("pct_abn_turn"))
             pct_neg = _finite_float(record.get("pct_neg_surge"))
             if pct_abn is None or pct_neg is None:
-                denominator_missing_pct += 1
                 continue
+            covered_count += 1
+            covered_mv += float_mv
             if pct_abn >= _DISTRIBUTION_PCT and pct_neg >= _DISTRIBUTION_PCT:
                 numerator_mv += float_mv
 
-        # 派发占比是「显式 NA」口径：分母缺失或分子关键输入缺失时返回 None，
-        # 严禁置 0.0 伪装成「0%(安全)」。
+        # 派发占比是「显式 NA」口径：按已覆盖成分（两个分位输入均有效）计算；
+        # 市值覆盖率或覆盖家数不足时返回 None，严禁置 0.0 伪装成「0%(安全)」。
         if denominator_mv <= 0.0 or denominator_count == 0:
             distribution_risk = None
             distribution_risk_basis = "missing"
-        elif denominator_missing_pct >= denominator_count:
-            distribution_risk = None
-            distribution_risk_basis = "missing"
-        elif denominator_missing_pct > 0:
-            distribution_risk = None
-            distribution_risk_basis = "partial"
         else:
-            distribution_risk = numerator_mv / denominator_mv
-            distribution_risk_basis = "observed"
+            coverage = covered_mv / denominator_mv
+            min_covered = min(_DISTRIBUTION_MIN_COVERED, n_members)
+            if coverage < _DISTRIBUTION_COVERAGE_MIN or covered_count < min_covered:
+                distribution_risk = None
+                distribution_risk_basis = "partial" if covered_count > 0 else "missing"
+            else:
+                distribution_risk = numerator_mv / covered_mv
+                distribution_risk_basis = "observed"
         invalid_data = bool(n_members == 0 or valid_close_count == 0)
         if invalid_data or healthy_count < _HEALTHY_MIN:
             tier = "veto_shell"

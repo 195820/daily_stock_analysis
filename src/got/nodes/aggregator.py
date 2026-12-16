@@ -257,10 +257,11 @@ class AggregatorNode:
                 return await self._call_llm_async(
                     prompt,
                     temperature=0.0,
-                    max_tokens=1800,
+                    max_tokens=4096,
                     max_retries=1,
                     call_type="node6.v5_semantic_verify",
                     timeout=90.0,
+                    raise_on_truncation=True,
                 )
 
             verify_fn = _verify
@@ -536,7 +537,7 @@ class AggregatorNode:
                 ("短名单", "shortlist_rank"),
                 ("技术卡", "tech_supply_card"),
                 ("资金卡", "capital_game_card"),
-                ("拥挤", "crowding_tag"),
+                ("热榜热度", "crowding_tag"),
             ):
                 value = getattr(intel, attr, None)
                 if value not in (None, "", 0):
@@ -966,10 +967,13 @@ class AggregatorNode:
         call_type: str = "got_node6_unknown",
         timeout: float = 60.0,
         evidence_refs: Optional[list] = None,
+        raise_on_truncation: bool = False,
     ) -> str:
         """异步 LLM 调用（统一 runtime：timeout/重试/usage/trace 一次收口）。
 
         返回空串表示本次任务失败；v5 语义核验按 fail-closed 处理。
+        raise_on_truncation=True 时，max_tokens 截断抛出 RuntimeError("finish_reason=length")，
+        与真实空响应（返回 ""）区分。
         """
         from src.got.catalyst_config import LLM_CALL_TIMEOUT_S
 
@@ -986,6 +990,11 @@ class AggregatorNode:
         )
         if step.status == "ok" and isinstance(step.output, str) and step.output.strip():
             return step.output.strip()
+        if raise_on_truncation:
+            finish_reason = getattr(step, "finish_reason", None)
+            error_text = str(getattr(step, "error", "") or "")
+            if finish_reason == "length" or error_text.startswith("finish_reason=length"):
+                raise RuntimeError("finish_reason=length")
         if step.status == "failed":
             logger.warning("[Node 6] LLM 调用未成功（%s）: %s", call_type, step.error)
         return ""

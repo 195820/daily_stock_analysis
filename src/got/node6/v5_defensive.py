@@ -587,16 +587,44 @@ def _positive_wake(
     return bool(details), details
 
 
+def _fermenting_positive_ratio(cluster: Mapping[str, Any]) -> float:
+    raw = cluster.get("positive_ratio")
+    if raw is not None:
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            return 0.0
+    counts = cluster.get("direction_counts")
+    if isinstance(counts, Mapping):
+        positive = 0.0
+        total = 0.0
+        for key, value in counts.items():
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                continue
+            if str(key).lower() == "positive":
+                positive += number
+            if number > 0:
+                total += number
+        return positive / total if total > 0 else 0.0
+    # 兼容旧簇/测试簇：无比例字段时，positive 方向视为全正向。
+    return 1.0
+
+
 def _fermenting_wake(
     news: Any,
     sector_code: str,
     identity: Optional[IdentityIndex],
 ) -> Optional[str]:
-    """台账发酵簇解冻：命中板块且方向非负（mentions 已在 Node 4 侧阈值化）。"""
+    """台账发酵簇解冻：命中板块且明确正向且正向占比 > 0.5（阈值已在 Node 4 侧）。"""
     for cluster in _get(news, "fermenting_clusters") or []:
         if not isinstance(cluster, Mapping):
             continue
-        if str(cluster.get("direction") or "").lower() == "negative":
+        direction = str(cluster.get("direction") or "").lower()
+        if direction != "positive":
+            continue
+        if _fermenting_positive_ratio(cluster) <= 0.5:
             continue
         code = str(cluster.get("board_code") or "").strip()
         matched = code == sector_code
@@ -1792,8 +1820,7 @@ def _lead_lag(
 
     优先级（文档化、单义）：price_ahead_priced_in > news_first_early >
     capital_first_confirm > unclear：
-    - price_ahead_priced_in：priced_in=true，或 excess>=8% 且 news_age>=3，
-      或事件落地（landing）时资金 climax/fading；
+    - price_ahead_priced_in：priced_in=true，或 excess>=8% 且 news_age>=3；
     - news_first_early：新鲜消息（age<=1）/日历 pre_run/ferment/正向证据，
       且资金仍 silent/probing（或缺失）、未 priced_in；
     - capital_first_confirm：资金 confirming/climax 且 dwell>=2 或
@@ -1877,7 +1904,6 @@ def _lead_lag(
             and excess >= 8.0
             and news_age >= 3
         )
-        or (event_phase_value == "landing" and phase in {"climax", "fading"})
     )
 
     if price_ahead:

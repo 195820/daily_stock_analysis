@@ -115,6 +115,26 @@ def _match_negative_type(text: str) -> str:
     return ""
 
 
+#: 问询函程序性回复/中介意见标题标记：不构成新增监管风险，解析阶段跳过。
+_PROCEDURAL_INQUIRY_MARKERS = (
+    "回复",
+    "核查意见",
+    "法律意见",
+    "评估报告",
+    "评估事项",
+    "财务事项的说明",
+)
+
+
+def _is_procedural_inquiry_reply(event_type: str, title: str) -> bool:
+    """问询函的中介/回复类程序性公告；实际收到问询函的公告仍保留。"""
+    if event_type != "regulatory_inquiry":
+        return False
+    if "问询函" not in title:
+        return False
+    return any(marker in title for marker in _PROCEDURAL_INQUIRY_MARKERS)
+
+
 # --------------------------------------------------------------------------- #
 # 采集 / 解析
 # --------------------------------------------------------------------------- #
@@ -147,6 +167,7 @@ def parse_announcement_payload(payload: Any, as_of: Any) -> list[dict]:
     day = _as_date(as_of)
     low = day - timedelta(days=1)
     events: list[dict] = []
+    seen_clusters: set[tuple[str, str, str]] = set()
     for item in _payload_items(payload):
         title = str(item.get("title") or "").strip()
         if not title:
@@ -165,9 +186,15 @@ def parse_announcement_payload(payload: Any, as_of: Any) -> list[dict]:
         event_type = _match_negative_type(" ".join([title, *columns]))
         if not event_type:
             continue
+        if _is_procedural_inquiry_reply(event_type, title):
+            continue
         codes = [code for code in (item.get("codes") or []) if isinstance(code, Mapping)]
         stock_code = _norm_stock(codes[0].get("stock_code")) if codes else ""
         stock_name = str(codes[0].get("short_name") or "").strip() if codes else ""
+        cluster_key = (stock_code or art_code, event_type, published.isoformat())
+        if cluster_key in seen_clusters:
+            continue
+        seen_clusters.add(cluster_key)
         events.append({
             "title": title,
             "summary": " / ".join(columns) or title,

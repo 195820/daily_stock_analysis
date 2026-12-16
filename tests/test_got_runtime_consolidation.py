@@ -327,7 +327,10 @@ def test_node2_run_propagates_business_date_and_bar_complete(monkeypatch):
     monkeypatch.setattr(node, "_prefetch_constituent_stats", _prefetch)
     monkeypatch.setattr(node, "_build_theme_families", _build_theme_families)
     monkeypatch.setattr(node, "_detect_family_crowding", lambda analyzed: [])
-    monkeypatch.setattr(node, "_build_candidate_universe", lambda analyzed, bars: [])
+    monkeypatch.setattr(
+        node, "_build_candidate_universe",
+        lambda analyzed, bars, **kwargs: [],
+    )
     monkeypatch.setattr(node, "_fetch_and_score_industry_boards", _fetch_industry)
     monkeypatch.setattr(node, "_track_holdings_sectors", _track_holdings)
     monkeypatch.setattr(node, "_build_diagnostics", _build_diagnostics)

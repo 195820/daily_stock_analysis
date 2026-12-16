@@ -19,7 +19,7 @@ import shutil
 import subprocess
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from typing import Optional
+from typing import Mapping, Optional
 
 from src.got.schemas import (
     CapitalContext,
@@ -284,6 +284,24 @@ def _write_reasoning_md(
             lines.append(f"- **宏观摘要:** {regime.macro_overlay}")
             lines.append("")
 
+        node6_meta = (
+            unified_ctx.get("node6_v5_meta")
+            if isinstance(unified_ctx, Mapping)
+            else getattr(unified_ctx, "node6_v5_meta", None)
+        )
+        verify_meta = (
+            node6_meta.get("verify")
+            if isinstance(node6_meta, Mapping)
+            else getattr(node6_meta, "verify", None)
+        )
+        verify_status = (
+            verify_meta.get("status")
+            if isinstance(verify_meta, Mapping)
+            else getattr(verify_meta, "status", None)
+        )
+        verify_failed = verify_status == "failed"
+        default_verify_note = "LLM核验失败(Fail-Closed)" if verify_failed else "—"
+
         confirmed = getattr(unified_ctx, "confirmed_sectors", [])
         actionable_list = [s for s in confirmed if s.classification == "actionable"]
         caution_list = sorted(
@@ -315,7 +333,7 @@ def _write_reasoning_md(
                     f"| {news_emoji}{s.news_check} "
                     f"| {sentiment_emoji}{s.sentiment_check} "
                     f"| {s.confidence:.0%} "
-                    f"| {getattr(s, 'verify_label', None) or '—'} |"
+                    f"| {getattr(s, 'verify_label', None) or default_verify_note} |"
                 )
             for s in caution_list:
                 capital_emoji = {"aligned": "✅", "neutral": "⚪", "divergent": "❌"}.get(s.capital_check, "⚪")
@@ -335,7 +353,7 @@ def _write_reasoning_md(
                     f"| {news_emoji}{s.news_check} "
                     f"| {sentiment_emoji}{s.sentiment_check} "
                     f"| {s.confidence:.0%} "
-                    f"| {getattr(s, 'verify_label', None) or '—'} |"
+                    f"| {getattr(s, 'verify_label', None) or default_verify_note} |"
                 )
             lines.append("")
 

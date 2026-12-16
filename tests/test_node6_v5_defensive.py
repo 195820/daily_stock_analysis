@@ -1296,6 +1296,46 @@ def test_board_evidence_index_uses_history_basis_in_cap_title():
     assert "3日份额" not in cap["title"]
 
 
+def _fermenting_cluster(**extra):
+    cluster = {
+        "board_code": "B5",
+        "board_name": "港口",
+        "direction": "positive",
+        "mentions": 5,
+    }
+    cluster.update(extra)
+    return cluster
+
+
+@pytest.mark.parametrize(
+    "cluster",
+    [
+        _fermenting_cluster(direction="neutral", positive_ratio=0.8),
+        _fermenting_cluster(direction="negative", positive_ratio=0.8),
+        _fermenting_cluster(direction="", positive_ratio=0.8),
+        _fermenting_cluster(positive_ratio=0.5),
+        _fermenting_cluster(direction_counts={"positive": 1, "negative": 2}),
+        _fermenting_cluster(direction_counts={"positive": 1, "negative": 1}),
+    ],
+)
+def test_fermenting_wake_rejects_non_positive_or_weak_clusters(cluster):
+    news = _news(fermenting_clusters=[cluster])
+    assert v5._fermenting_wake(news, "B5", None) is None
+
+
+@pytest.mark.parametrize(
+    "cluster",
+    [
+        _fermenting_cluster(positive_ratio=0.6),
+        _fermenting_cluster(direction_counts={"positive": 2, "negative": 1}),
+        _fermenting_cluster(),
+    ],
+)
+def test_fermenting_wake_accepts_clear_positive_clusters(cluster):
+    news = _news(fermenting_clusters=[cluster])
+    assert v5._fermenting_wake(news, "B5", None) == "fermenting_cluster:5提及"
+
+
 def test_board_evidence_index_includes_fermenting_cluster_titles():
     news = _news(fermenting_clusters=[{
         "board_code": "B5",
@@ -1811,6 +1851,27 @@ def test_lead_lag_tags_priced_in_news_first_capital_first_unclear():
         i for i in transition_only.intels if i.sector_code == "B1"
     )
     assert transition_intel.lead_lag["tag"] == "capital_first_confirm"
+
+    for landing_phase in ("fading", "climax"):
+        # fading/climax 板块不会进入 active_core 小池，直接验证 _lead_lag 的
+        # landing 分支（价格领先/资金确认证据缺失时应为 unclear）。
+        landing_news = _news(board_evidence={
+            "B1": [{
+                "title": "事件落地",
+                "direction": "neutral",
+                "event_phase": "landing",
+                "days_to_event": 0,
+            }],
+        })
+        landing_lead_lag = v5._lead_lag(
+            _sector("B1", "甲"),
+            _state("B1", landing_phase),
+            landing_news,
+            "B1",
+        )
+        assert landing_lead_lag["event_phase"] == "landing"
+        assert landing_lead_lag["days_to_event"] == 0
+        assert landing_lead_lag["tag"] == "unclear"
 
     unclear = _one_board_result(
         state=_state("B1", "confirming"),

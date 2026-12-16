@@ -191,6 +191,9 @@ def assemble(
     - fill_price / executed_at ← None（保留列，本版不写）
     - tranches ← None（本版不分批）
     
+    卖出/减仓装配前自动过期同标的更早的 pending 卖单（plan_date < today，且旧行
+    lane/action 属于 sell/reduce/holding_reduce/holding_exit），避免旧卖单次日与新单
+    并存后同时执行；当日同标的重跑行与 pending 买单不受影响。
     UPSERT 语义：(plan_date, symbol, action) 已存在 → 更新字段；不存在 → 插入。
     全程 try/except，异常 logger.warning 后返回已成功部分，不抛出。
     
@@ -260,6 +263,27 @@ def assemble(
                 # 查找 source_composite
                 source_composite = _find_composite_score(decision.unified_scoring, alloc.symbol)
                 
+                # 新卖单装配前，先过期同标的更早的 pending 卖单，避免旧单次日继续执行
+                if is_sell:
+                    stale_plans = session.query(TradePlanRecord).filter(
+                        TradePlanRecord.symbol == alloc.symbol,
+                        TradePlanRecord.plan_date < today,
+                        TradePlanRecord.execution_status == 'pending',
+                    ).all()
+                    expired_plan_ids = []
+                    for stale in stale_plans:
+                        stale_lane = str(getattr(stale, "lane", None) or "").lower()
+                        if stale_lane in ("holding_reduce", "holding_exit") or _is_sell_action(
+                            getattr(stale, "action", None)
+                        ):
+                            stale.execution_status = 'expired'
+                            expired_plan_ids.append(getattr(stale, "id", None))
+                    if expired_plan_ids:
+                        logger.info(
+                            f"交易计划自动过期旧卖单 {len(expired_plan_ids)} 条"
+                            f"（被新卖单覆盖）: {alloc.symbol} @ {today}"
+                        )
+
                 # UPSERT：查 (plan_date, symbol, action) 是否已存在
                 existing = session.query(TradePlanRecord).filter(
                     TradePlanRecord.plan_date == today,
@@ -389,7 +413,9 @@ def reconcile(
     对账规则（单账户口径，W3-pending：多账户合并口径待 Step 0 B1 裁决后重列）：
     - 执行语义 execution_mode：优先取 plan.execution_mode；存量旧行按 lane 推断
       （holding_exit，或 sell/reduce 且 target_quantity <= 0 → immediate，否则 conditional）
-    - immediate 计划：不被 valid_until 过期，直接按持仓快照评估
+    - immediate 计划：不被 valid_until 过期，直接按持仓快照评估；但 legacy 守卫例外：
+      lane == 'holding_reduce' 且 execution_mode 为 NULL 的旧行（仅因 target_quantity <= 0
+      被推断为 immediate）若 valid_until < as_of，仍先判 'expired'，不进持仓评估
     - conditional 计划：valid_until 非空且 valid_until < as_of 且仍 pending → 先判 'expired'，
       再做持仓比对
     - buy 计划（数量语义 = 期望持仓量）：票在快照且数量 >= target_quantity*0.5 → 'executed'；
@@ -438,8 +464,18 @@ def reconcile(
         for plan in pending_plans:
             try:
                 _mode = _resolve_execution_mode(plan)
-                # 仅 conditional 计划检查有效期（immediate 当日立即执行，不按 valid_until 过期）
-                if _mode != 'immediate' and plan.valid_until and plan.valid_until < as_of:
+                # 仅 conditional 计划检查有效期（immediate 当日立即执行，不按 valid_until 过期）；
+                # legacy 守卫：holding_reduce 且 execution_mode 为 NULL 的旧行只是被
+                # target_quantity <= 0 推断成 immediate，仍须按 valid_until 过期。
+                _legacy_holding_reduce = (
+                    plan.lane == 'holding_reduce'
+                    and not getattr(plan, 'execution_mode', None)
+                )
+                if (
+                    plan.valid_until is not None
+                    and plan.valid_until < as_of
+                    and (_mode != 'immediate' or _legacy_holding_reduce)
+                ):
                     plan.execution_status = 'expired'
                     updated.append(plan)
                     logger.info(f"交易计划已过期: {plan.symbol} {plan.action} @ {as_of}")
@@ -549,11 +585,22 @@ def reconcile_log_lines(
     if not updated:
         return [f"昨日对账({day}): 无 pending 计划待回填"]
     lines = [f"昨日对账({day}): {len(updated)} 条状态回填"]
-    lines.extend(
-        f"- [{getattr(p, 'lane', '') or '-'}] {getattr(p, 'symbol', '')} "
-        f"{getattr(p, 'action', '')} → {getattr(p, 'execution_status', '')}"
-        for p in updated
-    )
+    for p in updated:
+        _plan_id = getattr(p, "id", None)
+        _plan_date = getattr(p, "plan_date", None)
+        if _plan_id is None and _plan_date is None:
+            # 轻量记录（无 id/plan_date 字段）保持旧格式
+            lines.append(
+                f"- [{getattr(p, 'lane', '') or '-'}] {getattr(p, 'symbol', '')} "
+                f"{getattr(p, 'action', '')} → {getattr(p, 'execution_status', '')}"
+            )
+        else:
+            lines.append(
+                f"- [{getattr(p, 'lane', '') or '-'}] {getattr(p, 'symbol', '')} "
+                f"{getattr(p, 'action', '')} → {getattr(p, 'execution_status', '')} "
+                f"(id={_plan_id if _plan_id is not None else '-'}, "
+                f"plan_date={_plan_date if _plan_date is not None else '-'})"
+            )
     return lines
 
 

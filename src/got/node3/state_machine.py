@@ -167,8 +167,10 @@ def _phase_decision(
       不是 ``missing_price``），无价格不得确认；
     - ``probing`` 需 ``up_breadth > 0.25`` 或板块收益不弱于大盘
       （无 ``market_ret`` 时退化为 ``board_ret > 0``），剔除纯 0% 宽度板块；
-    - ``climax`` 需 ``board_ret > 0`` 或 ``up_breadth >= 0.50``；拥挤度触发
-      但方向不成立时归 ``fading`` 并附 ``distribution_climax`` 语义标签。
+     - ``climax`` 需 ``board_ret > 0`` 或 ``up_breadth >= 0.50``；拥挤度触发
+       但方向不成立时归 ``fading`` 并附 ``distribution_climax`` 语义标签；
+    - ``confirming`` 要求拥挤度 ``pct60 < 0.90``，或 ``pct60 >= 0.90``
+       但 ``amt_ratio_20d`` 存在且 ``< 1.3``（高位未放量），其余验证门不变。
     """
     pct60 = _finite(l1.get("amt_share_pct_60d"))
     ratio20 = _finite(l1.get("amt_ratio_20d"))
@@ -212,6 +214,7 @@ def _phase_decision(
         return "fading", None
 
     # 3) confirming：蓄水 + 价量验证 + 普涨扩散 + 去头为正 + 龙头未破位 + 未到拥挤
+    #    高位但未放量（pct60>=0.90 且 amt_ratio_20d<1.3）仍可确认；放量或缺失不猜。
     price_ok = board_ret is not None and pv_tag != "missing_price"
     if (
         delta3 is not None
@@ -225,7 +228,7 @@ def _phase_decision(
         and ex_top2 > 0
         and leader is not False
         and pct60 is not None
-        and pct60 < 0.90
+        and (pct60 < 0.90 or (ratio20 is not None and ratio20 < 1.3))
     ):
         return "confirming", None
 
@@ -375,7 +378,11 @@ def _sanitize_card(text: str) -> str:
 
 
 def build_semantic_card(state: Any) -> str:
-    """生成确定性单行语义卡（<=80 字，缺失段省略，无 None/nan）。"""
+    """生成确定性单行语义卡（<=80 字，缺失段省略，无 None/nan）。
+
+    段落优先级固定为 阶段 -> 派发注记 -> 共识 -> 净流 -> 博弈 -> 迁移；
+    超长时从尾部整段舍弃，优先保留阶段/派发/共识/净流，单段异常仍超长才硬裁。
+    """
     if state is None:
         return ""
 
@@ -385,16 +392,16 @@ def build_semantic_card(state: Any) -> str:
     layer3 = _mapping(_field(state, "layer3_netflow", {}))
 
     segments: List[str] = [f"阶段:{PHASE_ZH.get(phase, '静默')}"]
+    if str(_field(state, "phase_note", "") or "") == "distribution_climax":
+        segments.append("派发:高潮拥挤")
     for segment in (
-        _migration_segment(layer1),
         _consensus_segment(layer1),
-        _game_segment(layer2),
         _netflow_segment(layer3),
+        _game_segment(layer2),
+        _migration_segment(layer1),
     ):
         if segment:
             segments.append(segment)
-    if str(_field(state, "phase_note", "") or "") == "distribution_climax":
-        segments.append("派发:高潮拥挤")
 
     card = _sanitize_card(" | ".join(segments))
     # 超长时按段整段舍弃，避免截断出半截数字；单段异常仍超长才硬裁。

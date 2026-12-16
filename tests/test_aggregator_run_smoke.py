@@ -28,6 +28,7 @@ def _intel(
     role: str,
     classification: str,
     confidence: float,
+    crowding_tag: str | None = None,
 ) -> SectorIntel:
     return SectorIntel(
         sector_name=name,
@@ -39,6 +40,7 @@ def _intel(
         frame_group="测试家族",
         policy_version="v5_defensive",
         reasoning=f"{name}: 测试判定链",
+        crowding_tag=crowding_tag,
     )
 
 
@@ -46,7 +48,10 @@ def _v5_result() -> V5Result:
     # 一条 actionable（主线）+ 一条 watch（持仓角色）→ 验证 holdings 拆分。
     return V5Result(
         intels=[
-            _intel("板块甲", "880001", role="mainline", classification="actionable", confidence=0.8),
+            _intel(
+                "板块甲", "880001", role="mainline", classification="actionable",
+                confidence=0.8, crowding_tag="榜单前3",
+            ),
             _intel("板块乙", "880002", role="holding", classification="watch", confidence=0.4),
         ],
         watch_alerts=[
@@ -159,6 +164,8 @@ def test_node6_reasoning_renders_internal_logic():
     assert "排除原因" in text
     assert "候选明细（2）" in text
     assert "板块甲" in text and "测试判定链" in text
+    assert "- 热榜热度: 榜单前3" in text
+    assert "- 拥挤:" not in text
     assert "持仓告警" in text
     assert "alert 1" in text
 

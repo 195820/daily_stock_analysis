@@ -50,6 +50,30 @@ DEFAULT_LOOKBACK_DAYS = 14
 DEFAULT_LEDGER_DAYS = 30
 DEFAULT_FERMENT_MIN_MENTIONS = 3
 CLUSTER_SCAN_LIMIT = 5000
+#: 台账规模越大，发酵簇的提及门禁越严：effective = max(min_mentions, ceil(rows / 500))。
+CLUSTER_DENSITY_DIVISOR = 500
+
+#: 大盘/宏观综述标题关键词：这类综合稿件不代表单一板块，不参与发酵簇聚合。
+_BROAD_MARKET_TITLE_KEYWORDS = (
+    "午报",
+    "午评",
+    "收评",
+    "早盘",
+    "盘前",
+    "三大指数",
+    "两市",
+    "沪指",
+    "深成指",
+    "创业板指",
+    "美股收评",
+    "美股收盘",
+    "美联储",
+    "欧洲央行",
+    "日本央行",
+    "美国CPI",
+    "美国PPI",
+    "非农就业",
+)
 
 #: 各来源的默认证据置信度（无显式 confidence 时）。
 _CONFIDENCE_BY_KIND = {
@@ -73,6 +97,37 @@ _KIND_ALIASES = {
 }
 
 _DIRECTIONS = ("positive", "negative", "neutral")
+
+#: 原始新闻中的明显谣言/标题党标记：撤销台账挂载（仅 raw_news 生效）。
+_RAW_NEWS_NOISE_TITLE_MARKERS = (
+    "谣言",
+    "传闻",
+    "网传",
+    "据说",
+    "真的假的",
+)
+
+#: 低可信社媒/热搜来源：原始新闻一律不入台账。
+_LOW_TRUST_RAW_NEWS_SOURCES = (
+    "抖音",
+    "快手",
+    "小红书",
+    "B站热搜",
+    "百度热搜",
+)
+
+
+def _is_raw_news_noise(title: str, source: str) -> bool:
+    """原始新闻噪声判定：谣言/标题党标题 + 低可信社媒来源 + 今日头条问句。"""
+    text = str(title or "")
+    source_text = str(source or "")
+    if any(marker in text for marker in _RAW_NEWS_NOISE_TITLE_MARKERS):
+        return True
+    if any(noisy in source_text for noisy in _LOW_TRUST_RAW_NEWS_SOURCES):
+        return True
+    if "今日头条" in source_text and ("？" in text or "?" in text):
+        return True
+    return False
 
 
 # =============================================================================
@@ -459,6 +514,8 @@ def build_ledger_rows(
             _pick(item, ("summary", "snippet", "description", "content", "digest"))
         )
         source = _as_str(_pick(item, ("source", "channel", "source_channel")), 50) or "unknown"
+        if kind == EVENT_KIND_RAW_NEWS and _is_raw_news_noise(title, source):
+            continue
         url = _as_str(_pick(item, ("url", "link", "source_url")), 500)
         published_at = _as_str(
             _pick(item, ("published_at", "publish_time", "time", "date", "datetime")), 32
@@ -800,7 +857,7 @@ def query_board_ledger(
                 pass
 
 
-def _majority(values: Sequence[str]) -> Optional[str]:
+def _majority(values: Sequence[str], tie_default: Optional[str] = None) -> Optional[str]:
     counts: dict[str, int] = {}
     for value in values:
         text = _as_str(value)
@@ -808,7 +865,19 @@ def _majority(values: Sequence[str]) -> Optional[str]:
             counts[text] = counts.get(text, 0) + 1
     if not counts:
         return None
-    return max(counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+    top = max(counts.values())
+    winners = [text for text, count in counts.items() if count == top]
+    if len(winners) > 1:
+        return tie_default
+    return winners[0]
+
+
+def _is_broad_market_title(title: str) -> bool:
+    """大盘/宏观综述稿（午报、收评、指数综述、海外央行等）不归属单一板块。"""
+    text = _as_str(title)
+    if not text:
+        return False
+    return any(keyword in text for keyword in _BROAD_MARKET_TITLE_KEYWORDS)
 
 
 def fermenting_clusters(
@@ -856,10 +925,14 @@ def fermenting_clusters(
             except Exception:
                 pass
 
+    total_rows = len(rows)
     groups: dict[str, dict[str, Any]] = {}
     for row in rows:
         code = _as_str(row.board_code)
         if not code:
+            continue
+        title = _as_str(row.title)
+        if _is_broad_market_title(title):
             continue
         group = groups.setdefault(
             code,
@@ -869,31 +942,45 @@ def fermenting_clusters(
                 "dates": set(),
                 "titles": {},
                 "buckets": [],
-                "directions": [],
+                "item_directions": {},
             },
         )
         if not group["board_name"] and row.board_name:
             group["board_name"] = _as_str(row.board_name)
         if row.item_id:
             group["item_ids"].add(row.item_id)
+            direction = _as_str(row.direction).lower()
+            if direction:
+                group["item_directions"].setdefault(row.item_id, direction)
         seen = _iso_date(row.last_seen_date)
         if seen:
             group["dates"].add(seen)
-        title = _as_str(row.title)
         if title:
             group["titles"][title] = max(
                 group["titles"].get(title, 0), int(row.mention_count or 0)
             )
         group["buckets"].append(_as_str(row.signal_bucket))
-        group["directions"].append(_as_str(row.direction))
 
-    threshold = max(1, int(min_mentions or DEFAULT_FERMENT_MIN_MENTIONS))
+    base_threshold = max(1, int(min_mentions or DEFAULT_FERMENT_MIN_MENTIONS))
+    density_threshold = (
+        total_rows + CLUSTER_DENSITY_DIVISOR - 1
+    ) // CLUSTER_DENSITY_DIVISOR
+    threshold = max(base_threshold, density_threshold, 1)
     clusters: list[dict[str, Any]] = []
     for code, group in groups.items():
         mentions = len(group["item_ids"])
         ferment_days = len(group["dates"])
         if mentions < threshold or ferment_days < 2:
             continue
+        direction_counts: dict[str, int] = {}
+        for direction in group["item_directions"].values():
+            direction_counts[direction] = direction_counts.get(direction, 0) + 1
+        direction = _majority(
+            list(group["item_directions"].values()), tie_default="neutral"
+        ) or "neutral"
+        positive_ratio = (
+            direction_counts.get("positive", 0) / mentions if mentions else 0.0
+        )
         titles = [
             title
             for title, _ in sorted(
@@ -909,7 +996,9 @@ def fermenting_clusters(
                 "first_seen": min(group["dates"]),
                 "last_seen": max(group["dates"]),
                 "signal_bucket": _majority(group["buckets"]),
-                "direction": _majority(group["directions"]),
+                "direction": direction,
+                "direction_counts": direction_counts,
+                "positive_ratio": positive_ratio,
                 "titles": titles,
             }
         )

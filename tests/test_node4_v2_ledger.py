@@ -219,6 +219,51 @@ class Node4LedgerTest(unittest.TestCase):
         codes = {row["board_code"] for row in self._db_rows()}
         self.assertEqual(codes, {"881001", "881002", "881003", "881004"})
 
+    # ── 原始新闻噪声过滤 ──
+
+    def test_raw_news_noise_filtered_normal_news_still_mounts(self):
+        stats = self._mount(
+            [
+                self._news("珍珠奶茶的珍珠是塑料做的？谣言", source="今日头条"),
+                self._news("半导体 网传扩产受阻", source="sina"),
+                self._news("半导体 重大消息？", source="今日头条"),
+                self._news("半导体 突发新闻", source="抖音"),
+                self._news("半导体 突发新闻二", source="快手"),
+                self._news("半导体 突发新闻三", source="小红书"),
+                self._news("半导体 突发新闻四", source="B站热搜"),
+                self._news("半导体 突发新闻五", source="百度热搜"),
+                self._news("半导体 订单爆发", source="sina"),
+                self._news("半导体 龙头业绩向好", source="今日头条"),
+                self._news("今日晴转多云，适合出行", source="sina"),
+            ]
+        )
+        self.assertEqual(stats["rows"], 3)
+        self.assertEqual(stats["inserted"], 3)
+        self.assertEqual(stats["unmapped"], 1)
+
+        titles = {row["title"] for row in self._db_rows()}
+        self.assertEqual(
+            titles,
+            {"半导体 订单爆发", "半导体 龙头业绩向好", "今日晴转多云，适合出行"},
+        )
+
+    def test_raw_news_noise_filter_skips_non_raw_kinds(self):
+        rows = ledger.build_ledger_rows(
+            [
+                {
+                    "event_id": "evt-noise",
+                    "title": "网传半导体扩产？",
+                    "source": "抖音",
+                    "board_code": "881001",
+                }
+            ],
+            self.vocab,
+            self.day,
+            event_kind="bucket_event",
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["item_id"], "evt:evt-noise")
+
     # ── 去重与 mention 累加 ──
 
     def test_dedupe_and_mention_increment_across_days(self):
@@ -295,6 +340,84 @@ class Node4LedgerTest(unittest.TestCase):
         self.assertEqual(len(top["titles"]), 3)
         self.assertEqual(top["first_seen"], day1.isoformat())
         self.assertEqual(top["last_seen"], day2.isoformat())
+        self.assertEqual(top["direction"], "positive")
+        self.assertEqual(top["direction_counts"], {"positive": 3})
+        self.assertAlmostEqual(top["positive_ratio"], 1.0)
+
+    def test_fermenting_cluster_tie_direction_resolves_neutral(self):
+        day1 = self.day - timedelta(days=1)
+        day2 = self.day
+        self._mount(
+            [
+                self._news("半导体 扩产一", direction="positive"),
+                self._news("半导体 扩产二", direction="negative"),
+            ],
+            as_of=day1,
+        )
+        self._mount(
+            [
+                self._news("半导体 扩产三", direction="positive"),
+                self._news("半导体 扩产四", direction="negative"),
+            ],
+            as_of=day2,
+        )
+
+        clusters = ledger.fermenting_clusters(day2, lookback_days=14, min_mentions=3)
+        self.assertEqual(len(clusters), 1)
+        top = clusters[0]
+        self.assertEqual(top["board_code"], "881001")
+        self.assertEqual(top["direction"], "neutral")
+        self.assertEqual(top["direction_counts"], {"positive": 2, "negative": 2})
+        self.assertAlmostEqual(top["positive_ratio"], 0.5)
+
+    def test_fermenting_cluster_excludes_broad_market_titles(self):
+        day1 = self.day - timedelta(days=1)
+        day2 = self.day
+        self._mount(
+            [
+                self._news("午评：半导体 拉升"),
+                self._news("美联储 半导体 影响"),
+            ],
+            as_of=day1,
+        )
+        self._mount([self._news("收评：半导体 回落")], as_of=day2)
+
+        clusters = ledger.fermenting_clusters(day2, lookback_days=14, min_mentions=3)
+        self.assertEqual(clusters, [])
+
+    def test_fermenting_cluster_density_raises_threshold(self):
+        day1 = self.day - timedelta(days=1)
+        day2 = self.day
+        self._mount(
+            [
+                self._news("半导体 扩产一"),
+                self._news("半导体 扩产二"),
+            ],
+            as_of=day1,
+        )
+        self._mount(
+            [
+                self._news("半导体 扩产三"),
+                self._news("白酒 动销一"),
+                self._news("白酒 动销二"),
+                self._news("白酒 动销三"),
+                self._news("白酒 动销四"),
+                self._news("白酒 动销五"),
+            ],
+            as_of=day2,
+        )
+
+        baseline = ledger.fermenting_clusters(
+            day2, lookback_days=14, min_mentions=3
+        )
+        self.assertEqual([item["board_code"] for item in baseline], ["881001"])
+
+        with patch.object(ledger, "CLUSTER_DENSITY_DIVISOR", 2):
+            clusters = ledger.fermenting_clusters(
+                day2, lookback_days=14, min_mentions=3
+            )
+        self.assertEqual(clusters, [])
+        self.assertEqual(ledger.CLUSTER_DENSITY_DIVISOR, 500)
 
     # ── 查询形状 ──
 
