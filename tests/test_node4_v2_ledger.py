@@ -133,9 +133,33 @@ class Node4LedgerTest(unittest.TestCase):
                     "mention_count": row.mention_count,
                     "first_seen_date": row.first_seen_date,
                     "last_seen_date": row.last_seen_date,
+                    "content_tag": row.content_tag,
                 }
                 for row in rows
             ]
+
+    def _insert_row(
+        self, item_id, title, board_code, day, *, content_tag=None,
+        event_kind="raw_news", direction="positive",
+    ):
+        with self.db.get_session() as session:
+            session.add(
+                Node4BoardLedgerRecord(
+                    item_id=item_id,
+                    event_kind=event_kind,
+                    board_code=board_code,
+                    board_name="半导体" if board_code == "881001" else "白酒",
+                    title=title,
+                    signal_bucket="macro_policy",
+                    direction=direction,
+                    confidence=0.5,
+                    mention_count=1,
+                    first_seen_date=day,
+                    last_seen_date=day,
+                    content_tag=content_tag,
+                )
+            )
+            session.commit()
 
     def _news(self, title, source="cls", **extra):
         item = {"title": title, "source": source, "summary": ""}
@@ -263,6 +287,98 @@ class Node4LedgerTest(unittest.TestCase):
         )
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["item_id"], "evt:evt-noise")
+
+    # ── 宏观综述 / 程序性问询回执软打标 ──
+
+    def test_macro_digest_titles_mounted_with_tag_and_excluded_from_clusters(self):
+        day1 = self.day - timedelta(days=1)
+        day2 = self.day
+        self._mount(
+            [
+                self._news("投资避雷针：半导体资金动向"),
+                self._news("午评：半导体板块异动", source="sina"),
+                self._news("半导体 订单爆发"),
+            ],
+            as_of=day1,
+        )
+        self._mount([self._news("14点快评：半导体拉升")], as_of=day2)
+
+        rows = self._db_rows()
+        self.assertEqual(len(rows), 4)
+        tags = {row["title"]: row["content_tag"] for row in rows}
+        self.assertEqual(tags["投资避雷针：半导体资金动向"], "macro_digest")
+        self.assertEqual(tags["午评：半导体板块异动"], "macro_digest")
+        self.assertEqual(tags["14点快评：半导体拉升"], "macro_digest")
+        self.assertIsNone(tags["半导体 订单爆发"])
+
+        # 归档事实保留，查询项带 content_tag 供消费侧识别。
+        queried = ledger.query_board_ledger("881001", 14, day2)
+        self.assertEqual(queried["count"], 4)
+        self.assertEqual(
+            {item["title"]: item["content_tag"] for item in queried["items"]},
+            tags,
+        )
+
+        # 3 条 digest 跨 2 天本可成簇；过滤后仅剩 1 条正常事件 → 无簇。
+        clusters = ledger.fermenting_clusters(
+            day2, lookback_days=14, min_mentions=3
+        )
+        self.assertEqual(clusters, [])
+
+    def test_legacy_untagged_macro_digest_titles_excluded_from_clusters(self):
+        day1 = self.day - timedelta(days=1)
+        day2 = self.day
+        for idx, title in enumerate(
+            ["投资避雷针：白酒资金流向", "午评：白酒板块异动", "14点快评：白酒拉升"]
+        ):
+            self._insert_row(
+                f"legacy-noise-{idx}",
+                title,
+                "881002",
+                day1 if idx < 2 else day2,
+                content_tag=None,
+            )
+        for idx, title in enumerate(["银行 订单增长一", "银行 订单增长二", "银行 订单增长三"]):
+            self._insert_row(
+                f"legacy-normal-{idx}",
+                title,
+                "881003",
+                day1 if idx < 2 else day2,
+                content_tag=None,
+            )
+
+        clusters = ledger.fermenting_clusters(
+            day2, lookback_days=14, min_mentions=3
+        )
+        self.assertEqual([item["board_code"] for item in clusters], ["881003"])
+        self.assertEqual(clusters[0]["mentions"], 3)
+        self.assertEqual(clusters[0]["ferment_days"], 2)
+
+    def test_procedural_inquiry_reply_tagged_and_excluded_from_clusters(self):
+        day1 = self.day - timedelta(days=1)
+        day2 = self.day
+        self._mount(
+            [
+                self._news("半导体 问询函回复公告"),
+                self._news("半导体 问询函核查意见", source="sina"),
+                self._news("半导体 收到问询函"),
+            ],
+            as_of=day1,
+        )
+        self._mount([self._news("半导体 问询函评估报告")], as_of=day2)
+
+        rows = self._db_rows()
+        self.assertEqual(len(rows), 4)
+        tags = {row["title"]: row["content_tag"] for row in rows}
+        self.assertEqual(tags["半导体 问询函回复公告"], "macro_digest")
+        self.assertEqual(tags["半导体 问询函核查意见"], "macro_digest")
+        self.assertEqual(tags["半导体 问询函评估报告"], "macro_digest")
+        self.assertIsNone(tags["半导体 收到问询函"])
+
+        clusters = ledger.fermenting_clusters(
+            day2, lookback_days=14, min_mentions=3
+        )
+        self.assertEqual(clusters, [])
 
     # ── 去重与 mention 累加 ──
 

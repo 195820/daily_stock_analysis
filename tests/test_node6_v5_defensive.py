@@ -941,8 +941,118 @@ def test_leader_spillover_threshold():
         as_of=D0,
         enforce_verify=False,
     )
-    assert "B1" not in {intel.sector_code for intel in at_threshold.intels}
-    assert at_threshold.meta["excluded"]["B1"].startswith("negative_catalyst")
+    assert "B1" in {intel.sector_code for intel in at_threshold.intels}
+    assert "B1" not in at_threshold.meta["excluded"]
+    assert at_threshold.meta["soft_downgrade"] == ["B1"]
+    intel = next(item for item in at_threshold.intels if item.sector_code == "B1")
+    assert intel.classification == "caution"
+    assert "company_spillover_caution:regulatory:a2" in intel.reasoning
+
+
+def test_company_leader_spillover_is_soft_caution_not_hard_excluded():
+    features = [_feature("B1", "甲")]
+    sectors = [_sector("B1", "甲")]
+    supply = _supply([_stock("S1", "持仓", ["B1"])], sectors)
+    capital = _capital({"B1": _state("B1", "confirming")})
+
+    result = v5.build_v5_defensive(
+        supply=supply,
+        features=features,
+        capital=capital,
+        news=_news(negative_alerts=[{
+            "alert_scope": "leader_spillover",
+            "impact_scope": "company",
+            "board_code": "B1",
+            "board_codes": ["B1"],
+            "board_name": "甲",
+            "event_type": "regulatory",
+            "alert_id": "softcap",
+            "confidence": 0.90,
+        }]),
+        as_of=D0,
+        enforce_verify=False,
+    )
+
+    assert "B1" not in result.meta["excluded"]
+    assert result.meta["soft_downgrade"] == ["B1"]
+    intel = next(item for item in result.intels if item.sector_code == "B1")
+    assert intel.classification == "caution"
+    assert intel.reasoning.count("company_spillover_caution:regulatory:softcap") == 1
+
+
+def test_sector_wide_sector_alert_is_hard_excluded():
+    features = [_feature("B1", "甲")]
+    sectors = [_sector("B1", "甲")]
+    supply = _supply([_stock("S1", "持仓", ["B1"])], sectors)
+    capital = _capital({"B1": _state("B1", "confirming")})
+
+    result = v5.build_v5_defensive(
+        supply=supply,
+        features=features,
+        capital=capital,
+        news=_news(negative_alerts=[{
+            "alert_scope": "sector_wide",
+            "impact_scope": "sector",
+            "board_code": "B1",
+            "board_codes": ["B1"],
+            "board_name": "甲",
+            "event_type": "regulatory",
+            "alert_id": "hard",
+            "confidence": 0.90,
+        }]),
+        as_of=D0,
+        enforce_verify=False,
+    )
+
+    assert "B1" not in {item.sector_code for item in result.intels}
+    assert result.meta["excluded"]["B1"].startswith("negative_catalyst")
+
+
+def test_negative_alert_legacy_missing_impact_scope_inference():
+    features = [_feature("B1", "甲")]
+    sectors = [_sector("B1", "甲")]
+    supply = _supply([_stock("S1", "持仓", ["B1"])], sectors)
+    capital = _capital({"B1": _state("B1", "confirming")})
+
+    hard = v5.build_v5_defensive(
+        supply=supply,
+        features=features,
+        capital=capital,
+        news=_news(negative_alerts=[{
+            "alert_scope": "sector_wide",
+            "board_code": "B1",
+            "board_codes": ["B1"],
+            "board_name": "甲",
+            "event_type": "regulatory",
+            "alert_id": "legacy_sector",
+            "confidence": 0.90,
+        }]),
+        as_of=D0,
+        enforce_verify=False,
+    )
+    assert hard.meta["excluded"]["B1"].startswith("negative_catalyst")
+
+    soft = v5.build_v5_defensive(
+        supply=supply,
+        features=features,
+        capital=capital,
+        news=_news(negative_alerts=[{
+            "alert_scope": "leader_spillover",
+            "board_code": "B1",
+            "board_codes": ["B1"],
+            "board_name": "甲",
+            "event_type": "regulatory",
+            "alert_id": "legacy_leader",
+            "confidence": 0.90,
+        }]),
+        as_of=D0,
+        enforce_verify=False,
+    )
+    assert "B1" not in soft.meta["excluded"]
+    assert soft.meta["soft_downgrade"] == ["B1"]
+    intel = next(item for item in soft.intels if item.sector_code == "B1")
+    assert intel.classification == "caution"
+    assert "company_spillover_caution:regulatory:legacy_leader" in intel.reasoning
 
 
 # ---------------------------------------------------------------------------
@@ -1221,6 +1331,37 @@ def test_negative_board_news_row_requires_sector_scope():
     assert "B1" in {intel.sector_code for intel in mismatch.intels}
 
 
+def test_negative_board_news_legacy_missing_impact_scope_inference():
+    legacy_sector = _run_with_board_evidence(
+        _negative_board_row(alert_scope="sector_wide"),
+    )
+    assert legacy_sector.meta["excluded"]["B1"].startswith("negative_catalyst")
+
+    legacy_leader = _run_with_board_evidence(
+        _negative_board_row(alert_scope="leader_spillover"),
+    )
+    assert "B1" in {intel.sector_code for intel in legacy_leader.intels}
+    assert "negative_catalyst" not in str(
+        legacy_leader.meta["excluded"].get("B1", "")
+    )
+
+    invalid_impact = _run_with_board_evidence(
+        _negative_board_row(alert_scope="sector_wide", impact_scope="regional"),
+    )
+    assert "B1" in {intel.sector_code for intel in invalid_impact.intels}
+    assert "negative_catalyst" not in str(
+        invalid_impact.meta["excluded"].get("B1", "")
+    )
+
+
+def test_unscoped_ai_row_does_not_hard_exclude():
+    unscoped = _run_with_board_evidence(_negative_board_row())
+    assert "B1" in {intel.sector_code for intel in unscoped.intels}
+    assert "negative_catalyst" not in str(
+        unscoped.meta["excluded"].get("B1", "")
+    )
+
+
 # ---------------------------------------------------------------------------
 # D6：富索引 / 跨前缀去重 / cap ID / prompt 透传
 # ---------------------------------------------------------------------------
@@ -1414,6 +1555,8 @@ def test_commodity_negative_is_soft_unless_extreme():
             "title": f"甲醇2701 4日累计{change:+.2f}%",
             "direction": "negative",
             "confidence": 0.70,
+            "alert_scope": "sector_wide",
+            "impact_scope": "sector",
             "evidence_ids": ["commodity:MA2701:2026-12-10"],
             "source_channel": "commodity_rule",
             "event_type": "commodity_move",

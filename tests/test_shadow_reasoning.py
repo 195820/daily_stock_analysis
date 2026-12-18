@@ -145,6 +145,59 @@ def test_holdings_supply_renders_capital_card_for_current_schema() -> None:
     assert "无phase" not in text
 
 
+def test_holdings_supply_renders_explicit_no_flow_line() -> None:
+    text = "\n".join(
+        _render_shadow_section(
+            holdings_supply={
+                "coverage": {"wishes": [], "covered": [], "tracked": [], "missing": []},
+                "flow": None,
+            }
+        )
+    )
+    assert "- Node 3 资金流索引：无持仓诉求 / open thesis 缺失" in text
+    assert "命中 0/0" not in text
+    assert "持仓资金告警" not in text
+
+
+def test_holdings_supply_renders_flow_alerts_separately() -> None:
+    text = "\n".join(
+        _render_shadow_section(
+            holdings_supply={
+                "flow": {"hit_count": 1, "wishes": ["半导体"]},
+                "flow_alerts": [
+                    {
+                        "symbol": "600000",
+                        "name": "测试股",
+                        "board_name": "半导体",
+                        "trigger": "board_fading",
+                    },
+                    {
+                        "symbol": "600001",
+                        "name": "测试股2",
+                        "board_name": "消费",
+                        "trigger": "distributing_divergence",
+                    },
+                ],
+            }
+        )
+    )
+    assert "Node 3 资金流索引：命中 1/1 个持仓板块" in text
+    assert "- Node 3 持仓资金告警 2 条：半导体、消费" in text
+    assert "2/1" not in text
+
+
+def test_holdings_supply_intel_over_eight_shows_explicit_cap() -> None:
+    intel = [
+        {"name": f"板块{i}", "capital_phase": "probing", "strength": 50.0}
+        for i in range(10)
+    ]
+    text = "\n".join(_render_shadow_section(holdings_supply={"intel": intel}))
+    assert "Node 6 持仓专属情报 10 个：" in text
+    assert "（展示 8/10）" in text
+    assert "板块7(阶段:probing)" in text
+    assert "板块8(" not in text
+
+
 def test_holdings_llm_review_disabled_or_missing_returns_empty() -> None:
     assert _render_shadow_holdings_llm_review(None) == []
     assert _render_shadow_holdings_llm_review({"mode": "shadow", "enabled": False}) == []

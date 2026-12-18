@@ -1410,6 +1410,9 @@ class HoldingThesisRecord(Base):
     lifecycle_state = Column(String(20), nullable=False, default="intact", server_default="intact")
     # B2-c 埋伏买入补锚（2026-10-15 拍板）：thesis 为唯一入场锚源，埋伏行关联催化剂事件 ID
     catalyst_event_id = Column(String(64), nullable=True)
+    # 主驱动板块归因（TDX 板块代码）与次级驱动板块代码（JSON 列表）
+    primary_board_code = Column(String(16), nullable=True)
+    secondary_driver_codes = Column(Text, nullable=True)
     drift_watch_since = Column(Date, nullable=True)  # Fix 3: 漂移观察起始日
     drift_family = Column(String(64), nullable=True)  # Fix 3: 观察时的家族名
     is_open = Column(Boolean, nullable=False, default=True, index=True)
@@ -1692,6 +1695,7 @@ class Node4BoardLedgerRecord(Base):
     published_at = Column(String(32), nullable=True)
     stock_code = Column(String(16), nullable=True)  # 事件明确指向的个股（可空）
     signal_bucket = Column(String(32), nullable=True)  # macro_policy/supply_shock/earnings_breakthrough/negative_risk
+    content_tag = Column(String(32), nullable=True)  # Node4 macro_digest 软标签
     direction = Column(String(16), nullable=True)  # positive/negative/neutral
     trigger_terms = Column(Text, nullable=True)  # 命中词（JSON 数组字符串）
     confidence = Column(Float, nullable=True)
@@ -2021,6 +2025,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         new_columns = {
             "lifecycle_state": "VARCHAR(20) DEFAULT 'intact'",
             "catalyst_event_id": "VARCHAR(64)",
+            "primary_board_code": "VARCHAR(16)",
+            "secondary_driver_codes": "TEXT",
         }
         try:
             with self._SessionLocal() as session:
@@ -2068,6 +2074,98 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             logger.warning(
                 "[storage] holding_thesis_snapshots 列迁移失败，降级运行: %s", exc
             )
+            return
+
+        # 主驱动板块回填：仅填 primary_board_code IS NULL 的存量行，
+        # 永不覆盖人工/运行时已写入的非空值；解析不到保持 NULL（不猜测）。
+        try:
+            name_to_code = self._load_local_board_name_map()
+            if name_to_code:
+                from src.got.node7.primary_board import resolve_board_code_by_name
+
+                with self._SessionLocal() as session:
+                    rows = session.execute(
+                        text(
+                            "SELECT id, sector_name FROM holding_thesis_snapshots "
+                            "WHERE primary_board_code IS NULL "
+                            "AND sector_name IS NOT NULL"
+                        )
+                    ).fetchall()
+                    updated = 0
+                    for row_id, sector_name in rows:
+                        code = resolve_board_code_by_name(sector_name, name_to_code)
+                        if not code:
+                            continue
+                        result = session.execute(
+                            text(
+                                "UPDATE holding_thesis_snapshots "
+                                "SET primary_board_code = :code "
+                                "WHERE id = :row_id AND primary_board_code IS NULL"
+                            ),
+                            {"code": code, "row_id": row_id},
+                        )
+                        updated += result.rowcount or 0
+                    session.commit()
+                    if updated:
+                        logger.info(
+                            "[storage] 迁移 holding_thesis_snapshots: 回填主驱动板块 %d 行",
+                            updated,
+                        )
+        except Exception as exc:
+            logger.warning(
+                "[storage] holding_thesis_snapshots 主驱动板块回填失败，降级运行: %s",
+                exc,
+            )
+
+    @staticmethod
+    def _load_local_board_name_map() -> Dict[str, str]:
+        """读取本地 PIT TDX 板块名 -> board_code 映射（无 IO 回退为空 dict）。"""
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[1]
+        candidates = []
+        pit_root = root / "data" / "pit" / "tdx"
+        try:
+            if pit_root.is_dir():
+                dirs = sorted(
+                    (p for p in pit_root.iterdir() if p.is_dir()),
+                    key=lambda p: p.name,
+                    reverse=True,
+                )
+                for directory in dirs:
+                    candidate = directory / "tdx_board_constituents.json"
+                    if candidate.is_file():
+                        candidates.append(candidate)
+                        break
+        except OSError:
+            pass
+        fallback = root / "data" / "_replay" / "tdx_board_constituents.json"
+        if fallback.is_file():
+            candidates.append(fallback)
+
+        for path in candidates:
+            try:
+                with path.open("r", encoding="utf-8") as handle:
+                    payload = json.load(handle)
+            except (OSError, ValueError):
+                continue
+            boards = payload.get("boards") if isinstance(payload, dict) else None
+            if not isinstance(boards, dict):
+                continue
+            name_to_code: Dict[str, str] = {}
+            for code, entry in boards.items():
+                if not isinstance(entry, dict):
+                    continue
+                board_code = str(code).strip()
+                if not board_code:
+                    continue
+                for key in ("name", "cache_name"):
+                    name = entry.get(key)
+                    if isinstance(name, str) and name.strip():
+                        name_to_code.setdefault(name.strip(), board_code)
+            if name_to_code:
+                return name_to_code
+        return {}
 
     def _migrate_stock_daily_canonical_id(self) -> None:
         """幂等轻量迁移：为 stock_daily 补齐 §9 canonical_id 列 + 索引，并回填存量行。
@@ -2335,6 +2433,9 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         migrations = {
             "node4_events": {
                 "mention_count_run_based": "INTEGER DEFAULT 0",
+            },
+            "node4_board_ledger": {
+                "content_tag": "VARCHAR(32)",
             },
             "node4_raw_news": {
                 "appearance_count_run_based": "INTEGER DEFAULT 0",

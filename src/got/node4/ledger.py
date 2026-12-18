@@ -30,6 +30,7 @@ from src.got.node4.lexicon import (
     classify_event_bucket,
     detect_direction,
     extract_board_mentions,
+    is_macro_digest_title,
 )
 from src.got.news_retrieval import normalize_title
 from src.storage import DatabaseManager, Node4BoardLedgerRecord
@@ -53,27 +54,6 @@ CLUSTER_SCAN_LIMIT = 5000
 #: 台账规模越大，发酵簇的提及门禁越严：effective = max(min_mentions, ceil(rows / 500))。
 CLUSTER_DENSITY_DIVISOR = 500
 
-#: 大盘/宏观综述标题关键词：这类综合稿件不代表单一板块，不参与发酵簇聚合。
-_BROAD_MARKET_TITLE_KEYWORDS = (
-    "午报",
-    "午评",
-    "收评",
-    "早盘",
-    "盘前",
-    "三大指数",
-    "两市",
-    "沪指",
-    "深成指",
-    "创业板指",
-    "美股收评",
-    "美股收盘",
-    "美联储",
-    "欧洲央行",
-    "日本央行",
-    "美国CPI",
-    "美国PPI",
-    "非农就业",
-)
 
 #: 各来源的默认证据置信度（无显式 confidence 时）。
 _CONFIDENCE_BY_KIND = {
@@ -465,6 +445,7 @@ def _row(
     trigger_terms: list[str],
     confidence: float,
     day: date,
+    content_tag: Optional[str] = None,
 ) -> dict[str, Any]:
     return {
         "item_id": item_id,
@@ -484,6 +465,7 @@ def _row(
         "mention_count": 1,
         "first_seen_date": day,
         "last_seen_date": day,
+        "content_tag": content_tag,
     }
 
 
@@ -529,6 +511,7 @@ def build_ledger_rows(
         )
         event_type = _as_str(_pick(item, ("event_type", "category")))
         text = f"{title} {summary}".strip()
+        content_tag = "macro_digest" if is_macro_digest_title(title) else None
 
         item_id = _build_item_id(item, kind, day, title, source, published_at)
         bucket = _signal_bucket(item, title, summary, event_type)
@@ -569,6 +552,7 @@ def build_ledger_rows(
                     trigger_terms=terms,
                     confidence=confidence,
                     day=day,
+                    content_tag=content_tag,
                 )
             )
     return rows
@@ -618,6 +602,7 @@ def _model_kwargs(row: Mapping[str, Any]) -> dict[str, Any]:
         "mention_count": int(row.get("mention_count") or 1),
         "first_seen_date": _coerce_date(row.get("first_seen_date")),
         "last_seen_date": _coerce_date(row.get("last_seen_date")),
+        "content_tag": _as_str(row.get("content_tag"), 32) or None,
     }
 
 
@@ -649,6 +634,7 @@ def _apply_update(existing: Node4BoardLedgerRecord, row: Mapping[str, Any]) -> N
     existing.direction = _as_str(row.get("direction"), 16) or None
     existing.trigger_terms = _as_str(row.get("trigger_terms")) or None
     existing.confidence = row.get("confidence")
+    existing.content_tag = _as_str(row.get("content_tag"), 32) or None
 
 
 def _upsert_row(session: Any, row: Mapping[str, Any]) -> str:
@@ -786,6 +772,7 @@ def _row_to_item(row: Node4BoardLedgerRecord) -> dict[str, Any]:
         "mention_count": int(row.mention_count or 0),
         "first_seen": _iso_date(row.first_seen_date),
         "last_seen": _iso_date(row.last_seen_date),
+        "content_tag": _as_str(row.content_tag, 32) or None,
     }
 
 
@@ -872,14 +859,6 @@ def _majority(values: Sequence[str], tie_default: Optional[str] = None) -> Optio
     return winners[0]
 
 
-def _is_broad_market_title(title: str) -> bool:
-    """大盘/宏观综述稿（午报、收评、指数综述、海外央行等）不归属单一板块。"""
-    text = _as_str(title)
-    if not text:
-        return False
-    return any(keyword in text for keyword in _BROAD_MARKET_TITLE_KEYWORDS)
-
-
 def fermenting_clusters(
     as_of: Any = None,
     lookback_days: int = DEFAULT_LOOKBACK_DAYS,
@@ -902,6 +881,7 @@ def fermenting_clusters(
                 Node4BoardLedgerRecord.direction,
                 Node4BoardLedgerRecord.mention_count,
                 Node4BoardLedgerRecord.last_seen_date,
+                Node4BoardLedgerRecord.content_tag,
             )
             .where(
                 Node4BoardLedgerRecord.board_code.isnot(None),
@@ -932,7 +912,7 @@ def fermenting_clusters(
         if not code:
             continue
         title = _as_str(row.title)
-        if _is_broad_market_title(title):
+        if _as_str(row.content_tag) == "macro_digest" or is_macro_digest_title(title):
             continue
         group = groups.setdefault(
             code,

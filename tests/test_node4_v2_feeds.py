@@ -136,6 +136,57 @@ def test_parse_announcement_skips_procedural_inquiry_replies_but_keeps_receipt()
     assert [event["evidence_ids"][0] for event in events] == ["ann:P6"]
 
 
+def test_parse_announcement_exempts_expired_reduction_without_selling():
+    payload = {"data": {"list": [
+        _notice(
+            "N1",
+            "开普检测:关于公司部分大股东、董事减持计划期限届满未减持公司股份的公告",
+            "2026-12-08 09:00:00",
+            stock_code="003008",
+            stock_name="开普检测",
+            columns=("股东/实际控制人股份减持",),
+        ),
+    ]}}
+    events = parse_announcement_payload(payload, "2026-12-08")
+    assert events == []
+
+
+def test_parse_announcement_keeps_expired_reduction_with_followup_plan():
+    payload = {"data": {"list": [
+        _notice(
+            "N2",
+            "关于股东减持计划期限届满未减持及后续拟减持的公告",
+            "2026-12-08 09:00:00",
+        ),
+    ]}}
+    events = parse_announcement_payload(payload, "2026-12-08")
+    assert [event["event_type"] for event in events] == ["major_reduction"]
+
+
+def test_parse_announcement_exempts_cancelled_reduction_plan():
+    payload = {"data": {"list": [
+        _notice(
+            "N3",
+            "关于控股股东取消减持计划的公告",
+            "2026-12-08 09:00:00",
+        ),
+    ]}}
+    events = parse_announcement_payload(payload, "2026-12-08")
+    assert events == []
+
+
+def test_parse_announcement_keeps_disclosed_reduction_plan():
+    payload = {"data": {"list": [
+        _notice(
+            "N4",
+            "关于大股东减持计划预披露的公告",
+            "2026-12-08 09:00:00",
+        ),
+    ]}}
+    events = parse_announcement_payload(payload, "2026-12-08")
+    assert [event["event_type"] for event in events] == ["major_reduction"]
+
+
 def test_parse_announcement_dedupes_same_stock_type_day_cluster():
     payload = {"data": {"list": [
         _notice("Q1", "股东拟减持不超过2%股份", "2026-12-08 09:00:00", stock_code="600519"),

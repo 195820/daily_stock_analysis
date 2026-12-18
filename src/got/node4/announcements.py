@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import date, datetime, timedelta
 from typing import Any, Mapping, Optional
 
@@ -103,12 +104,29 @@ def _payload_items(payload: Any) -> list[dict]:
     return []
 
 
+#: 减持类公告中的「未减持/终止/取消」否定句式：判定 ``major_reduction`` 前先剥离。
+_MAJOR_REDUCTION_NEGATION_RE = re.compile(
+    r"(?:股份)?(?:减持计划)?(?:实施)?(?:期限|时间)?届满(?:暨)?未减持(?:公司)?(?:股份)?"
+    r"|提前终止(?:股份)?减持(?:计划)?"
+    r"|取消(?:股份)?减持(?:计划)?"
+)
+#: 剥离否定句式后的实质减持关键词（``major_reduction`` 专用）。
+_MAJOR_REDUCTION_ACTIVE_KEYWORDS = ("拟减持", "继续减持", "减持计划", "减持股份")
+
+
 def _match_negative_type(text: str) -> str:
     """按标题/公告栏目命中负面事件类型；声明序首个命中定性。"""
     if not text:
         return ""
     for event_type, keywords in ANNOUNCEMENT_EVENT_TYPES.items():
         if event_type not in _NEGATIVE_ANNOUNCEMENT_TYPES:
+            continue
+        if event_type == "major_reduction":
+            # 否定句式（期限届满未减持 / 提前终止 / 取消减持计划）先剥离，
+            # 残余文本仍含实质减持词才认定为减持利空。
+            residual = _MAJOR_REDUCTION_NEGATION_RE.sub("", text)
+            if any(word in residual for word in _MAJOR_REDUCTION_ACTIVE_KEYWORDS):
+                return event_type
             continue
         if any(keyword and keyword in text for keyword in keywords or ()):
             return event_type

@@ -451,12 +451,17 @@ def _alert_id(day: date, event: dict) -> str:
 
 
 def _build_alert(day: date, event: dict, scope: str, reason: str) -> dict:
+    board_codes = list(event["board_codes"])
+    if reason == "cluster_3plus":
+        # 成簇外溢只归属触发事件的板块，不广播个股关联的其他板块。
+        trigger_board = event["board_code"]
+        board_codes = [trigger_board] if trigger_board else []
     return {
         "alert_id": _alert_id(day, event),
         "alert_scope": scope,
         "impact_scope": event["impact_scope"],
         "board_code": event["board_code"],
-        "board_codes": list(event["board_codes"]),
+        "board_codes": board_codes,
         "board_name": event["board_name"],
         "stock_code": event["stock_code"],
         "stock_name": event["stock_name"],

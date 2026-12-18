@@ -1415,8 +1415,37 @@ def build_sector_supply_table(
 # ---------------------------------------------------------------------------
 
 
+def _normalise_amount_history(
+    history: Mapping[str, float] | None, as_of: str
+) -> dict[str, float]:
+    """规范化 13:30 成交额历史：ISO 日期键、有限浮点、仅保留 ``<= as_of``。"""
+    if not isinstance(history, Mapping):
+        return {}
+    out: dict[str, float] = {}
+    for key, value in history.items():
+        try:
+            day = _as_of_str(key)
+        except Exception:  # noqa: BLE001 - 非日期键忽略
+            continue
+        if len(day) != 10 or day[4] != "-" or day[7] != "-" or day > as_of:
+            continue
+        if len(day) == 10:
+            try:
+                datetime.strptime(day, "%Y-%m-%d")
+            except ValueError:
+                continue
+        number = _finite_float(value)
+        if number is None:
+            continue
+        out[day] = number
+    return out
+
+
 def build_macro_context_readonly(
-    panel: pd.DataFrame, *, as_of: str | _date
+    panel: pd.DataFrame,
+    *,
+    as_of: str | _date,
+    amount_1330_history: Mapping[str, float] | None = None,
 ) -> dict:
     """13:30 / 15:05 全市场只读环境上下文（不参与硬否决）。
 
@@ -1436,7 +1465,16 @@ def build_macro_context_readonly(
         "yesterday_limit_up_premium": None,
         "amount_total": 0.0,
         "amount_pct60": None,
+        "amount_pct60_basis": "missing",
+        "amount_pct60_days": 0,
+        "amount_pct60_window_start": None,
+        "amount_pct60_window_end": None,
+        "amount_pct60_includes_as_of": None,
+        "amount_pct60_note": None,
         "above_ma20_ratio": None,
+        "above_ma20_ratio_basis": (
+            "current_close_vs_rolling_ma20_available_panel_dates"
+        ),
         "ice_point": False,
         "allow_zero_actionable": False,
         "notes": [],
@@ -1509,13 +1547,100 @@ def build_macro_context_readonly(
         frame.groupby("trade_date", sort=True)["amount"].sum().astype("float64")
     )
     amount_total = float(amount_by_date.loc[asof]) if asof in amount_by_date.index else 0.0
-    amount_history = amount_by_date.loc[
-        [date for date in amount_by_date.index if date <= asof]
-    ].tail(60)
-    amount_pct60 = None
     has_amount = bool(_numeric(frame, "amount").notna().any())
-    if has_amount and len(amount_history) >= 2:
-        amount_pct60 = _finite_float(_midrank(amount_history).iloc[-1])
+
+    amount_pct60 = None
+    amount_pct60_basis = "missing"
+    amount_pct60_days = 0
+    amount_pct60_window_start = None
+    amount_pct60_window_end = None
+    amount_pct60_includes_as_of = None
+    amount_pct60_note = None
+
+    panel_current_amount = None
+    if has_amount and asof in amount_by_date.index:
+        panel_current_amount = _finite_float(amount_by_date.loc[asof])
+    history_values = _normalise_amount_history(amount_1330_history, asof)
+    current_amount = (
+        panel_current_amount
+        if panel_current_amount is not None
+        else history_values.get(asof)
+    )
+
+    # 主路径：13:30 同刻历史（30m <=13:30 + 快照），as_of 为最新评估点。
+    if history_values and current_amount is not None:
+        same_time = dict(history_values)
+        same_time[asof] = current_amount
+        requested_dates = sorted(day for day in same_time if day <= asof)
+        if asof in same_time and requested_dates and requested_dates[-1] == asof:
+            selected_dates = requested_dates[-60:]
+            if len(selected_dates) >= 2:
+                series = pd.Series(
+                    [same_time[day] for day in selected_dates],
+                    index=selected_dates,
+                    dtype="float64",
+                )
+                pct = _finite_float(_midrank(series).iloc[-1])
+                if pct is not None:
+                    amount_pct60 = pct
+                    amount_pct60_basis = "intraday_1330_same_time"
+                    amount_pct60_days = len(selected_dates)
+                    amount_pct60_window_start = selected_dates[0]
+                    amount_pct60_window_end = selected_dates[-1]
+                    amount_pct60_includes_as_of = True
+                    amount_pct60_note = (
+                        "same_time: intraday_1330 window "
+                        f"{selected_dates[0]}..{selected_dates[-1]} "
+                        f"days={len(selected_dates)}; as_of included as evaluation point"
+                    )
+
+    # 显式回退：仅用已完成面板日 `< as_of`（最近 59 日），append as_of 作为评估点。
+    if amount_pct60 is None:
+        prior_pairs: list[tuple[str, float]] = []
+        if has_amount:
+            for day in amount_by_date.index:
+                day_text = _as_of_str(day)
+                if day_text >= asof:
+                    continue
+                value = _finite_float(amount_by_date.loc[day])
+                if value is not None:
+                    prior_pairs.append((day_text, value))
+        prior_pairs.sort(key=lambda item: item[0])
+        prior_pairs = prior_pairs[-59:]
+        if current_amount is not None and prior_pairs:
+            fallback_dates = [day for day, _ in prior_pairs] + [asof]
+            if len(fallback_dates) >= 2:
+                series = pd.Series(
+                    [value for _, value in prior_pairs] + [current_amount],
+                    index=fallback_dates,
+                    dtype="float64",
+                )
+                pct = _finite_float(_midrank(series).iloc[-1])
+                if pct is not None:
+                    amount_pct60 = pct
+                    amount_pct60_basis = "completed_days_lagged"
+                    amount_pct60_days = len(fallback_dates)
+                    amount_pct60_window_start = fallback_dates[0]
+                    amount_pct60_window_end = fallback_dates[-1]
+                    amount_pct60_includes_as_of = False
+                    amount_pct60_note = (
+                        "T-1 lagged baseline: prior completed panel dates "
+                        f"{prior_pairs[0][0]}..{prior_pairs[-1][0]} "
+                        f"(prior_days={len(prior_pairs)}) + as_of evaluation "
+                        f"point {asof}; series_days={len(fallback_dates)}; "
+                        "amount_pct60_includes_as_of=false "
+                        "(as_of not counted in historical baseline)"
+                    )
+        if amount_pct60 is None:
+            amount_pct60_basis = "missing"
+            amount_pct60_days = 0
+            amount_pct60_window_start = None
+            amount_pct60_window_end = None
+            amount_pct60_includes_as_of = None
+            amount_pct60_note = (
+                "insufficient amount history: need current as_of amount and "
+                "at least one prior date"
+            )
 
     ma20 = close.groupby(frame["code"], sort=False).transform(
         lambda values: values.rolling(20, min_periods=20).mean()
@@ -1539,8 +1664,12 @@ def build_macro_context_readonly(
         "engineering_rule: ice_point = above_ma20_ratio<=0.30 and amount_pct60<=0.30",
         "readonly_context_only: 仅供 Node 6 抬高新开仓证据门槛，不参与硬否决",
     ]
-    if len(amount_history) < 60:
-        notes.append(f"amount_history_days={len(amount_history)}<60")
+    if amount_pct60_note is not None:
+        notes.append(amount_pct60_note)
+    if amount_pct60_basis == "missing":
+        notes.append("amount_pct60_basis=missing")
+    elif amount_pct60_days < 60:
+        notes.append(f"amount_history_days={amount_pct60_days}<60")
 
     return {
         "readonly_context_only": True,
@@ -1559,8 +1688,17 @@ def build_macro_context_readonly(
         "amount_pct60": (
             None if amount_pct60 is None else round(float(amount_pct60), 4)
         ),
+        "amount_pct60_basis": amount_pct60_basis,
+        "amount_pct60_days": int(amount_pct60_days),
+        "amount_pct60_window_start": amount_pct60_window_start,
+        "amount_pct60_window_end": amount_pct60_window_end,
+        "amount_pct60_includes_as_of": amount_pct60_includes_as_of,
+        "amount_pct60_note": amount_pct60_note,
         "above_ma20_ratio": (
             None if above_ma20_ratio is None else round(float(above_ma20_ratio), 4)
+        ),
+        "above_ma20_ratio_basis": (
+            "current_close_vs_rolling_ma20_available_panel_dates"
         ),
         "ice_point": ice_point,
         "allow_zero_actionable": ice_point,
@@ -1648,6 +1786,7 @@ def build_defensive_supply(
     board_position: Any = None,
     xdxr_path: str | Path | None = None,
     vol_surge_meta: Mapping[str, Any] | None = None,
+    amount_1330_history: Mapping[str, float] | None = None,
 ) -> DefensiveSupply:
     """总装四通道：个股卫生 + 板块三分类 + 只读宏观。"""
     asof = _as_of_str(as_of)
@@ -1682,7 +1821,9 @@ def build_defensive_supply(
         board_flow_history=history,
         board_position=board_position,
     )
-    macro = build_macro_context_readonly(sliced, as_of=asof)
+    macro = build_macro_context_readonly(
+        sliced, as_of=asof, amount_1330_history=amount_1330_history
+    )
 
     code_boards = _code_to_boards(members)
     records = _stocks_as_records(hygiene) if not hygiene.empty else []
@@ -1744,6 +1885,10 @@ def build_defensive_supply(
             "daily_proxy_1330" if vol_surge_resolved > 0 else "missing"
         ),
         "vol_surge_resolved": vol_surge_resolved,
+        "amount_pct60_basis": macro.get("amount_pct60_basis"),
+        "amount_pct60_days": macro.get("amount_pct60_days"),
+        "amount_pct60_window_start": macro.get("amount_pct60_window_start"),
+        "amount_pct60_window_end": macro.get("amount_pct60_window_end"),
     }
     if isinstance(vol_surge_meta, Mapping):
         for out_key, in_key in (
@@ -1777,6 +1922,7 @@ def build_supply_for_date(
     board_position: Any = None,
     xdxr_path: str | Path | None = None,
     vol_surge_meta: Mapping[str, Any] | None = None,
+    amount_1330_history: Mapping[str, float] | None = None,
 ) -> DefensiveSupply:
     """按指定日期切片回看并总装（防未来函数入口）。"""
     asof = _as_of_str(date)
@@ -1791,6 +1937,7 @@ def build_supply_for_date(
         board_position=board_position,
         xdxr_path=xdxr_path,
         vol_surge_meta=vol_surge_meta,
+        amount_1330_history=amount_1330_history,
     )
 
 

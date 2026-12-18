@@ -12,7 +12,11 @@ from datetime import date
 import pytest
 
 from src.got.node7.adapter import BoardSpec, Phase2Inputs
-from src.got.node7.selector import Candidate, select_candidates
+from src.got.node7.selector import (
+    Candidate,
+    select_candidates,
+    select_watchlist_candidates,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -28,7 +32,7 @@ def _board(code, name, score=0.0):
     )
 
 
-def _inputs(boards, members, supply):
+def _inputs(boards, members, supply, blocked_symbols=()):
     return Phase2Inputs(
         as_of=date(2026, 12, 9),
         regime="bull",
@@ -37,6 +41,7 @@ def _inputs(boards, members, supply):
         board_members=members,
         supply_stocks=supply,
         watch_alerts={},
+        blocked_symbols=tuple(blocked_symbols),
     )
 
 
@@ -368,3 +373,78 @@ def test_cooldown_normalizes_whitespace_case_and_dedupes():
 
     assert [candidate.symbol for candidate in picked] == ["000002"]
     assert picked[0].rank_in_board == 1
+
+
+# ---------------------------------------------------------------------------
+# 黑名单（news_context.blocked_symbols）与只读观察池
+# ---------------------------------------------------------------------------
+
+
+def test_blocked_symbols_excluded_and_do_not_consume_cap():
+    inputs = _inputs(
+        [_board("B1", "Board 1"), _board("B2", "Board 2")],
+        {"B1": ("000001", "000002", "000003"), "B2": ("600000",)},
+        {
+            "000001": _row(100.0, "Blocked"),
+            "000002": _row(90.0, "Next"),
+            "000003": _row(80.0, "Third"),
+            "600000": _row(70.0, "Other"),
+        },
+        blocked_symbols=(" 000001 ", "000001"),
+    )
+
+    picked = select_candidates(
+        inputs,
+        set(),
+        100.0,
+        max_new_positions=2,
+        cooldown_symbols={"000002"},
+    )
+
+    assert [candidate.symbol for candidate in picked] == ["000003", "600000"]
+    assert [candidate.rank_in_board for candidate in picked] == [1, 1]
+
+
+def test_watchlist_ignores_budget_and_respects_filters_and_cap():
+    inputs = _inputs(
+        [_board("B1", "Board 1"), _board("B2", "Board 2")],
+        {"B1": ("000001", "000002", "000003"), "B2": ("600000",)},
+        {
+            "000001": _row(100.0, "Held"),
+            "000002": _row(90.0, "Blocked"),
+            "000003": _row(80.0, "Cooldown"),
+            "600000": _row(70.0, "Pick"),
+        },
+        blocked_symbols=("000002",),
+    )
+
+    picked = select_watchlist_candidates(
+        inputs,
+        {"000001"},
+        max_new_positions=3,
+        cooldown_symbols={"000003"},
+    )
+    assert [candidate.symbol for candidate in picked] == ["600000"]
+    assert picked[0].rank_in_board == 1
+
+    capped = select_watchlist_candidates(inputs, set(), max_new_positions=0)
+    assert capped == []
+    assert select_watchlist_candidates(_inputs([], {}, {}), set()) == []
+
+
+def test_watchlist_shares_ordering_and_cap_with_executable_selection():
+    inputs = _inputs(
+        [_board("B1", "Board 1"), _board("B2", "Board 2")],
+        {"B1": ("000001", "000002"), "B2": ("600000",)},
+        {
+            "000001": _row(10.0, "A"),
+            "000002": _row(20.0, "B"),
+            "600000": _row(15.0, "C"),
+        },
+    )
+
+    expected = select_candidates(inputs, set(), 100.0, max_new_positions=2)
+    watchlist = select_watchlist_candidates(inputs, set(), max_new_positions=2)
+    assert watchlist == expected
+    assert [candidate.symbol for candidate in watchlist] == ["000002", "600000"]
+    assert select_candidates(inputs, set(), 0.0, max_new_positions=2) == []

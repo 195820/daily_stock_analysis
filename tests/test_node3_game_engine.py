@@ -391,9 +391,8 @@ class TestGameEngine(unittest.IsolatedAsyncioTestCase):
             {"board_fading"},
         )
         self.assertIsNotNone(result.evidence.holdings_flow_index)
-        self.assertEqual(
-            result.evidence.holdings_flow_index["alerts"], alerts,
-        )
+        self.assertNotIn("alerts", result.evidence.holdings_flow_index)
+        self.assertEqual(result.holdings_capital_alerts, alerts)
 
         metrics = result.data_quality_metrics
         self.assertEqual(set(metrics), {
@@ -430,6 +429,30 @@ class TestGameEngine(unittest.IsolatedAsyncioTestCase):
         self.assertIn("资金迁徙蓄水行业", result.reasoning)
         self.assertIn("板块资金阶段", result.reasoning)
         self.assertIn("持仓资金告警", result.reasoning)
+
+    async def test_no_wishes_leaves_flow_index_none_without_alerts_key(self):
+        supply = _build_supply()
+        sector_context = _build_sector_context(supply)
+        node = self._build_node(supply)
+        holdings = HoldingsContext(
+            symbols=["600000"],
+            positions=[
+                HoldingBrief(
+                    symbol="600000",
+                    name="测试股00",
+                    sector_name=_industry_name(1),
+                ),
+            ],
+        )
+
+        with patch.dict(os.environ, {"GOT_NODE3_GAME_ENGINE": "1"}), patch(
+            "src.got.node3.flow_base.load_board_state_history",
+            return_value={},
+        ):
+            result = await node.run(None, sector_context, holdings)
+
+        self.assertTrue(result.holdings_capital_alerts)
+        self.assertIsNone(result.evidence.holdings_flow_index)
 
     async def test_migration_uses_leaf_industries_only(self):
         """父级层级行（type=industry_t）不得进入 migration 叶行业口径。"""

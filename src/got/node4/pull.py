@@ -24,6 +24,7 @@ from src.got.catalyst_config import (
     GOT_NODE4_PULL_LOOKBACK_DAYS,
     GOT_NODE4_PULL_MAX_BOARDS,
 )
+from src.got.node4.lexicon import is_macro_digest_title
 
 logger = logging.getLogger(__name__)
 
@@ -152,10 +153,16 @@ def _evidence_row(
     """
     confidence = float(item.get("confidence") or 0.5)
     item_id = item.get("item_id")
+    title = item.get("title") or ""
+    macro_digest = bool(
+        item.get("content_tag") == "macro_digest"
+        or is_macro_digest_title(title)
+    )
     row = {
         "cluster_id": item_id,
-        "title": item.get("title") or "",
+        "title": title,
         "direction": str(item.get("direction") or "neutral"),
+        "macro_digest": macro_digest,
         "impact": 1,
         "confidence": min(confidence, _LEDGER_CONFIDENCE_CAP),
         "relevance": "ledger_pull",
@@ -260,11 +267,12 @@ def _merge_ledger_evidence(
     *,
     as_of: Any = None,
     return_provider: Any = None,
-) -> tuple[int, int]:
+) -> tuple[int, int, int]:
     """把台账行转换为证据行并合并进 ``board_ledger_evidence``（不覆盖其他板块）。
 
     合并后按 ``(board_code, cluster_id, title)`` 去重（含已有行与本次拉取行），
-    避免重复回拉灌入重复簇。Returns ``(新增行数, 去重丢弃行数)``。
+    避免重复回拉灌入重复簇；宏观/大盘综述等 ``macro_digest`` 行只计不合并
+    （归档事实不动，消费侧屏蔽）。Returns ``(新增行数, 去重丢弃行数, 噪声过滤行数)``。
 
     ``return_provider(board_code, start_date, end_date)`` 可注入以替代默认兑现
     追踪器（仅在台账行带有效首见日期时懒加载/调用），结果按板块+首见日缓存。
@@ -325,12 +333,19 @@ def _merge_ledger_evidence(
 
     total = 0
     deduped = 0
+    macro_digest_filtered = 0
     for code in boards:
         bucket = ledger.get(code) or {}
         items = bucket.get("items") or []
         board_seen = seen.setdefault(code, set())
         for item in items:
             if not isinstance(item, dict):
+                continue
+            if (
+                item.get("content_tag") == "macro_digest"
+                or is_macro_digest_title(item.get("title") or "")
+            ):
+                macro_digest_filtered += 1
                 continue
             first_seen_day = _parse_date_value(
                 item.get("first_seen") or item.get("first_seen_date")
@@ -343,6 +358,9 @@ def _merge_ledger_evidence(
             row = _evidence_row(
                 item, as_of=as_of_day, return_data=return_data,
             )
+            if row.get("macro_digest"):
+                macro_digest_filtered += 1
+                continue
             row["board_code"] = code
             key = _row_key(row, code)
             if key in board_seen:
@@ -352,10 +370,15 @@ def _merge_ledger_evidence(
             merged.setdefault(code, []).append(row)
             total += 1
     news_ctx.board_ledger_evidence = merged
-    return total, deduped
+    return total, deduped, macro_digest_filtered
 
 
-def _pull_summary(boards: int, evidence_rows: int, deduped: int = 0) -> dict:
+def _pull_summary(
+    boards: int,
+    evidence_rows: int,
+    deduped: int = 0,
+    macro_digest_filtered: int = 0,
+) -> dict:
     ledger_empty = bool(boards) and evidence_rows == 0
     return {
         "boards": boards,
@@ -363,6 +386,7 @@ def _pull_summary(boards: int, evidence_rows: int, deduped: int = 0) -> dict:
         "status": "ok" if evidence_rows else "empty",
         "ledger_empty": ledger_empty,
         "deduped": deduped,
+        "macro_digest_filtered": macro_digest_filtered,
     }
 
 
@@ -383,7 +407,7 @@ def pull_for_capital_anomalies(
     Returns:
         ``{"boards": int, "evidence_rows": int,
         "status": "ok"|"empty"|"failed", "ledger_empty": bool,
-        "deduped": int}``
+        "deduped": int, "macro_digest_filtered": int}``
     """
     try:
         boards = detect_capital_anomaly_boards(
@@ -400,11 +424,13 @@ def pull_for_capital_anomalies(
             boards, as_of, lookback_days=GOT_NODE4_PULL_LOOKBACK_DAYS,
         ) or {}
 
-        total, deduped = _merge_ledger_evidence(
+        total, deduped, macro_digest_filtered = _merge_ledger_evidence(
             news_ctx, ledger, boards,
             as_of=as_of, return_provider=return_provider,
         )
-        summary = _pull_summary(len(boards), total, deduped)
+        summary = _pull_summary(
+            len(boards), total, deduped, macro_digest_filtered,
+        )
         _set_meta(news_ctx, summary)
         return summary
     except Exception as exc:  # noqa: BLE001 — 旁路供数，绝不阻断 GOT
@@ -415,6 +441,7 @@ def pull_for_capital_anomalies(
             "status": "failed",
             "ledger_empty": False,
             "deduped": 0,
+            "macro_digest_filtered": 0,
         }
         try:
             _set_meta(news_ctx, summary)
@@ -440,7 +467,7 @@ def pull_for_boards(
     Returns:
         ``{"boards": int, "evidence_rows": int,
         "status": "ok"|"empty"|"failed", "ledger_empty": bool,
-        "deduped": int}``
+        "deduped": int, "macro_digest_filtered": int}``
     """
     try:
         limit = _resolve_max_boards(max_boards)
@@ -456,11 +483,13 @@ def pull_for_boards(
             boards, as_of, lookback_days=GOT_NODE4_PULL_LOOKBACK_DAYS,
         ) or {}
 
-        total, deduped = _merge_ledger_evidence(
+        total, deduped, macro_digest_filtered = _merge_ledger_evidence(
             news_ctx, ledger, boards,
             as_of=as_of, return_provider=return_provider,
         )
-        summary = _pull_summary(len(boards), total, deduped)
+        summary = _pull_summary(
+            len(boards), total, deduped, macro_digest_filtered,
+        )
         _set_pull_pool_meta(news_ctx, summary)
         return summary
     except Exception as exc:  # noqa: BLE001 — 旁路供数，绝不阻断 GOT
@@ -471,6 +500,7 @@ def pull_for_boards(
             "status": "failed",
             "ledger_empty": False,
             "deduped": 0,
+            "macro_digest_filtered": 0,
         }
         try:
             _set_pull_pool_meta(news_ctx, summary)

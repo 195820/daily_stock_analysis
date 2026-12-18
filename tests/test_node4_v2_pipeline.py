@@ -119,6 +119,7 @@ def _run(
     watchlist=None,
     extract_capture=None,
     patch_extract=True,
+    ann_feed=None,
 ):
     vocab = vocab or _vocab()
     monkeypatch.setattr(pipeline, "TRACE_DIR", tmp_path / "got_daily")
@@ -137,11 +138,14 @@ def _run(
         return {}
 
     monkeypatch.setattr(pipeline, "mount_events", _mount_events)
-    monkeypatch.setattr(
-        pipeline,
-        "build_announcement_feed",
-        lambda as_of, v, *, enabled=True: (list(ann), ann_status),
-    )
+    if ann_feed is not None:
+        monkeypatch.setattr(pipeline, "build_announcement_feed", ann_feed)
+    else:
+        monkeypatch.setattr(
+            pipeline,
+            "build_announcement_feed",
+            lambda as_of, v, *, enabled=True: (list(ann), ann_status),
+        )
     monkeypatch.setattr(
         pipeline,
         "build_commodity_events",
@@ -211,6 +215,23 @@ def _event(title: str, *, direction="positive", confidence=0.8, board="880001", 
         "evidence_ids": [f"news:{title}"],
         "source_type": "cls",
         "published_at": "2026-12-08 09:00:00",
+    }
+    event.update(extra)
+    return event
+
+
+def _ann(title: str, stock_code: str = "", **extra):
+    event = {
+        "title": title,
+        "summary": title,
+        "stock_code": stock_code,
+        "stock_name": "",
+        "event_type": "investigation",
+        "direction": "negative",
+        "confidence": 1.0,
+        "evidence_ids": ["ann:1"],
+        "source_channel": "structured_announcement",
+        "published_at": "2026-12-08",
     }
     event.update(extra)
     return event
@@ -639,6 +660,90 @@ def test_trace_file_written(monkeypatch, tmp_path):
     assert trace["bucket_stats"][0]["bucket"] == "supply_shock"
     assert trace["metrics"]["board_hallucination_rate"] == pytest.approx(2 / 3)
     assert "prompt" not in path.read_text(encoding="utf-8")
+
+
+def test_blocked_symbols_normalized_unique_sorted_from_ann_events(
+    monkeypatch, tmp_path
+):
+    node = _fake_node([{"title": "raw"}], [{"title": "raw"}])
+    ann = [
+        _ann("某公司被立案调查", "600519"),
+        _ann("某公司拟减持", "2"),
+        _ann("某公司预亏", "000001"),
+        _ann("某公司无代码", ""),
+        _ann("某公司再次被立案", "600519"),
+        _ann("某公司带后缀", "300750.SZ"),
+    ]
+
+    result, _ = _run(monkeypatch, tmp_path, node, ann=ann)
+
+    assert result.blocked_symbols == ["000001", "000002", "300750", "600519"]
+
+
+def test_blocked_symbols_from_purified_announcement_feed(monkeypatch, tmp_path):
+    node = _fake_node([{"title": "raw"}], [{"title": "raw"}])
+    vocab = _vocab()
+    vocab.stock_to_boards = {
+        "600519": [SimpleNamespace(code="880001")],
+        "002859": [SimpleNamespace(code="880002")],
+        "003008": [SimpleNamespace(code="880002")],
+    }
+    notices = [
+        {
+            "art_code": "N1",
+            "title": "关于公司收到立案告知书的公告",
+            "notice_date": "2026-12-08 09:00:00",
+            "codes": [{"stock_code": "600519", "short_name": "贵州茅台"}],
+            "columns": [{"column_name": "重大事项"}],
+        },
+        {
+            "art_code": "N2",
+            "title": "开普检测:关于公司部分大股东、董事减持计划期限届满未减持公司股份的公告",
+            "notice_date": "2026-12-08 09:01:00",
+            "codes": [{"stock_code": "003008", "short_name": "开普检测"}],
+            "columns": [{"column_name": "股东/实际控制人股份减持"}],
+        },
+        {
+            "art_code": "N3",
+            "title": "关于对深圳证券交易所问询函回复的公告",
+            "notice_date": "2026-12-08 09:02:00",
+            "codes": [{"stock_code": "002859", "short_name": "某公司"}],
+            "columns": [{"column_name": "重大事项"}],
+        },
+        {
+            "art_code": "N4",
+            "title": "关于股东拟减持股份的公告",
+            "notice_date": "2026-12-08 09:03:00",
+            "codes": [{"stock_code": "002859", "short_name": "某公司"}],
+            "columns": [{"column_name": "股东/实际控制人股份减持"}],
+        },
+    ]
+    from src.got.node4 import announcements
+
+    monkeypatch.setattr(
+        announcements,
+        "fetch_announcements",
+        lambda as_of, limit=200: {"data": {"list": notices}},
+    )
+
+    def _ann_feed(as_of, v, *, enabled=True):
+        return announcements.build_announcement_feed(as_of, v, enabled=enabled)
+
+    result, mounted = _run(
+        monkeypatch, tmp_path, node, vocab=vocab, ann_feed=_ann_feed,
+    )
+
+    assert result.blocked_symbols == ["002859", "600519"]
+    ann_titles = [
+        event["title"]
+        for kind, events in mounted
+        if kind == "announcement"
+        for event in events
+    ]
+    assert ann_titles == [
+        "关于公司收到立案告知书的公告",
+        "关于股东拟减持股份的公告",
+    ]
 
 
 def test_watchlist_forwarded_to_negative_gate(monkeypatch, tmp_path):

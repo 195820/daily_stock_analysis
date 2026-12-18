@@ -38,6 +38,8 @@ if str(ROOT) not in sys.path:
 DEFAULT_PANEL = ROOT / "data" / "_replay" / "v7_panel.parquet"
 DEFAULT_CONSTITUENTS = ROOT / "data" / "_replay" / "tdx_board_constituents.json"
 DEFAULT_OUT_DIR = ROOT / "data" / "defensive_supply"
+DEFAULT_INTRADAY_30M = ROOT / "data" / "_intraday_30m"
+DEFAULT_SNAPSHOT_DIR = ROOT / "data" / "intraday_1330"
 
 PANEL_COLUMNS = [
     "code", "name", "trade_date", "is_st", "limit_pct", "prev_close",
@@ -78,6 +80,8 @@ def build_snapshot(
     panel_path: Path = DEFAULT_PANEL,
     constituents_path: Path = DEFAULT_CONSTITUENTS,
     history_days: int = 120,
+    store_dir: Path = DEFAULT_INTRADAY_30M,
+    snapshot_dir: Path = DEFAULT_SNAPSHOT_DIR,
 ):
     from src.got.node2.defensive_supply import build_supply_for_date, load_board_members
 
@@ -92,13 +96,32 @@ def build_snapshot(
             f"panel 无 {as_of} 当日 13:30 行（最新 {latest}）："
             "请等当日 13:30 面板生成后重跑，禁止用旧面板冒充当日供数"
         )
+    amount_history = None
+    amount_history_meta = None
+    try:
+        from src.got.node2.amount_history import build_1330_amount_history
+
+        history, meta = build_1330_amount_history(
+            as_of,
+            store_dir=Path(store_dir),
+            snapshot_dir=Path(snapshot_dir),
+            bootstrap_panel=panel_path,
+        )
+    except Exception:  # noqa: BLE001 - optional history; fallback basis applies
+        history, meta = {}, None
+    if history:
+        amount_history = history
+        amount_history_meta = meta
     supply = build_supply_for_date(
         panel,
         members,
         as_of,
         history_days=history_days,
         flow_metrics=None,
+        amount_1330_history=amount_history,
     )
+    if amount_history_meta is not None:
+        supply.meta["amount_1330_history_meta"] = amount_history_meta
     if not supply.stocks:
         raise SystemExit(
             f"{as_of} 供数 stocks=0：panel 行存在但卫生快照为空，拒绝写盘"
@@ -137,7 +160,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     print(
         f"[defensive_supply] {as_of} → {path} | stocks={len(supply.stocks)} "
         f"sectors={len(supply.sectors)} tiers={tiers} "
-        f"ice_point={supply.macro.get('ice_point')}"
+        f"ice_point={supply.macro.get('ice_point')} "
+        f"amount_pct60_basis={supply.macro.get('amount_pct60_basis')}"
     )
     return 0
 

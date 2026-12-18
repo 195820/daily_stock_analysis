@@ -164,10 +164,98 @@ class TestMigrationBackfill:
         conn = sqlite3.connect(path)
         cols = [r[1] for r in conn.execute(
             "PRAGMA table_info(holding_thesis_snapshots)").fetchall()]
+        ledger_cols = [r[1] for r in conn.execute(
+            "PRAGMA table_info(node4_board_ledger)").fetchall()]
         conn.close()
         assert "lifecycle_state" in cols
         assert "catalyst_event_id" in cols
+        assert "primary_board_code" in cols
+        assert "secondary_driver_codes" in cols
+        assert "content_tag" in ledger_cols
         assert db is not None
+
+    def test_primary_board_backfill_and_preserve_manual(self, fresh_db, monkeypatch):
+        """旧库迁移回填 primary_board_code；未知保持 NULL；重跑不覆盖非空值。"""
+        import src.got.node7.primary_board as primary_board
+
+        _, path = fresh_db
+        DatabaseManager._instance = None
+        self._make_old_db(path)
+        conn = sqlite3.connect(path)
+        conn.execute(
+            "INSERT INTO holding_thesis_snapshots (symbol, sector_name, family_name, "
+            "entry_date, entry_price, source, is_open) "
+            "VALUES ('000002','未知板块','其他','2026-10-12',12.0,'got_buy',1)"
+        )
+        conn.commit()
+        conn.close()
+
+        def fake_resolve(name, mapping):
+            return "880101" if name == "半导体" else None
+
+        monkeypatch.setattr(
+            primary_board, "resolve_board_code_by_name", fake_resolve
+        )
+        DatabaseManager._instance = None
+        DatabaseManager(db_url=f"sqlite:///{path}")
+
+        conn = sqlite3.connect(path)
+        rows = dict(conn.execute(
+            "SELECT symbol, primary_board_code FROM holding_thesis_snapshots"
+        ).fetchall())
+        assert rows["688598"] == "880101"
+        assert rows["600000"] is None
+        assert rows["000002"] is None
+        # 人工写入非空值后重跑迁移不得覆盖
+        conn.execute(
+            "UPDATE holding_thesis_snapshots SET primary_board_code='MANUAL01' "
+            "WHERE symbol='688598'"
+        )
+        conn.commit()
+        conn.close()
+
+        def always_resolve(name, mapping):
+            return "880999"
+
+        monkeypatch.setattr(
+            primary_board, "resolve_board_code_by_name", always_resolve
+        )
+        DatabaseManager._instance = None
+        DatabaseManager(db_url=f"sqlite:///{path}")
+        conn = sqlite3.connect(path)
+        rows = dict(conn.execute(
+            "SELECT symbol, primary_board_code FROM holding_thesis_snapshots"
+        ).fetchall())
+        conn.close()
+        assert rows["688598"] == "MANUAL01"
+        assert rows["600000"] == "880999"
+
+    def test_old_node4_ledger_gets_content_tag(self, fresh_db):
+        _, path = fresh_db
+        DatabaseManager._instance = None
+        conn = sqlite3.connect(path)
+        conn.execute("DROP TABLE IF EXISTS node4_board_ledger")
+        conn.execute(
+            """CREATE TABLE node4_board_ledger (
+            id INTEGER PRIMARY KEY, item_id VARCHAR(64), event_kind VARCHAR(32),
+            board_code VARCHAR(16), board_name VARCHAR(64), title TEXT,
+            summary TEXT, source VARCHAR(50), url VARCHAR(500),
+            published_at VARCHAR(32), stock_code VARCHAR(16),
+            signal_bucket VARCHAR(32), direction VARCHAR(16),
+            trigger_terms TEXT, confidence FLOAT, mention_count INTEGER,
+            first_seen_date DATE, last_seen_date DATE,
+            created_at DATETIME, updated_at DATETIME)"""
+        )
+        conn.commit()
+        conn.close()
+
+        DatabaseManager._instance = None
+        DatabaseManager(db_url=f"sqlite:///{path}")
+        conn = sqlite3.connect(path)
+        cols = [r[1] for r in conn.execute(
+            "PRAGMA table_info(node4_board_ledger)").fetchall()]
+        conn.close()
+        assert "content_tag" in cols
 
 
 class TestApplyThesisStates:

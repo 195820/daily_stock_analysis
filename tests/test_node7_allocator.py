@@ -448,10 +448,15 @@ def test_summary_warnings_and_reasoning_contain_consumer_facts() -> None:
 
     assert result.summary == "卖出 1 笔、买入 1 笔（买入金额合计 ¥9,900）。"
     assert result.warnings[0] == "风险计划告警"
-    assert any(
-        "持仓 600001 触发告警 reduce" in warning
+    alert_warnings = [
+        warning
         for warning in result.warnings
-    )
+        if "持仓 600001 触发告警 reduce" in warning
+    ]
+    assert alert_warnings
+    assert "stop_loss" in alert_warnings[0]
+    assert "处置见【持仓处置】" in alert_warnings[0]
+    assert "600001 确定性理由" not in alert_warnings[0]
 
     reasoning = result.reasoning
     assert "Node 7 v2.0 确定性配仓（2026-12-09）" in reasoning
@@ -489,3 +494,24 @@ def test_no_budget_uses_no_trade_summary_and_reasoning() -> None:
     assert "无持仓处置" in result.reasoning
     # 候选仍进入统一评分投影，供下游展示“看过但没买”
     assert [row.symbol for row in result.unified_scoring] == ["600010"]
+
+
+def test_zero_budget_reasoning_skips_unbuyable_line_and_reports_frozen_watchlist() -> None:
+    result = allocate(
+        _risk(),
+        [],
+        [],
+        {},
+        0.0,
+        _prices({}),
+        AS_OF,
+        _board_meta(BoardSpec("BK001", "合成板块")),
+        frozen_watchlist_count=3,
+    )
+
+    reasoning = result.reasoning
+    assert "无可买候选" not in reasoning
+    assert "只读观察池 3 只" in reasoning
+    assert "frozen_buy_watchlist" in reasoning
+    assert "不进入 allocation/trade_plans" in reasoning
+    assert "买入预算为 0" in reasoning

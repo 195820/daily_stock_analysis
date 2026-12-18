@@ -28,7 +28,10 @@ from typing import Any, Iterable, Optional
 logger = logging.getLogger(__name__)
 
 SHADOW_ENV_KEY = "GOT_HOLDINGS_LLM_REVIEW_SHADOW"
+PRIMARY_BOARD_READ_ENV_KEY = "GOT_HOLDING_PRIMARY_BOARD_READ"
 _VALID_SHADOW_ACTIONS = {"HOLD", "REDUCE", "EXIT"}
+_PRIMARY_DECAY_FLAGS = frozenset({"fading", "crowded", "sector_negative"})
+_DISTRIBUTION_RISK_LIMIT = 0.30
 _VALID_THESIS_STATES = {"intact", "drift_watch", "thesis_broken", "closed"}
 
 # 时间/逻辑止损与板块-催化衰减阈值（交易日口径）
@@ -57,6 +60,10 @@ class HoldingDecision:
     target_quantity: int
     thesis_state: str        # intact / drift_watch / thesis_broken / closed
     sector_name: str = ""
+    primary_board_code: Optional[str] = None
+    primary_board_name: str = ""
+    primary_board_status: str = "unknown_primary"
+    secondary_board_codes: tuple[str, ...] = ()
 
 
 # ── 通用小工具（刻意保持无框架，便于纯函数测试）──
@@ -178,6 +185,270 @@ def _thesis_sector_name(thesis: Any) -> str:
     return str(_attr(thesis, "sector_name", "") or "").strip()
 
 
+def _primary_board_read_enabled() -> bool:
+    """回滚开关：缺省开启；``0`` 时忽略 thesis 的主/辅板字段。"""
+    raw = str(os.getenv(PRIMARY_BOARD_READ_ENV_KEY, "1") or "1").strip().lower()
+    return raw != "0"
+
+
+def _norm_board_code(value: Any) -> str:
+    """板块代码归一化（去掉后缀/浮点尾巴；纯数字补足 6 位）。"""
+    text = str(value if value is not None else "").strip()
+    if not text:
+        return ""
+    if text.endswith(".0"):
+        text = text[:-2]
+    if "." in text:
+        head = text.split(".", 1)[0]
+        if head.isdigit():
+            text = head
+    if text.isdigit():
+        return text.zfill(6)
+    return text
+
+
+def _truthy(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    if isinstance(value, (int, float)):
+        return bool(value) and math.isfinite(float(value))
+    return str(value).strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
+def _drift_flag(value: Any) -> bool:
+    """主驱动板漂移标记：True 或任意非空且非否定字符串均视为漂移（如 "drift"）。"""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    if isinstance(value, (int, float)):
+        return bool(value) and math.isfinite(float(value))
+    if isinstance(value, Mapping):
+        return bool(value)
+    if isinstance(value, (list, tuple, set)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if not text:
+        return False
+    return text not in {"0", "false", "no", "none", "off"}
+
+
+def _parse_secondary_codes(thesis: Any) -> list[str]:
+    """解析 thesis.secondary_driver_codes（JSON 字符串 / 列表），保序去重。"""
+    raw = _attr(thesis, "secondary_driver_codes", None)
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        try:
+            raw = json.loads(text)
+        except Exception:
+            raw = [text]
+        if isinstance(raw, (str, int, float)):
+            raw = [raw]
+    if isinstance(raw, Mapping) or isinstance(raw, (bytes, bytearray)):
+        return []
+    if isinstance(raw, str):
+        raw = [raw]
+    elif not isinstance(raw, Iterable):
+        return []
+    out: list[str] = []
+    for item in raw:
+        code = _norm_board_code(item)
+        if code and code not in out:
+            out.append(code)
+    return out
+
+
+def _cards_for_symbol(holding_board_cards: Any, symbol: str) -> dict[str, Mapping[str, Any]]:
+    """取单只持仓的 board_code -> card 映射；兼容直接传入 board 映射。"""
+    if not isinstance(holding_board_cards, Mapping) or not holding_board_cards:
+        return {}
+    raw_cards: Any = holding_board_cards.get(symbol)
+    if raw_cards is None:
+        norm_symbol = _norm_board_code(symbol)
+        for key, value in holding_board_cards.items():
+            key_text = str(key or "").strip()
+            if key_text == str(symbol or "").strip() or (
+                norm_symbol and _norm_board_code(key_text) == norm_symbol
+            ):
+                raw_cards = value
+                break
+    if raw_cards is None:
+        # 直接 board_code -> card 视图（测试/单持仓调用）
+        values = list(holding_board_cards.values())
+        card_keys = {
+            "board_code",
+            "board_name",
+            "capital_phase",
+            "capital_card",
+            "sector_negative",
+            "excluded_reason",
+            "distribution_risk",
+            "soft_downgrade",
+            "crowded_divergence",
+        }
+        if values and all(isinstance(v, Mapping) for v in values) and any(
+            card_keys.intersection(v.keys()) for v in values
+        ):
+            raw_cards = holding_board_cards
+        else:
+            return {}
+    if not isinstance(raw_cards, Mapping):
+        return {}
+    normalized: dict[str, Mapping[str, Any]] = {}
+    for raw_code, card in raw_cards.items():
+        if not isinstance(card, Mapping):
+            continue
+        code = _norm_board_code(raw_code)
+        card_code = _norm_board_code(card.get("board_code"))
+        if code:
+            normalized[code] = card
+        if card_code and card_code not in normalized:
+            normalized[card_code] = card
+    return normalized
+
+
+def _card_phase(card: Optional[Mapping[str, Any]]) -> str:
+    if not isinstance(card, Mapping):
+        return ""
+    return str(card.get("capital_phase", "") or "").strip().lower()
+
+
+def _card_flags(card: Optional[Mapping[str, Any]]) -> set[str]:
+    """L1 单板确定性旗标集合。"""
+    if not isinstance(card, Mapping):
+        return set()
+    flags: set[str] = set()
+    if _card_phase(card) == "fading":
+        flags.add("fading")
+    crowded = card.get("crowded_divergence")
+    if crowded is True or (
+        isinstance(crowded, str) and crowded.strip().lower() in {"true", "1"}
+    ):
+        flags.add("crowded")
+    excluded_reason = str(card.get("excluded_reason", "") or "")
+    negative_list = card.get("negative_catalysts")
+    has_negative = (
+        _truthy(card.get("sector_negative"))
+        or "negative_catalyst" in excluded_reason.lower()
+        or bool(negative_list)
+    )
+    if has_negative:
+        flags.add("sector_negative")
+    risk = _to_optional_float(card.get("distribution_risk"))
+    if risk is not None and risk >= _DISTRIBUTION_RISK_LIMIT:
+        flags.add("distribution")
+    if _truthy(card.get("soft_downgrade")):
+        flags.add("soft")
+    return flags
+
+
+def _evaluate_holding_boards(
+    symbol: str,
+    thesis: Any,
+    holding_board_cards: Any,
+    *,
+    enabled: bool,
+) -> dict[str, Any]:
+    """L2 主驱动板 / L3 辅板确定性评估；未知主驱动板绝不从告警板块推断。"""
+    primary_code: Optional[str] = None
+    secondary_codes: list[str] = []
+    if enabled and thesis is not None:
+        raw_primary = _norm_board_code(_attr(thesis, "primary_board_code", None))
+        primary_code = raw_primary or None
+        for code in _parse_secondary_codes(thesis):
+            if code != primary_code and code not in secondary_codes:
+                secondary_codes.append(code)
+
+    cards = _cards_for_symbol(holding_board_cards, symbol)
+    primary_card = cards.get(primary_code) if primary_code else None
+    primary_name = (
+        str(primary_card.get("board_name", "") or "").strip()
+        if isinstance(primary_card, Mapping)
+        else ""
+    )
+
+    l2_escalate = False
+    l2_text = ""
+    if primary_code is None:
+        primary_status = "unknown_primary"
+    elif isinstance(primary_card, Mapping):
+        hits = sorted(_card_flags(primary_card) & _PRIMARY_DECAY_FLAGS)
+        if hits:
+            l2_escalate = True
+            primary_status = "warning"
+            l2_text = f"L2主驱动板告警（{primary_code}: {'/'.join(hits)}）"
+        else:
+            primary_status = "located"
+    else:
+        primary_status = "card_missing"
+
+    decaying_secondaries: list[str] = []
+    strong_secondaries: list[str] = []
+    for code in secondary_codes:
+        card = cards.get(code)
+        if isinstance(card, Mapping):
+            if _card_flags(card) & _PRIMARY_DECAY_FLAGS:
+                decaying_secondaries.append(code)
+            if _card_phase(card) in {"confirming", "probing"}:
+                strong_secondaries.append(code)
+
+    primary_fading = _card_phase(primary_card) == "fading" if primary_card else False
+    drift_flag = (
+        _drift_flag(_attr(thesis, "primary_board_drift", None))
+        if thesis is not None
+        else False
+    )
+    primary_switch = (primary_fading and bool(strong_secondaries)) or drift_flag
+    resonance = len(decaying_secondaries) >= 2
+    l3_escalate = resonance or primary_switch
+
+    l3_parts: list[str] = []
+    if resonance:
+        l3_parts.append(
+            f"L3辅板提示：辅板共振退潮（{'、'.join(decaying_secondaries)}）"
+        )
+    elif len(decaying_secondaries) == 1:
+        l3_parts.append(
+            f"L3辅板提示：单一辅板走弱（{decaying_secondaries[0]}），仅提示不升级"
+        )
+    if primary_switch:
+        detail = (
+            f"主驱动板 {primary_code} 退潮而辅板 { '、'.join(strong_secondaries) } 转强"
+            if primary_fading and strong_secondaries
+            else "论点主驱动板漂移标记"
+        )
+        l3_parts.append(f"L3辅板提示：主驱动板切换风险（{detail}）")
+    l3_text = "；".join(l3_parts)
+
+    escalation_text = "；".join(
+        part for part in (l2_text if l2_escalate else "", l3_text if l3_escalate else "") if part
+    )
+    return {
+        "primary_board_code": primary_code,
+        "primary_board_name": primary_name,
+        "primary_board_status": primary_status,
+        "secondary_board_codes": tuple(secondary_codes),
+        "l2_escalate": l2_escalate,
+        "l3_escalate": l3_escalate,
+        "l2_text": l2_text,
+        "l3_text": l3_text,
+        "escalation_text": escalation_text,
+    }
+
+
+def _append_note(reason: str, note: str) -> str:
+    text = str(note or "").strip()
+    if not text:
+        return reason
+    return f"{reason}；{text}" if reason else text
+
+
 def _normalize_date(value: Any) -> Optional[date]:
     """把 date / datetime / ISO 字符串归一化为 ``date``；非法值返回 None。"""
     if value is None:
@@ -279,6 +550,11 @@ def _half_reduce_decision(
     exit_reason_code: str,
     base_reason: str,
     freeze_add: bool = False,
+    primary_board_code: Optional[str] = None,
+    primary_board_name: str = "",
+    primary_board_status: str = "unknown_primary",
+    secondary_board_codes: tuple[str, ...] = (),
+    board_note: str = "",
 ) -> HoldingDecision:
     """半仓减仓/不足 1 手清仓的统一构造（100 股整手向下取整）。"""
     reduce_qty = int(quantity * 0.5 / 100) * 100
@@ -292,14 +568,19 @@ def _half_reduce_decision(
             pnl_pct_decimal=pnl_pct,
             action="EXIT",
             reason_code=exit_reason_code,
-            reason=f"{base_reason}，减半后不足 1 手，全部清仓",
+            reason=f"{_append_note(base_reason, board_note)}，减半后不足 1 手，全部清仓",
             alert_level=alert_level,
             freeze_add=freeze_add,
             reduce_quantity=quantity,
             target_quantity=0,
             thesis_state="closed",
             sector_name=sector_name,
+            primary_board_code=primary_board_code,
+            primary_board_name=primary_board_name,
+            primary_board_status=primary_board_status,
+            secondary_board_codes=secondary_board_codes,
         )
+    reason_text = _append_note(base_reason, board_note)
     return HoldingDecision(
         symbol=symbol,
         name=name,
@@ -310,7 +591,7 @@ def _half_reduce_decision(
         action="REDUCE",
         reason_code=reduce_reason_code,
         reason=(
-            f"{base_reason}，减半仓 {reduce_qty} 股，保留 {quantity - reduce_qty} 股"
+            f"{reason_text}，减半仓 {reduce_qty} 股，保留 {quantity - reduce_qty} 股"
         ),
         alert_level=alert_level,
         freeze_add=freeze_add,
@@ -318,6 +599,10 @@ def _half_reduce_decision(
         target_quantity=quantity - reduce_qty,
         thesis_state="thesis_broken",
         sector_name=sector_name,
+        primary_board_code=primary_board_code,
+        primary_board_name=primary_board_name,
+        primary_board_status=primary_board_status,
+        secondary_board_codes=secondary_board_codes,
     )
 
 
@@ -331,6 +616,7 @@ def review_holdings(
     as_of: Optional[date] = None,
     sector_weak_days: Optional[Mapping[str, int]] = None,
     catalyst_stale: Optional[Mapping[str, bool]] = None,
+    holding_board_cards: Optional[Mapping[str, Any]] = None,
 ) -> list[HoldingDecision]:
     """确定性的持仓处置表（无 IO、无 LLM、无随机性）。
 
@@ -357,6 +643,7 @@ def review_holdings(
     as_of_date = _normalize_date(as_of) if as_of is not None else None
     weak_map = sector_weak_days if isinstance(sector_weak_days, Mapping) else {}
     stale_map = catalyst_stale if isinstance(catalyst_stale, Mapping) else {}
+    primary_read_enabled = _primary_board_read_enabled()
 
     decisions: list[HoldingDecision] = []
     for position in _merged_positions(portfolio):
@@ -389,6 +676,32 @@ def review_holdings(
         entry_date = _normalize_date(_attr(thesis, "entry_date", None))
         drift_since = _normalize_date(_attr(thesis, "drift_watch_since", None))
 
+        # L2 主驱动板 / L3 辅板确定性评估：主驱动板只认 thesis 人工/入库值
+        evidence = _evaluate_holding_boards(
+            symbol,
+            thesis,
+            holding_board_cards,
+            enabled=primary_read_enabled,
+        )
+        board_kwargs = {
+            "primary_board_code": evidence["primary_board_code"],
+            "primary_board_name": evidence["primary_board_name"],
+            "primary_board_status": evidence["primary_board_status"],
+            "secondary_board_codes": evidence["secondary_board_codes"],
+        }
+        board_note_parts = []
+        if evidence["l2_escalate"]:
+            board_note_parts.append(evidence["l2_text"])
+        if evidence["l3_text"]:
+            board_note_parts.append(evidence["l3_text"])
+        board_note = "；".join(part for part in board_note_parts if part)
+        board_escalated = bool(
+            evidence["l2_escalate"] or evidence["l3_escalate"]
+        )
+        if alert_level == "hold" and board_escalated:
+            # 仅 hold -> alert 升级；已有 alert/reduce 与硬止损/时间止损绝不降级或覆盖
+            alert_level = "alert"
+
         # 1) 体制硬止损优先，压过一切告警
         if pnl_pct < threshold:
             decisions.append(
@@ -401,8 +714,9 @@ def review_holdings(
                     pnl_pct_decimal=pnl_pct,
                     action="EXIT",
                     reason_code="stop_loss",
-                    reason=(
-                        f"浮动盈亏 {pnl_pct:.2%} 跌破体制硬止损线 {threshold:.2%}，全部清仓"
+                    reason=_append_note(
+                        f"浮动盈亏 {pnl_pct:.2%} 跌破体制硬止损线 {threshold:.2%}，全部清仓",
+                        board_note,
                     ),
                     alert_level=alert_level,
                     freeze_add=False,
@@ -410,6 +724,7 @@ def review_holdings(
                     target_quantity=0,
                     thesis_state="closed",
                     sector_name=sector_name,
+                    **board_kwargs,
                 )
             )
             continue
@@ -432,9 +747,10 @@ def review_holdings(
                         pnl_pct_decimal=pnl_pct,
                         action="EXIT",
                         reason_code="time_stop",
-                        reason=(
+                        reason=_append_note(
                             f"持有满 {age} 个交易日（买入日 {entry_date.isoformat()}）"
-                            f"浮动盈亏 {pnl_pct:.2%} 未转正，触发时间止损，全部清仓"
+                            f"浮动盈亏 {pnl_pct:.2%} 未转正，触发时间止损，全部清仓",
+                            board_note,
                         ),
                         alert_level=alert_level,
                         freeze_add=False,
@@ -442,6 +758,7 @@ def review_holdings(
                         target_quantity=0,
                         thesis_state="closed",
                         sector_name=sector_name,
+                        **board_kwargs,
                     )
                 )
                 continue
@@ -463,10 +780,11 @@ def review_holdings(
                         pnl_pct_decimal=pnl_pct,
                         action="EXIT",
                         reason_code="drift_timeout",
-                        reason=(
+                        reason=_append_note(
                             f"进入漂移观察已满 {drift_age} 个交易日"
                             f"（自 {drift_since.isoformat()} 起），论点未修复，"
-                            f"触发漂移超时，全部清仓"
+                            f"触发漂移超时，全部清仓",
+                            board_note,
                         ),
                         alert_level=alert_level,
                         freeze_add=False,
@@ -474,6 +792,7 @@ def review_holdings(
                         target_quantity=0,
                         thesis_state="closed",
                         sector_name=sector_name,
+                        **board_kwargs,
                     )
                 )
                 continue
@@ -494,6 +813,8 @@ def review_holdings(
                     exit_reason_code="reduce_to_zero",
                     base_reason=f"触发 reduce 告警（{reasons_text or '无明细'}）",
                     freeze_add=False,
+                    board_note=board_note,
+                    **board_kwargs,
                 )
             )
             continue
@@ -524,6 +845,8 @@ def review_holdings(
                             f"触发板块衰减"
                         ),
                         freeze_add=True,
+                        board_note=board_note,
+                        **board_kwargs,
                     )
                 )
                 continue
@@ -549,6 +872,8 @@ def review_holdings(
                             f"{pnl_pct:.2%} 为负，触发催化衰减"
                         ),
                         freeze_add=True,
+                        board_note=board_note,
+                        **board_kwargs,
                     )
                 )
                 continue
@@ -565,9 +890,11 @@ def review_holdings(
                     pnl_pct_decimal=pnl_pct,
                     action="HOLD",
                     reason_code="watch_alert",
-                    reason=(
-                        f"触发 alert 告警（{reasons_text or '无明细'}），"
-                        f"维持持有并冻结加仓（浮动盈亏 {pnl_pct:.2%}）"
+                    reason=_append_note(
+                        f"触发 alert 告警（{reasons_text or '无明细'}）"
+                        + ("，L2/L3 驱动板升级" if board_escalated else "")
+                        + f"，维持持有并冻结加仓（浮动盈亏 {pnl_pct:.2%}）",
+                        board_note,
                     ),
                     alert_level=alert_level,
                     freeze_add=True,
@@ -575,6 +902,7 @@ def review_holdings(
                     target_quantity=quantity,
                     thesis_state="drift_watch",
                     sector_name=sector_name,
+                    **board_kwargs,
                 )
             )
             continue
@@ -590,13 +918,17 @@ def review_holdings(
                 pnl_pct_decimal=pnl_pct,
                 action="HOLD",
                 reason_code="no_alert",
-                reason=f"未触发红灯，当前浮动盈亏 {pnl_pct:.2%}，维持持有",
+                reason=_append_note(
+                    f"未触发红灯，当前浮动盈亏 {pnl_pct:.2%}，维持持有",
+                    board_note,
+                ),
                 alert_level="hold",
                 freeze_add=False,
                 reduce_quantity=0,
                 target_quantity=quantity,
                 thesis_state="intact",
                 sector_name=sector_name,
+                **board_kwargs,
             )
         )
 
@@ -650,6 +982,35 @@ def load_open_theses(
                 session.close()
             except Exception:  # noqa: BLE001
                 pass
+
+
+def _secondary_driver_json(value: Any) -> Any:
+    """把买入条目的 secondary_driver_codes 归一为 JSON 列表字符串；缺省返回哨兵。"""
+    if value is _MISSING or value is None:
+        return _MISSING
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return json.dumps([], ensure_ascii=False)
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            parsed = [text]
+        value = parsed
+    if isinstance(value, Mapping):
+        items = list(value.keys())
+    elif isinstance(value, (bytes, bytearray)):
+        items = []
+    elif isinstance(value, Iterable):
+        items = list(value)
+    else:
+        items = [value]
+    cleaned: list[str] = []
+    for item in items:
+        code = str(item if item is not None else "").strip()
+        if code and code not in cleaned:
+            cleaned.append(code)
+    return json.dumps(cleaned, ensure_ascii=False)
 
 
 def _coerce_as_of(as_of: Any) -> date:
@@ -753,6 +1114,11 @@ def apply_thesis_states(
             entry_price = _to_float(_attr(entry, "entry_price", 0.0), 0.0)
             composite = _to_optional_float(_attr(entry, "composite_at_entry", None))
             catalyst_event_id = _attr(entry, "catalyst_event_id", None) or None
+            primary_board_value = str(
+                _attr(entry, "primary_board_code", "") or ""
+            ).strip()
+            secondary_value = _attr(entry, "secondary_driver_codes", _MISSING)
+            secondary_json = _secondary_driver_json(secondary_value)
             try:
                 existing = pending_buys.get(symbol)
                 if existing is None:
@@ -777,6 +1143,10 @@ def apply_thesis_states(
                     existing.drift_watch_since = None
                     existing.drift_family = None
                     existing.catalyst_event_id = catalyst_event_id
+                    if primary_board_value:
+                        setattr(existing, "primary_board_code", primary_board_value)
+                    if secondary_json is not _MISSING:
+                        setattr(existing, "secondary_driver_codes", secondary_json)
                     logger.info(
                         "[Node7] 持仓论点已更新（同日重跑）: %s @ %s", symbol, as_of_date
                     )
@@ -793,6 +1163,10 @@ def apply_thesis_states(
                         catalyst_event_id=catalyst_event_id,
                         is_open=True,
                     )
+                    if primary_board_value:
+                        setattr(record, "primary_board_code", primary_board_value)
+                    if secondary_json is not _MISSING:
+                        setattr(record, "secondary_driver_codes", secondary_json)
                     session.add(record)
                     pending_buys[symbol] = record
                     result["created"] += 1
@@ -932,9 +1306,89 @@ def _strip_json_fences(text: str) -> str:
     return text.strip()
 
 
-def _build_shadow_prompt(decision: HoldingDecision, regime: str) -> str:
+def _build_shadow_prompt(
+    decision: HoldingDecision,
+    regime: str,
+    holding_board_cards: Optional[Mapping[str, Any]] = None,
+) -> str:
     # decision.reason 已包含告警理由与盈亏，作为唯一证据来源，避免额外 IO
     reasons = str(_attr(decision, "reason", "") or "").strip() or "无明细"
+    symbol = str(_attr(decision, "symbol", "") or "").strip()
+    cards = _cards_for_symbol(holding_board_cards, symbol)
+    primary_code = _norm_board_code(_attr(decision, "primary_board_code", None))
+    primary_name = str(_attr(decision, "primary_board_name", "") or "").strip()
+    primary_status = str(
+        _attr(decision, "primary_board_status", "unknown_primary") or "unknown_primary"
+    )
+    primary_card = cards.get(primary_code) if primary_code else None
+    if not primary_name and isinstance(primary_card, Mapping):
+        primary_name = str(primary_card.get("board_name", "") or "").strip()
+
+    if primary_code:
+        board_label = (
+            f"{primary_name}({primary_code})" if primary_name else primary_code
+        )
+        primary_line = f"主驱动板: {board_label}"
+    else:
+        primary_line = f"主驱动板: {primary_status}（仅展示提示）"
+
+    if isinstance(primary_card, Mapping):
+        phase = (
+            str(primary_card.get("phase", "") or "").strip()
+            or str(primary_card.get("capital_phase", "") or "").strip()
+            or "未知"
+        )
+        ma60 = str(primary_card.get("ma60_position", "") or "").strip() or "未知"
+        score_raw = _to_optional_float(primary_card.get("composite_score"))
+        score_text = f"{score_raw:.1f}" if score_raw is not None else "NA"
+        tech_card = (
+            str(primary_card.get("tech_supply_card", "") or "").strip()
+            or str(primary_card.get("semantic_card", "") or "").strip()
+        )
+        heat_line = (
+            f"热度: {tech_card or '无'}；phase={phase}；"
+            f"MA60位置={ma60}；综合评分={score_text}"
+        )
+        capital_card = (
+            str(primary_card.get("capital_card", "") or "").strip()
+            or str(primary_card.get("capital_game_card", "") or "").strip()
+            or str(primary_card.get("capital_semantic_card", "") or "").strip()
+        )
+        capital_phase = (
+            str(primary_card.get("capital_phase", "") or "").strip() or "未知"
+        )
+        crowding_tag = (
+            str(primary_card.get("crowding_tag", "") or "").strip() or "无"
+        )
+        capital_line = (
+            f"资金: 相位={capital_phase}；资金卡={capital_card or '无'}；"
+            f"拥挤标签={crowding_tag}"
+        )
+    else:
+        heat_line = "热度: 无驱动板卡片证据"
+        capital_line = "资金: 无驱动板卡片证据"
+
+    secondary_codes = _attr(decision, "secondary_board_codes", ()) or ()
+    if isinstance(secondary_codes, str):
+        secondary_codes = (secondary_codes,)
+    secondary_items: list[str] = []
+    for raw_code in secondary_codes:
+        code = _norm_board_code(raw_code)
+        if not code:
+            continue
+        card = cards.get(code)
+        if isinstance(card, Mapping):
+            flags = sorted(_card_flags(card))
+            phase = _card_phase(card) or "未知"
+            secondary_items.append(
+                f"{code}(phase={phase}, 旗标={','.join(flags) or '无'})"
+            )
+        else:
+            secondary_items.append(code)
+    secondary_line = "辅板提示: " + (
+        "；".join(secondary_items) if secondary_items else "无"
+    )
+
     return (
         "你是 A 股持仓风险复核助手。只输出严格 JSON，不要 markdown 代码块或解释。\n"
         f"市场体制: {regime}\n"
@@ -944,7 +1398,11 @@ def _build_shadow_prompt(decision: HoldingDecision, regime: str) -> str:
         f"确定性动作: {decision.action}，原因码: {decision.reason_code}，"
         f"告警级别: {decision.alert_level}\n"
         f"告警理由: {reasons}\n"
-        "请结合成本安全垫与告警证据，判断应 HOLD / REDUCE / EXIT。\n"
+        f"{primary_line}\n"
+        f"{heat_line}\n"
+        f"{capital_line}\n"
+        f"{secondary_line}\n"
+        "请结合成本安全垫、告警证据与三列驱动板证据，判断应 HOLD / REDUCE / EXIT。\n"
         '输出格式: {"action":"HOLD|REDUCE|EXIT","reason":"不超过60字"}'
     )
 
@@ -955,6 +1413,8 @@ def review_holdings_llm_shadow(
     llm_call: Optional[Any] = None,
     max_targets: int = 3,
     timeout_s: float = 10.0,
+    *,
+    holding_board_cards: Optional[Mapping[str, Any]] = None,
 ) -> dict:
     """对红灯持仓做局部 LLM 复核留痕（纯影子，任何异常都不外抛）。
 
@@ -1011,7 +1471,9 @@ def review_holdings_llm_shadow(
             "error": None,
         }
         try:
-            prompt = _build_shadow_prompt(decision, regime)
+            prompt = _build_shadow_prompt(
+                decision, regime, holding_board_cards=holding_board_cards
+            )
             raw = call(prompt)
             if hasattr(raw, "content"):
                 raw = getattr(raw, "content", "")

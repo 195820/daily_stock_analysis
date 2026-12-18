@@ -61,6 +61,42 @@ def _name_resolver(symbol: str, raw_name) -> str:
     return str(raw_name or symbol)
 
 
+def _board_card(
+    board_name: str = "",
+    capital_phase: str = "",
+    *,
+    crowded: bool = False,
+    sector_negative: bool = False,
+    excluded_reason: str = "",
+    distribution_risk=None,
+    soft_downgrade: bool = False,
+    capital_card: str = "",
+    tech_supply_card: str = "",
+    crowding_tag: str = "",
+    semantic_card: str = "",
+    phase: str = "",
+    ma60_position: str = "",
+    composite_score=None,
+):
+    return {
+        "board_code": "",
+        "board_name": board_name,
+        "phase": phase,
+        "composite_score": composite_score,
+        "capital_phase": capital_phase,
+        "capital_card": capital_card,
+        "tech_supply_card": tech_supply_card,
+        "crowding_tag": crowding_tag,
+        "semantic_card": semantic_card,
+        "crowded_divergence": crowded,
+        "sector_negative": sector_negative,
+        "excluded_reason": excluded_reason,
+        "distribution_risk": distribution_risk,
+        "soft_downgrade": soft_downgrade,
+        "ma60_position": ma60_position,
+    }
+
+
 def _decision(
     symbol: str,
     action: str = "HOLD",
@@ -938,3 +974,423 @@ def test_llm_shadow_only_targets_red_alerts_and_respects_max_targets(
     assert [item["symbol"] for item in capped["items"]] == ["600001"]
     assert capped["items"][0]["deterministic_action"] == "REDUCE"
     assert capped["items"][0]["shadow_action"] == "REDUCE"
+
+
+# ── L1/L2/L3 驱动板评估 ──────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "card_kwargs, expected_flag",
+    [
+        ({"capital_phase": "fading"}, "fading"),
+        ({"crowded": True}, "crowded"),
+        ({"sector_negative": True}, "sector_negative"),
+        ({"excluded_reason": "negative_catalyst: 利空"}, "sector_negative"),
+    ],
+)
+def test_l2_primary_decay_escalates_hold_to_alert(
+    monkeypatch, card_kwargs, expected_flag
+) -> None:
+    monkeypatch.delenv("GOT_HOLDING_PRIMARY_BOARD_READ", raising=False)
+    thesis = SimpleNamespace(
+        entry_date=None,
+        drift_watch_since=None,
+        sector_name="旧板块",
+        primary_board_code="880001",
+    )
+    card = _board_card(board_name="半导体", **card_kwargs)
+    decision = review_holdings(
+        [_position("600001", quantity=1000, avg_cost=10.0, last_price=10.2)],
+        {},
+        -0.07,
+        theses={"600001": thesis},
+        name_resolver=_name_resolver,
+        holding_board_cards={"600001": {"880001": card}},
+    )[0]
+
+    assert decision.action == "HOLD"
+    assert decision.reason_code == "watch_alert"
+    assert decision.alert_level == "alert"
+    assert decision.freeze_add is True
+    assert decision.thesis_state == "drift_watch"
+    assert decision.primary_board_code == "880001"
+    assert decision.primary_board_name == "半导体"
+    assert decision.primary_board_status == "warning"
+    assert "L2主驱动板告警" in decision.reason
+    assert expected_flag in decision.reason
+
+
+def test_unknown_primary_never_infers_alert_sector_and_never_l2_escalates(
+    monkeypatch,
+) -> None:
+    monkeypatch.delenv("GOT_HOLDING_PRIMARY_BOARD_READ", raising=False)
+    thesis = SimpleNamespace(
+        entry_date=None,
+        drift_watch_since=None,
+        sector_name="合成板块",
+    )
+    cards = {
+        "600001": {
+            "880999": _board_card(
+                board_name="合成板块", capital_phase="fading", crowded=True
+            )
+        }
+    }
+    decision = review_holdings(
+        [_position("600001", quantity=1000, avg_cost=10.0, last_price=10.2)],
+        {"600001": _alert("hold")},
+        -0.07,
+        theses={"600001": thesis},
+        name_resolver=_name_resolver,
+        holding_board_cards=cards,
+    )[0]
+
+    assert decision.action == "HOLD"
+    assert decision.reason_code == "no_alert"
+    assert decision.alert_level == "hold"
+    assert decision.primary_board_code is None
+    assert decision.primary_board_status == "unknown_primary"
+    assert decision.secondary_board_codes == ()
+    assert "L2主驱动板告警" not in decision.reason
+
+
+def test_single_decaying_secondary_only_hints_without_escalation(monkeypatch) -> None:
+    monkeypatch.delenv("GOT_HOLDING_PRIMARY_BOARD_READ", raising=False)
+    thesis = SimpleNamespace(
+        entry_date=None,
+        drift_watch_since=None,
+        sector_name="合成板块",
+        primary_board_code="880001",
+        secondary_driver_codes='["880002", "880003"]',
+    )
+    cards = {
+        "600001": {
+            "880001": _board_card(board_name="主驱动板", capital_phase="confirming"),
+            "880002": _board_card(board_name="辅板A", capital_phase="fading"),
+            "880003": _board_card(board_name="辅板B", capital_phase="confirming"),
+        }
+    }
+    decision = review_holdings(
+        [_position("600001", quantity=1000, avg_cost=10.0, last_price=10.2)],
+        {},
+        -0.07,
+        theses={"600001": thesis},
+        name_resolver=_name_resolver,
+        holding_board_cards=cards,
+    )[0]
+
+    assert decision.action == "HOLD"
+    assert decision.reason_code == "no_alert"
+    assert decision.alert_level == "hold"
+    assert decision.freeze_add is False
+    assert decision.secondary_board_codes == ("880002", "880003")
+    assert "L3辅板提示" in decision.reason
+    assert "单一辅板走弱" in decision.reason
+
+
+def test_two_decaying_secondaries_resonance_escalates(monkeypatch) -> None:
+    monkeypatch.delenv("GOT_HOLDING_PRIMARY_BOARD_READ", raising=False)
+    thesis = SimpleNamespace(
+        entry_date=None,
+        drift_watch_since=None,
+        sector_name="合成板块",
+        primary_board_code="880001",
+        secondary_driver_codes=["880002", "880003"],
+    )
+    cards = {
+        "600001": {
+            "880001": _board_card(board_name="主驱动板", capital_phase="confirming"),
+            "880002": _board_card(board_name="辅板A", capital_phase="fading"),
+            "880003": _board_card(board_name="辅板B", crowded=True),
+        }
+    }
+    decision = review_holdings(
+        [_position("600001", quantity=1000, avg_cost=10.0, last_price=10.2)],
+        {},
+        -0.07,
+        theses={"600001": thesis},
+        name_resolver=_name_resolver,
+        holding_board_cards=cards,
+    )[0]
+
+    assert decision.action == "HOLD"
+    assert decision.reason_code == "watch_alert"
+    assert decision.alert_level == "alert"
+    assert decision.freeze_add is True
+    assert decision.thesis_state == "drift_watch"
+    assert "共振退潮" in decision.reason
+
+
+def test_primary_switch_escalates(monkeypatch) -> None:
+    monkeypatch.delenv("GOT_HOLDING_PRIMARY_BOARD_READ", raising=False)
+    thesis = SimpleNamespace(
+        entry_date=None,
+        drift_watch_since=None,
+        sector_name="合成板块",
+        primary_board_code="880001",
+        secondary_driver_codes=["880002"],
+    )
+    cards = {
+        "600001": {
+            "880001": _board_card(board_name="主驱动板", capital_phase="fading"),
+            "880002": _board_card(board_name="辅板A", capital_phase="confirming"),
+        }
+    }
+    decision = review_holdings(
+        [_position("600001", quantity=1000, avg_cost=10.0, last_price=10.25)],
+        {},
+        -0.07,
+        theses={"600001": thesis},
+        name_resolver=_name_resolver,
+        holding_board_cards=cards,
+    )[0]
+
+    assert decision.action == "HOLD"
+    assert decision.reason_code == "watch_alert"
+    assert decision.alert_level == "alert"
+    assert "主驱动板切换" in decision.reason
+
+    # thesis 漂移标记同样触发 L3 升级
+    drift_thesis = SimpleNamespace(
+        entry_date=None,
+        drift_watch_since=None,
+        sector_name="合成板块",
+        primary_board_code="880001",
+        secondary_driver_codes=["880002"],
+        primary_board_drift="drift",
+    )
+    drift_decision = review_holdings(
+        [_position("600002", quantity=1000, avg_cost=10.0, last_price=10.25)],
+        {},
+        -0.07,
+        theses={"600002": drift_thesis},
+        name_resolver=_name_resolver,
+        holding_board_cards={
+            "600002": {
+                "880001": _board_card(board_name="主驱动板", capital_phase="confirming"),
+                "880002": _board_card(board_name="辅板A", capital_phase="confirming"),
+            }
+        },
+    )[0]
+    assert drift_decision.alert_level == "alert"
+    assert "主驱动板切换" in drift_decision.reason
+
+
+def test_env_rollback_disables_primary_and_secondary_board_reads(monkeypatch) -> None:
+    monkeypatch.setenv("GOT_HOLDING_PRIMARY_BOARD_READ", "0")
+    thesis = SimpleNamespace(
+        entry_date=None,
+        drift_watch_since=None,
+        sector_name="合成板块",
+        primary_board_code="880001",
+        secondary_driver_codes=["880002", "880003"],
+    )
+    cards = {
+        "600001": {
+            "880001": _board_card(board_name="主驱动板", capital_phase="fading"),
+            "880002": _board_card(board_name="辅板A", capital_phase="fading"),
+            "880003": _board_card(board_name="辅板B", capital_phase="fading"),
+        }
+    }
+    decision = review_holdings(
+        [_position("600001", quantity=1000, avg_cost=10.0, last_price=10.2)],
+        {},
+        -0.07,
+        theses={"600001": thesis},
+        name_resolver=_name_resolver,
+        holding_board_cards=cards,
+    )[0]
+
+    assert decision.action == "HOLD"
+    assert decision.reason_code == "no_alert"
+    assert decision.alert_level == "hold"
+    assert decision.primary_board_code is None
+    assert decision.primary_board_status == "unknown_primary"
+    assert decision.secondary_board_codes == ()
+    assert "L2主驱动板告警" not in decision.reason
+    assert "L3辅板提示" not in decision.reason
+
+
+def test_board_fields_set_on_stop_loss_branch(monkeypatch) -> None:
+    monkeypatch.delenv("GOT_HOLDING_PRIMARY_BOARD_READ", raising=False)
+    thesis = SimpleNamespace(
+        entry_date=None,
+        drift_watch_since=None,
+        sector_name="合成板块",
+        primary_board_code="880001",
+    )
+    decision = review_holdings(
+        [_position("600001", quantity=1000, avg_cost=10.0, last_price=8.0)],
+        {},
+        -0.07,
+        theses={"600001": thesis},
+        name_resolver=_name_resolver,
+        holding_board_cards={
+            "600001": {
+                "880001": _board_card(board_name="主驱动板", capital_phase="fading")
+            }
+        },
+    )[0]
+
+    assert decision.action == "EXIT"
+    assert decision.reason_code == "stop_loss"
+    assert decision.primary_board_code == "880001"
+    assert decision.primary_board_name == "主驱动板"
+    assert decision.primary_board_status == "warning"
+
+
+# ── 主/辅板落库与 LLM 影子三列证据 ───────────────────────────────────────
+
+
+def test_apply_thesis_states_persists_and_preserves_primary_board_fields(
+    isolated_db,
+) -> None:
+    as_of = date(2026, 12, 9)
+    _add_thesis(isolated_db, "600001")
+    entries = [
+        {
+            "symbol": "600001",
+            "sector_name": "半导体",
+            "family_name": "科技",
+            "entry_price": 10.0,
+            "primary_board_code": "880001",
+            "secondary_driver_codes": ["880002", "880003"],
+        },
+        {
+            "symbol": "600002",
+            "sector_name": "白酒",
+            "family_name": "消费",
+            "entry_price": 20.0,
+            "primary_board_code": "880010",
+            "secondary_driver_codes": [],
+        },
+    ]
+
+    result = apply_thesis_states([], entries, as_of)
+    assert result["errors"] == []
+
+    session = isolated_db.get_session()
+    try:
+        rows = {
+            row.symbol: row
+            for row in session.query(HoldingThesisRecord)
+            .filter(HoldingThesisRecord.entry_date == as_of)
+            .all()
+        }
+    finally:
+        session.close()
+
+    assert rows["600001"].primary_board_code == "880001"
+    assert json.loads(rows["600001"].secondary_driver_codes) == ["880002", "880003"]
+    assert rows["600002"].primary_board_code == "880010"
+    assert json.loads(rows["600002"].secondary_driver_codes) == []
+
+    # 同日重跑省略主/辅板字段：保留既有值
+    rerun = apply_thesis_states(
+        [],
+        [
+            {
+                "symbol": "600001",
+                "sector_name": "半导体",
+                "family_name": "科技",
+                "entry_price": 10.5,
+            }
+        ],
+        as_of,
+    )
+    assert rerun["errors"] == []
+    session = isolated_db.get_session()
+    try:
+        row = (
+            session.query(HoldingThesisRecord)
+            .filter(
+                HoldingThesisRecord.symbol == "600001",
+                HoldingThesisRecord.entry_date == as_of,
+            )
+            .one()
+        )
+    finally:
+        session.close()
+    assert row.entry_price == pytest.approx(10.5)
+    assert row.primary_board_code == "880001"
+    assert json.loads(row.secondary_driver_codes) == ["880002", "880003"]
+
+
+def test_llm_shadow_prompt_has_three_column_evidence_and_no_mutation(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("GOT_HOLDINGS_LLM_REVIEW_SHADOW", "1")
+    decision = _decision(
+        "600001",
+        action="HOLD",
+        alert_level="alert",
+        reason_code="watch_alert",
+        primary_board_code="880001",
+        primary_board_name="半导体",
+        primary_board_status="warning",
+        secondary_board_codes=("880002",),
+    )
+    before = dataclasses.asdict(decision)
+    cards = {
+        "600001": {
+            "880001": _board_card(
+                board_name="半导体",
+                capital_phase="fading",
+                capital_card="资金卡-半导体",
+                tech_supply_card="供给卡-半导体",
+                crowding_tag="高位拥挤",
+                phase="mature",
+                ma60_position="above",
+                composite_score=77.5,
+            ),
+            "880002": _board_card(
+                board_name="辅板", capital_phase="confirming", crowded=False
+            ),
+        }
+    }
+    prompts: list[str] = []
+
+    def fake_llm(prompt: str) -> str:
+        prompts.append(prompt)
+        return '{"action":"HOLD","reason":"证据充分"}'
+
+    result = review_holdings_llm_shadow(
+        [decision],
+        "bull",
+        llm_call=fake_llm,
+        holding_board_cards=cards,
+    )
+
+    assert result["enabled"] is True
+    assert result["reviewed"] == 1
+    assert len(prompts) == 1
+    prompt = prompts[0]
+    assert "主驱动板: 半导体(880001)" in prompt
+    assert "热度:" in prompt and "供给卡-半导体" in prompt
+    assert "phase=mature" in prompt
+    assert "MA60位置=above" in prompt
+    assert "综合评分=77.5" in prompt
+    assert "资金:" in prompt and "资金卡-半导体" in prompt
+    assert "相位=fading" in prompt
+    assert "拥挤标签=高位拥挤" in prompt
+    assert "辅板提示:" in prompt and "880002" in prompt
+    assert '"action":"HOLD|REDUCE|EXIT"' in prompt
+    assert dataclasses.asdict(decision) == before
+
+
+def test_llm_shadow_prompt_marks_unknown_primary(monkeypatch) -> None:
+    monkeypatch.setenv("GOT_HOLDINGS_LLM_REVIEW_SHADOW", "1")
+    decision = _decision(
+        "600001", action="REDUCE", alert_level="reduce", reason_code="watch_reduce"
+    )
+    prompts: list[str] = []
+    review_holdings_llm_shadow(
+        [decision],
+        "bull",
+        llm_call=lambda prompt: prompts.append(prompt)
+        or '{"action":"REDUCE","reason":"维持"}',
+    )
+    assert "unknown_primary（仅展示提示）" in prompts[0]
+    assert "主驱动板:" in prompts[0]
+    assert "热度:" in prompts[0]
+    assert "资金:" in prompts[0]

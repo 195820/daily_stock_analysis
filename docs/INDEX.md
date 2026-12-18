@@ -108,6 +108,8 @@
 | [GOT_PHASE2_NODE7_V2_0_20261209.md](got/plans/GOT_PHASE2_NODE7_V2_0_20261209.md) | Phase 2 Node 7 v2.0 精简执行壳 |
 | [GOT_D2_30M_CROWDED_DIVERGENCE_20261210.md](got/plans/GOT_D2_30M_CROWDED_DIVERGENCE_20261210.md) | D2 30m 增量管道 |
 | [node6_v2_local_runner.md](got/plans/node6_v2_local_runner.md) | 本地每日 runner |
+| [GOT_RUN_REVIEW_20261217.md](got/plans/GOT_RUN_REVIEW_20261217.md) | 2026-12-17 运行复盘与 P0/P1/P2 改进实施基线 |
+| [GOT_PREREG_STRATEGY_20261217.md](got/plans/GOT_PREREG_STRATEGY_20261217.md) | 待批准：Node 7 策略与「核心 vs 延伸」正交归因预注册（冻结） |
 
 ---
 

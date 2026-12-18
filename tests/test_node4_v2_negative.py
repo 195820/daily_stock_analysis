@@ -269,6 +269,38 @@ def test_leader_spillover_cluster_three_stocks(vocab):
     assert {alert["spillover_reason"] for alert in alerts} == {"cluster_3plus"}
 
 
+def test_cluster_3plus_alert_keeps_only_trigger_board():
+    boards = [f"88000{i}" for i in range(1, 8)]
+    vocab = FakeVocab([_entry(code, f"板块{i}") for i, code in enumerate(boards, 1)])
+    events = [
+        _event(
+            title="开普检测:大股东减持",
+            stock_code="003008",
+            board_code="880001",
+            board_codes=list(boards),
+        ),
+        _event(
+            title="002009 减持公告",
+            stock_code="002009",
+            board_code="880001",
+            board_codes=list(boards),
+        ),
+        _event(title="同板块个股负面", stock_code="600001"),
+    ]
+    alerts, _, _ = classify_negative_alerts(
+        events, None, vocab, {}, as_of="2026-12-08"
+    )
+
+    by_stock = {alert["stock_code"]: alert for alert in alerts}
+    for stock_code in ("003008", "002009"):
+        alert = by_stock[stock_code]
+        assert alert["alert_scope"] == "leader_spillover"
+        assert alert["spillover_reason"] == "cluster_3plus"
+        assert alert["board_code"] == "880001"
+        assert alert["board_codes"] == ["880001"]
+        assert alert["title"]
+
+
 def test_cluster_below_threshold_suppressed(vocab):
     events = [_event(stock_code="600100"), _event(stock_code="600101")]
     metrics = {"880001": _metrics(

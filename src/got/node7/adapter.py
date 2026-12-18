@@ -22,10 +22,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any
 
@@ -73,6 +74,11 @@ class Phase2Inputs:
     board_members: Mapping[str, tuple[str, ...]]  # board_code -> stock codes
     supply_stocks: Mapping[str, Mapping[str, Any]]  # stock code -> defensive_supply row
     watch_alerts: Mapping[str, WatchAlert]  # code -> alert，level != "hold"
+    # 持仓主/辅驱动板证据：symbol -> board_code -> 归一化卡片（纯只读）
+    holding_board_cards: Mapping[str, Mapping[str, Mapping[str, Any]]] = field(
+        default_factory=dict
+    )
+    blocked_symbols: tuple[str, ...] = ()
 
 
 class Phase2InputAdapter:
@@ -84,8 +90,12 @@ class Phase2InputAdapter:
         unified: Any,
         sector_context: Any,
         as_of: Any = None,
+        *,
+        holdings: Any = None,
+        theses: Any = None,
+        news_context: Any = None,
     ) -> Phase2Inputs:
-        """只读提取五项输入；不修改传入的 context。"""
+        """只读提取五项输入 + 持仓驱动板证据；不修改传入的 context。"""
         day = _coerce_as_of(as_of)
         boards = _extract_actionable_boards(unified)
         return Phase2Inputs(
@@ -96,6 +106,14 @@ class Phase2InputAdapter:
             board_members=_extract_board_members(day, boards),
             supply_stocks=_extract_supply_stocks(sector_context),
             watch_alerts=_extract_watch_alerts(unified),
+            holding_board_cards=_extract_holding_board_cards(
+                unified,
+                sector_context,
+                day,
+                holdings=holdings,
+                theses=theses,
+            ),
+            blocked_symbols=_extract_blocked_symbols(news_context),
         )
 
 
@@ -488,3 +506,434 @@ def _extract_supply_stocks(sector_context: Any) -> Mapping[str, Mapping[str, Any
             skipped,
         )
     return result
+
+
+# ---------------------------------------------------------------------------
+# 6. 持仓驱动板证据（主/辅板卡片）
+# ---------------------------------------------------------------------------
+
+
+def _norm_board_code(value: Any) -> str:
+    """板块代码归一化（去掉交易所/浮点尾巴；纯数字补足 6 位）。"""
+    return _norm_stock_code(value)
+
+
+def _opt_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _opt_text(value: Any) -> str:
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def _truthy_flag(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return str(value).strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
+def _opt_bool(value: Any) -> bool | None:
+    if value is None:
+        return None
+    return _truthy_flag(value)
+
+
+def _merge_field(entry: dict[str, Any], key: str, value: Any) -> None:
+    """仅写入非 None 且非空字符串的字段，避免低优先级源覆盖已有证据。"""
+    if value is None:
+        return
+    if isinstance(value, str) and not value.strip():
+        return
+    entry[key] = value
+
+
+def _iter_rows(value: Any) -> list[Any]:
+    if value is None or isinstance(value, (str, bytes, Mapping)):
+        return []
+    if isinstance(value, Iterable):
+        try:
+            return list(value)
+        except Exception:
+            return []
+    return []
+
+
+def _merge_intel_source(meta: dict[str, dict[str, Any]], rows: Any) -> None:
+    for intel in _iter_rows(rows):
+        try:
+            raw_code = _get(intel, "sector_code", None) or _get(intel, "code", None)
+            code = _opt_text(raw_code)
+            if not code:
+                continue
+            norm = _norm_board_code(code)
+            entry = meta.setdefault(
+                norm, {"board_code": code, "board_name": ""}
+            )
+            _merge_field(entry, "board_name", _opt_text(_get(intel, "sector_name", None)))
+            for key in (
+                "phase",
+                "composite_score",
+                "classification",
+                "lane_hint",
+                "capital_phase",
+                "capital_semantic_card",
+                "capital_game_card",
+                "tech_supply_card",
+                "crowding_tag",
+                "verify_label",
+                "ma60_bias",
+                "lifecycle",
+            ):
+                _merge_field(entry, key, _get(intel, key, None))
+        except Exception as exc:  # noqa: BLE001 — 单行失败仅跳过
+            logger.warning("[Node7Adapter] 板块情报行不可读（已跳过）: %s", exc)
+
+
+def _merge_supply_sectors(meta: dict[str, dict[str, Any]], sector_context: Any) -> None:
+    raw = _get(sector_context, "defensive_supply", None)
+    payload = _supply_mapping(raw)
+    if not isinstance(payload, Mapping):
+        return
+    sectors = payload.get("sectors")
+    if not isinstance(sectors, Mapping):
+        return
+    for raw_code, raw_row in sectors.items():
+        try:
+            row = _row_mapping(raw_row)
+            if row is None:
+                continue
+            code = _opt_text(row.get("code")) or _opt_text(raw_code)
+            if not code:
+                continue
+            norm = _norm_board_code(code)
+            entry = meta.setdefault(
+                norm, {"board_code": code, "board_name": ""}
+            )
+            _merge_field(entry, "board_name", _opt_text(row.get("name")))
+            for key in (
+                "tier",
+                "ma60_position",
+                "ma60_bias_pct",
+                "distribution_risk",
+                "semantic_card",
+                "soft_downgrade",
+                "crowded_divergence",
+                "turnover_share_pct60",
+            ):
+                _merge_field(entry, key, row.get(key))
+        except Exception as exc:  # noqa: BLE001 — 单行失败仅跳过
+            logger.warning("[Node7Adapter] defensive_supply.sectors 行不可读（已跳过）: %s", exc)
+
+
+def _merge_features(meta: dict[str, dict[str, Any]], sector_context: Any) -> None:
+    for feature in _iter_rows(_get(sector_context, "features", None)):
+        try:
+            code = _opt_text(_get(feature, "code", None) or _get(feature, "board_code", None))
+            if not code:
+                continue
+            norm = _norm_board_code(code)
+            entry = meta.setdefault(
+                norm, {"board_code": code, "board_name": ""}
+            )
+            _merge_field(entry, "board_name", _opt_text(_get(feature, "name", None)))
+            for key in ("lane_hint", "strength_score", "lifecycle"):
+                _merge_field(entry, key, _get(feature, key, None))
+        except Exception as exc:  # noqa: BLE001 — 单行失败仅跳过
+            logger.warning("[Node7Adapter] features 行不可读（已跳过）: %s", exc)
+
+
+def _merge_excluded_and_soft(meta: dict[str, dict[str, Any]], unified: Any) -> None:
+    meta_obj = _get(unified, "node6_v5_meta", None)
+    excluded = _get(meta_obj, "excluded", None)
+    if isinstance(excluded, Mapping):
+        for raw_code, raw_reason in excluded.items():
+            code = _opt_text(raw_code)
+            if not code:
+                continue
+            norm = _norm_board_code(code)
+            entry = meta.setdefault(norm, {"board_code": code, "board_name": ""})
+            reason = _opt_text(raw_reason)
+            if reason:
+                entry["excluded_reason"] = reason
+            if "negative_catalyst" in reason.lower():
+                entry["sector_negative"] = True
+    soft = _get(meta_obj, "soft_downgrade", None)
+    for raw_code in _iter_rows(soft):
+        code = _opt_text(raw_code)
+        if not code:
+            continue
+        norm = _norm_board_code(code)
+        entry = meta.setdefault(norm, {"board_code": code, "board_name": ""})
+        entry["soft_downgrade"] = True
+
+
+def _extract_holding_boards(holdings: Any, theses: Any) -> dict[str, list[str]]:
+    """返回 symbol -> 板块代码列表（保留输入顺序并去重）。"""
+    symbol_boards: dict[str, list[str]] = {}
+
+    def _add(symbol: Any, boards: Any = ()) -> None:
+        sym = _norm_stock_code(_opt_text(symbol))
+        if not sym:
+            return
+        bucket = symbol_boards.setdefault(sym, [])
+        for raw in _iter_rows(boards):
+            board = _opt_text(raw)
+            if board and board not in bucket:
+                bucket.append(board)
+
+    # 1) theses：键即 symbol（也兼容对象列表）
+    if isinstance(theses, Mapping):
+        for key, thesis in theses.items():
+            sym = _get(thesis, "symbol", None) or key
+            _add(sym)
+    else:
+        for thesis in _iter_rows(theses):
+            _add(_get(thesis, "symbol", None))
+
+    # 2) holdings：HoldingsContext.positions / 快照 accounts[].positions / 裸列表
+    positions = _iter_rows(_get(holdings, "positions", None))
+    if not positions and isinstance(holdings, Mapping):
+        accounts = holdings.get("accounts")
+        for account in _iter_rows(accounts):
+            positions.extend(_iter_rows(_get(account, "positions", None)))
+        if not positions:
+            positions = _iter_rows(holdings.get("positions"))
+    elif not positions:
+        positions = _iter_rows(holdings)
+
+    for pos in positions:
+        _add(_get(pos, "symbol", None), _get(pos, "board_codes", None))
+
+    return symbol_boards
+
+
+def _invert_pit_members(as_of: date) -> dict[str, list[str]]:
+    """PIT members 反查：symbol -> board_code 列表；失败返回 {}。"""
+    try:
+        from src.got.node2.sector_tiers import load_tier_metadata
+    except Exception as exc:  # pragma: no cover - 依赖缺失时 fail-open
+        logger.warning("[Node7Adapter] 无法导入 load_tier_metadata（持仓板块降级为空）: %s", exc)
+        return {}
+    try:
+        metadata = load_tier_metadata(as_of=as_of)
+    except Exception as exc:
+        logger.warning(
+            "[Node7Adapter] PIT 元数据加载失败（持仓板块降级为空）: %s", exc
+        )
+        return {}
+    members = _get(metadata, "members", None)
+    if not isinstance(members, Mapping):
+        return {}
+
+    inverse: dict[str, list[str]] = {}
+    for board_code, payload in members.items():
+        raw_codes = _codes_of(payload)
+        if raw_codes is None:
+            continue
+        if isinstance(raw_codes, str):
+            raw_codes = (raw_codes,)
+        if not isinstance(raw_codes, Iterable) or isinstance(raw_codes, (bytes, Mapping)):
+            continue
+        board = _opt_text(board_code)
+        if not board:
+            continue
+        for raw in raw_codes:
+            sym = _norm_stock_code(_opt_text(raw))
+            if not sym:
+                continue
+            bucket = inverse.setdefault(sym, [])
+            if board not in bucket:
+                bucket.append(board)
+    return inverse
+
+
+def _parse_board_list(value: Any) -> list[str]:
+    """解析 thesis.secondary_driver_codes（JSON 字符串 / 列表）；失败返回 []。"""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            return [text]
+        if isinstance(parsed, (list, tuple, set)):
+            value = parsed
+        elif isinstance(parsed, (str, int, float)):
+            value = [parsed]
+        else:
+            return []
+    if isinstance(value, Mapping):
+        return []
+    if isinstance(value, (str, bytes)):
+        return [str(value).strip()] if str(value).strip() else []
+    if not isinstance(value, Iterable):
+        return []
+    out: list[str] = []
+    for item in value:
+        text = _opt_text(item)
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
+def _normalize_holding_card(meta: dict[str, Any]) -> dict[str, Any]:
+    """归一化为 JSON 安全卡片（只含契约字段）。"""
+    capital_card = _opt_text(meta.get("capital_game_card")) or _opt_text(
+        meta.get("capital_semantic_card")
+    )
+    return {
+        "board_code": _opt_text(meta.get("board_code")),
+        "board_name": _opt_text(meta.get("board_name")),
+        "phase": _opt_text(meta.get("phase")),
+        "composite_score": _opt_float(meta.get("composite_score")),
+        "classification": _opt_text(meta.get("classification")),
+        "lane_hint": _opt_text(meta.get("lane_hint")),
+        "tier": _opt_text(meta.get("tier")),
+        "ma60_position": _opt_text(meta.get("ma60_position")),
+        "ma60_bias_pct": _opt_float(meta.get("ma60_bias_pct")),
+        "distribution_risk": _opt_float(meta.get("distribution_risk")),
+        "crowded_divergence": _opt_bool(meta.get("crowded_divergence")),
+        "capital_phase": _opt_text(meta.get("capital_phase")),
+        "capital_card": capital_card,
+        "tech_supply_card": _opt_text(meta.get("tech_supply_card")),
+        "crowding_tag": _opt_text(meta.get("crowding_tag")),
+        "semantic_card": _opt_text(meta.get("semantic_card")),
+        "soft_downgrade": _truthy_flag(meta.get("soft_downgrade")),
+        "sector_negative": _truthy_flag(meta.get("sector_negative")),
+        "excluded_reason": _opt_text(meta.get("excluded_reason")),
+    }
+
+
+def _extract_holding_board_cards(
+    unified: Any,
+    sector_context: Any,
+    as_of: date,
+    *,
+    holdings: Any = None,
+    theses: Any = None,
+) -> Mapping[str, Mapping[str, Mapping[str, Any]]]:
+    """汇总持仓主/辅驱动板证据卡片；无持仓返回空映射，失败 fail-open。"""
+    try:
+        symbol_boards = _extract_holding_boards(holdings, theses)
+        if not symbol_boards:
+            return {}
+
+        meta: dict[str, dict[str, Any]] = {}
+        _merge_intel_source(meta, _get(unified, "confirmed_sectors", None))
+        _merge_intel_source(meta, _get(unified, "holdings_intel", None))
+        _merge_supply_sectors(meta, sector_context)
+        _merge_features(meta, sector_context)
+        _merge_excluded_and_soft(meta, unified)
+
+        # PIT 成分反查（仅对缺失板块的持仓；失败 fail-open）
+        if any(not boards for boards in symbol_boards.values()):
+            inverse = _invert_pit_members(as_of)
+            for sym, boards in symbol_boards.items():
+                for board in inverse.get(sym, ()):
+                    if board not in boards:
+                        boards.append(board)
+
+        # thesis 主/辅板 + sector_name 板块名兜底
+        thesis_by_symbol: dict[str, Any] = {}
+        if isinstance(theses, Mapping):
+            for key, thesis in theses.items():
+                sym = _norm_stock_code(_opt_text(_get(thesis, "symbol", None) or key))
+                if sym:
+                    thesis_by_symbol[sym] = thesis
+        else:
+            for thesis in _iter_rows(theses):
+                sym = _norm_stock_code(_opt_text(_get(thesis, "symbol", None)))
+                if sym:
+                    thesis_by_symbol[sym] = thesis
+
+        names_to_codes: dict[str, list[str]] = {}
+        for norm, entry in meta.items():
+            name = _opt_text(entry.get("board_name"))
+            if name:
+                names_to_codes.setdefault(name, []).append(norm)
+
+        for sym, boards in symbol_boards.items():
+            thesis = thesis_by_symbol.get(sym)
+            if thesis is None:
+                continue
+            for field_name in ("primary_board_code", "secondary_driver_codes"):
+                raw = _get(thesis, field_name, None)
+                parsed = (
+                    _parse_board_list(raw)
+                    if field_name == "secondary_driver_codes"
+                    else ([_opt_text(raw)] if _opt_text(raw) else [])
+                )
+                for board in parsed:
+                    if board and board not in boards:
+                        boards.append(board)
+            if not boards:
+                sector_name = _opt_text(_get(thesis, "sector_name", None))
+                for code in names_to_codes.get(sector_name, ()):
+                    if code not in boards:
+                        boards.append(code)
+
+        cards_by_symbol: dict[str, dict[str, Mapping[str, Any]]] = {}
+        for sym, boards in symbol_boards.items():
+            cards: dict[str, Mapping[str, Any]] = {}
+            for raw_board in boards:
+                norm = _norm_board_code(raw_board)
+                entry = meta.get(norm)
+                if entry is None:
+                    if not norm:
+                        continue
+                    entry = {"board_code": _opt_text(raw_board), "board_name": ""}
+                card = _normalize_holding_card(entry)
+                key = card["board_code"] or _opt_text(raw_board)
+                cards[key] = card
+            if cards:
+                cards_by_symbol[sym] = cards
+        return cards_by_symbol
+    except Exception as exc:  # noqa: BLE001 — 证据提取失败绝不阻断 Phase 2
+        logger.warning("[Node7Adapter] 持仓驱动板卡片提取失败（降级为空）: %s", exc)
+        return {}
+
+
+def _extract_blocked_symbols(news_context: Any) -> tuple[str, ...]:
+    """从 news_context 提取 blocked_symbols（对象字段或 dict 键），去重归一。"""
+    if news_context is None:
+        return ()
+    try:
+        raw = _get(news_context, "blocked_symbols", None)
+        if raw is None and isinstance(news_context, Mapping):
+            raw = news_context.get("blocked_symbols")
+        if raw is None:
+            return ()
+        if isinstance(raw, str):
+            items: Iterable[Any] = (raw,) if raw.strip() else ()
+        elif isinstance(raw, Mapping):
+            items = raw.keys()
+        elif isinstance(raw, Iterable):
+            items = raw
+        else:
+            return ()
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for item in items:
+            code = _norm_stock_code(_opt_text(item))
+            if code and code not in seen:
+                seen.add(code)
+                ordered.append(code)
+        return tuple(ordered)
+    except Exception as exc:  # noqa: BLE001 — 失败降级为空
+        logger.warning("[Node7Adapter] blocked_symbols 读取失败（降级为空）: %s", exc)
+        return ()

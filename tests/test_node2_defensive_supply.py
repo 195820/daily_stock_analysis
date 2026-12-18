@@ -1157,3 +1157,111 @@ def test_build_supply_meta_reports_panel_trading_gaps(caplog) -> None:
     assert built.meta["panel_missing_trading_day_count"] == 1
     assert built.meta["panel_missing_trading_days"] == [gap_date]
     assert any(gap_date in record.getMessage() for record in caplog.records)
+
+def test_macro_same_time_history_uses_current_as_of_and_basis() -> None:
+    panel = _make_panel()
+    prior_dates = DATES[:-1]
+    history = {
+        day: (500.0e6 if index < 30 else 700.0e6)
+        for index, day in enumerate(prior_dates)
+    }
+    # 面板当前值 620e6 应覆盖历史中同日值；未来日期必须被忽略。
+    history[AS_OF] = 999.0e9
+    history["2026-12-31"] = 1.0e18
+    history[pd.Timestamp("2026-12-18")] = -1.0
+
+    macro = build_macro_context_readonly(
+        panel, as_of=AS_OF, amount_1330_history=history
+    )
+    assert macro["amount_pct60_basis"] == "intraday_1330_same_time"
+    assert macro["amount_pct60_days"] == 60
+    assert macro["amount_pct60_window_start"] == DATES[0]
+    assert macro["amount_pct60_window_end"] == AS_OF
+    assert macro["amount_pct60_includes_as_of"] is True
+    assert macro["amount_pct60"] == pytest.approx(30.0 / 59.0, abs=1e-4)
+    assert macro["above_ma20_ratio_basis"] == (
+        "current_close_vs_rolling_ma20_available_panel_dates"
+    )
+    assert any("same_time" in note for note in macro["notes"])
+
+    built = build_supply_for_date(
+        panel,
+        BOARD_MEMBERS,
+        AS_OF,
+        history_days=60,
+        amount_1330_history=history,
+    )
+    assert built.macro["amount_pct60_basis"] == "intraday_1330_same_time"
+    assert built.meta["amount_pct60_basis"] == "intraday_1330_same_time"
+    assert built.meta["amount_pct60_days"] == 60
+    assert built.meta["amount_pct60_window_start"] == DATES[0]
+    assert built.meta["amount_pct60_window_end"] == AS_OF
+
+
+def test_macro_same_time_history_falls_back_to_history_as_of_without_panel_rows() -> None:
+    panel = _make_panel()
+    without_as_of = panel.loc[panel["trade_date"] != AS_OF].reset_index(drop=True)
+    history = {day: 500.0e6 for day in DATES[:-1]}
+    history[AS_OF] = 620.0e6
+    macro = build_macro_context_readonly(
+        without_as_of, as_of=AS_OF, amount_1330_history=history
+    )
+    assert macro["amount_pct60_basis"] == "intraday_1330_same_time"
+    assert macro["amount_pct60_window_end"] == AS_OF
+    # 59 个 500e6 + 当前 620e6 => 当前最大，midrank=1.0
+    assert macro["amount_pct60"] == pytest.approx(1.0, abs=1e-4)
+
+
+def test_macro_lagged_fallback_labels_and_percentile() -> None:
+    constant = _make_panel()
+    constant["amount"] = 100.0
+    macro = build_macro_context_readonly(constant, as_of=AS_OF)
+    assert macro["amount_pct60_basis"] == "completed_days_lagged"
+    assert macro["amount_pct60_includes_as_of"] is False
+    assert macro["amount_pct60_days"] == 60
+    assert macro["amount_pct60_window_start"] == DATES[0]
+    assert macro["amount_pct60_window_end"] == AS_OF
+    assert macro["amount_pct60"] == pytest.approx(0.5, abs=1e-4)
+    assert "T-1 lagged baseline" in macro["amount_pct60_note"]
+    assert "amount_pct60_includes_as_of=false" in macro["amount_pct60_note"]
+
+    varied = build_macro_context_readonly(_make_panel(), as_of=AS_OF)
+    assert varied["amount_pct60_basis"] == "completed_days_lagged"
+    assert varied["amount_pct60"] == pytest.approx(0.0, abs=1e-4)
+    assert varied["ice_point"] is True
+
+
+def test_macro_insufficient_history_sets_missing_basis() -> None:
+    panel = _make_panel(dates=[AS_OF])
+    macro = build_macro_context_readonly(
+        panel, as_of=AS_OF, amount_1330_history={AS_OF: 620.0e6}
+    )
+    assert macro["amount_pct60"] is None
+    assert macro["amount_pct60_basis"] == "missing"
+    assert macro["amount_pct60_days"] == 0
+    assert macro["amount_pct60_window_start"] is None
+    assert macro["amount_pct60_window_end"] is None
+    assert macro["ice_point"] is False
+    assert any("amount_pct60_basis=missing" in note for note in macro["notes"])
+
+
+def test_macro_future_history_dates_do_not_change_result() -> None:
+    panel = _make_panel()
+    base_history = {
+        day: (500.0e6 if index < 30 else 700.0e6)
+        for index, day in enumerate(DATES[:-1])
+    }
+    with_future = dict(base_history)
+    with_future["2026-12-18"] = 1.0e18
+    with_future["2026-12-31"] = 1.0e18
+
+    base = build_macro_context_readonly(
+        panel, as_of=AS_OF, amount_1330_history=base_history
+    )
+    perturbed = build_macro_context_readonly(
+        panel, as_of=AS_OF, amount_1330_history=with_future
+    )
+    assert perturbed["amount_pct60"] == base["amount_pct60"]
+    assert perturbed["amount_pct60_days"] == base["amount_pct60_days"]
+    assert perturbed["amount_pct60_window_end"] == AS_OF
+    assert perturbed["amount_pct60_basis"] == "intraday_1330_same_time"

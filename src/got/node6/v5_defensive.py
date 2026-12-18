@@ -5,7 +5,8 @@
 
 1. **单一核心**：不保留 v2/v3 分支、A6 glue、埋伏通道、T3 仲裁、跨节点共振。
 2. **硬删除仅两类**：`tier == "veto_shell"` 与 Node 4 实质利空
-   （`confidence >= policy.negative_min_confidence`，sector_wide / leader_spillover）。
+   （`confidence >= policy.negative_min_confidence`，sector_wide 且 impact_scope=sector）；
+   company 级 leader_spillover 仅软 caution。
    高位 / overheat / 拥挤只做软降级，禁止硬杀。
 3. **双轴小池（D4 确定性准入）**：不再使用 v3 `evidence_score` 门槛与缺失 0.5
    填充。第一梯队 `confirming` ∪ 高置信正向 Push/发酵簇唤醒（任何 tier/相位）∪
@@ -482,13 +483,23 @@ def _names_match_board(
     return False
 
 
+def _resolve_impact_scope(row: Any, alert_scope: str) -> str:
+    """兼容 legacy 缺省：仅 sector_wide 缺 impact_scope 推为 sector，其余 company。"""
+    raw = str(_get(row, "impact_scope") or "").strip().lower()
+    if not raw:
+        return "sector" if alert_scope == "sector_wide" else "company"
+    if raw in {"sector", "company"}:
+        return raw
+    return "company"
+
+
 def _negative_reasons(
     news: Any,
     sector_code: str,
     identity: Optional[IdentityIndex],
     policy: Node6V5Policy,
 ) -> list[str]:
-    """Node 4 实质利空：日历事件 / AI 归属行 / sector_wide|leader_spillover 告警。"""
+    """Node 4 实质利空：日历事件 / sector_wide 且 impact_scope=sector 的 AI 行/告警。"""
     reasons: list[str] = []
     threshold = float(policy.negative_min_confidence)
     for event in _calendar_events(news):
@@ -508,25 +519,23 @@ def _negative_reasons(
             continue
         if _is_commodity_evidence(row) and not _commodity_hard_exclude(row):
             continue
-        # v2.0 纵深防御：带作用域的 row 必须是板块级（sector_wide / leader_spillover
-        # 且 impact_scope=sector）；个股级作用域不进板块硬删理由；无作用域字段的
-        # legacy row 保留原行为。
+        # 纵深防御：硬删仅限 alert_scope=sector_wide 且解析后 impact_scope=sector；
+        # holding_direct / leader_spillover 与 company 级均不进板块硬删理由。
         alert_scope = str(row.get("alert_scope") or "").strip().lower()
-        impact_scope = str(row.get("impact_scope") or "").strip().lower()
-        if alert_scope or impact_scope:
-            if alert_scope not in {"sector_wide", "leader_spillover"}:
-                continue
-            if impact_scope and impact_scope != "sector":
-                continue
+        impact_scope = _resolve_impact_scope(row, alert_scope)
+        if alert_scope != "sector_wide" or impact_scope != "sector":
+            continue
         title = str(row.get("title") or row.get("summary") or "").strip()
         reasons.append(f"negative_catalyst:{title or sector_code}")
-    # v2.0 负面告警（仅 sector_wide / leader_spillover 跨板块生效；
-    # holding_direct 只打个股、suppressed_to_ledger 已降级，均不进板块理由）
+    # 负面告警硬删：仅 sector_wide + impact_scope=sector；holding_direct、
+    # leader_spillover、suppressed_to_ledger 均不进板块硬删理由。
     for alert in _get(news, "negative_alerts") or []:
         if not isinstance(alert, Mapping):
             continue
-        scope = str(alert.get("alert_scope") or "")
-        if scope not in {"sector_wide", "leader_spillover"}:
+        scope = str(alert.get("alert_scope") or "").strip().lower()
+        if scope != "sector_wide":
+            continue
+        if _resolve_impact_scope(alert, scope) != "sector":
             continue
         confidence = _num(alert.get("confidence")) or 0.0
         if confidence < threshold:
@@ -545,6 +554,45 @@ def _negative_reasons(
         event_type = str(alert.get("event_type") or "negative")
         alert_id = str(alert.get("alert_id") or "").strip()
         reason = f"negative_alert:{event_type}:{alert_id or sector_code}"
+        if reason not in reasons:
+            reasons.append(reason)
+    return reasons
+
+
+def _soft_negative_alerts(
+    news: Any,
+    sector_code: str,
+    identity: Optional[IdentityIndex],
+    policy: Node6V5Policy,
+) -> list[str]:
+    """公司级龙头外溢：leader_spillover + impact_scope=company 降级为软 caution。"""
+    reasons: list[str] = []
+    threshold = float(policy.negative_min_confidence)
+    for alert in _get(news, "negative_alerts") or []:
+        if not isinstance(alert, Mapping):
+            continue
+        scope = str(alert.get("alert_scope") or "").strip().lower()
+        if scope != "leader_spillover":
+            continue
+        if _resolve_impact_scope(alert, scope) != "company":
+            continue
+        confidence = _num(alert.get("confidence")) or 0.0
+        if confidence < threshold:
+            continue
+        if _is_commodity_evidence(alert) and not _commodity_hard_exclude(alert):
+            continue
+        codes = [str(alert.get("board_code") or "")]
+        codes.extend(str(code or "") for code in (alert.get("board_codes") or ()))
+        matched = sector_code in {code for code in codes if code}
+        if not matched:
+            board_name = alert.get("board_name")
+            names = [str(board_name)] if board_name else []
+            matched = _names_match_board(names, sector_code, identity)
+        if not matched:
+            continue
+        event_type = str(alert.get("event_type") or "negative")
+        alert_id = str(alert.get("alert_id") or "").strip()
+        reason = f"company_spillover_caution:{event_type}:{alert_id or sector_code}"
         if reason not in reasons:
             reasons.append(reason)
     return reasons
@@ -2082,6 +2130,7 @@ def _build_core(
         if negative:
             excluded[code] = "negative_catalyst:" + "; ".join(negative)
             continue
+        soft_reasons = _soft_negative_alerts(news, code, identity, policy)
 
         state = states.get(code)
         phase = _capital_phase(state)
@@ -2107,7 +2156,7 @@ def _build_core(
         memory_phase[code] = phase
         if _wake_suppressed_by_expired(
             prev_episode, episode, woken=woke, phase=phase,
-        ):
+        ) and not soft_reasons:
             excluded[code] = (
                 "dormant_no_wake" if tier == "dormant" else "wake_episode_expired"
             )
@@ -2148,23 +2197,32 @@ def _build_core(
             reasons.append("capital_climax")
             if code not in soft_codes:
                 soft_codes.append(code)
-        elif tier == "active_core" and phase in CAPITAL_OFF_PHASES:
+        elif tier == "active_core" and phase in CAPITAL_OFF_PHASES and not soft_reasons:
             excluded[code] = f"capital_{phase}"
             continue
-        elif tier == "dormant":
+        elif tier == "dormant" and not soft_reasons:
             excluded[code] = "dormant_no_wake"
             continue
         else:
             group = "caution"
-            reasons.append("capital_missing")
-            if code not in capital_missing:
-                capital_missing.append(code)
+            if not soft_reasons:
+                reasons.append("capital_missing")
+                if code not in capital_missing:
+                    capital_missing.append(code)
 
         if _sector_soft(sector, state, policy):
             if code not in soft_codes:
                 soft_codes.append(code)
             if "soft_downgrade" not in reasons:
                 reasons.append("soft_downgrade")
+            group = "soft"
+
+        if soft_reasons:
+            if code not in soft_codes:
+                soft_codes.append(code)
+            for reason in soft_reasons:
+                if reason not in reasons:
+                    reasons.append(reason)
             group = "soft"
 
         layer1 = _get(state, "layer1_flow") or {}

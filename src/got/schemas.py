@@ -861,6 +861,10 @@ class NewsContext(BaseModel):
         default=None,
         description="v2 运行元数据（桶计数/截断率/幻觉率/feed_status/台账覆盖度等）",
     )
+    blocked_symbols: list[str] = Field(
+        default_factory=list,
+        description="买端公告硬否决标的（由净化后的结构化负面公告 stock_code 预计算）",
+    )
 
 
 # =============================================================================
@@ -1782,6 +1786,10 @@ class PortfolioDecision(BaseModel):
     allocation: list[TradeAllocation] = Field(description="最终交易建议")
     summary: str = Field(description="操作总结")
     warnings: list[str] = Field(default_factory=list, description="风险提示")
+    frozen_buy_watchlist: list[dict] = Field(
+        default_factory=list,
+        description="满仓/买入预算为0时的只读观察池候选（仅展示，严禁进入 allocation/trade_plans/可执行通知）",
+    )
     reasoning: str = Field(description="LLM 推理过程（可追溯）")
     data_quality: DataQuality = Field(default_factory=DataQuality)
     # 轮动信号（吃鱼身+高切低策略）

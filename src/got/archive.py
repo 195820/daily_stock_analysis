@@ -861,6 +861,7 @@ def _render_shadow_holdings_supply(supply: "dict | None") -> list[str]:
         return []
     coverage = supply.get("coverage") or {}
     flow = supply.get("flow") or {}
+    flow_alerts = supply.get("flow_alerts") or []
     intel = supply.get("intel") or []
 
     lines = ["**持仓数据供给（H1，供数不改选股）**"]
@@ -875,12 +876,34 @@ def _render_shadow_holdings_supply(supply: "dict | None") -> list[str]:
         )
         if coverage.get("missing"):
             lines.append(f"  - 未取到: {'、'.join(coverage.get('missing') or [])}")
-    if flow:
+    if isinstance(flow, dict) and (flow.get("wishes") or flow.get("index")):
         lines.append(
             f"- Node 3 资金流索引：命中 {flow.get('hit_count', 0)}/"
             f"{len(flow.get('wishes') or [])} 个持仓板块"
             + (f"；{flow.get('note')}" if flow.get("note") else "")
         )
+    else:
+        lines.append("- Node 3 资金流索引：无持仓诉求 / open thesis 缺失")
+    if flow_alerts:
+        names: list[str] = []
+        for alert in flow_alerts:
+            if not isinstance(alert, dict):
+                continue
+            label = str(
+                alert.get("board_name")
+                or alert.get("name")
+                or alert.get("symbol")
+                or ""
+            ).strip()
+            if label and label not in names:
+                names.append(label)
+        line = f"- Node 3 持仓资金告警 {len(flow_alerts)} 条"
+        if names:
+            shown = names[:8]
+            line += f"：{'、'.join(shown)}"
+            if len(names) > len(shown):
+                line += f"（展示 8/{len(names)}）"
+        lines.append(line)
     if intel:
         def _intel_label(item: dict) -> str:
             card = str(item.get("capital_card") or "").strip()
@@ -898,7 +921,8 @@ def _render_shadow_holdings_supply(supply: "dict | None") -> list[str]:
         rows = "、".join(
             f"{i.get('name')}({_intel_label(i)})" for i in intel[:8]
         )
-        lines.append(f"- Node 6 持仓专属情报 {len(intel)} 个：{rows}")
+        suffix = f"（展示 8/{len(intel)}）" if len(intel) > 8 else ""
+        lines.append(f"- Node 6 持仓专属情报 {len(intel)} 个：{rows}{suffix}")
     if len(lines) == 1:
         lines.append("- 本次无持仓板块诉求（无持仓或全部已由选股通道覆盖）")
     lines.append("")
@@ -1022,11 +1046,13 @@ def _append_phase2_reasoning(reasoning_path: Path, decision) -> None:
         _cap_json = _read_json_quiet(day_dir / "capital.json") or {}
         _h_intel_raw = _unified_json.get("holdings_intel") or []
         _h_flow = ((_cap_json.get("evidence") or {}).get("holdings_flow_index"))
+        _h_alerts = _cap_json.get("holdings_capital_alerts") or []
         _h_cov = _sec_json.get("holdings_coverage")
-        if _h_intel_raw or _h_flow or _h_cov:
+        if _h_intel_raw or _h_flow or _h_cov or _h_alerts:
             _holdings_supply = {
                 "coverage": _h_cov,
                 "flow": _h_flow,
+                "flow_alerts": _h_alerts,
                 "intel": [
                     {
                         "name": i.get("sector_name"),

@@ -206,6 +206,31 @@ def _stock_list(event: Mapping[str, Any]) -> list[str]:
     return stocks
 
 
+def _normalize_stock_code(value: Any) -> str:
+    """股票代码归一化（6 位补零；与 ``announcements._norm_stock`` 同口径）。"""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if text.isdigit():
+        return text.zfill(6)
+    digits = "".join(ch for ch in text if ch.isdigit())
+    return digits[:6].zfill(6) if len(digits) >= 6 else text
+
+
+def _blocked_symbols(events: Iterable[Mapping[str, Any]]) -> list[str]:
+    """从净化后的公告事件预计算买端硬否决标的（去重、去空、排序）。"""
+    symbols: set[str] = set()
+    for event in events or []:
+        if not isinstance(event, Mapping):
+            continue
+        code = _normalize_stock_code(event.get("stock_code"))
+        if code:
+            symbols.add(code)
+    return sorted(symbols)
+
+
 def _board_codes(event: Mapping[str, Any]) -> list[str]:
     codes: list[str] = []
     for code in event.get("board_codes") or []:
@@ -544,6 +569,7 @@ async def run_v2(
     )
     ann_events = list(ann_events or [])
     com_events = list(com_events or [])
+    blocked_symbols = _blocked_symbols(ann_events)
     if ann_events:
         try:
             mount_events(ann_events, vocab, as_of, event_kind=EVENT_KIND_ANNOUNCEMENT)
@@ -945,6 +971,7 @@ async def run_v2(
         macro_events=macro_events,
         board_ledger_evidence={},
         node4_v2_meta=node4_v2_meta,
+        blocked_symbols=blocked_symbols,
     )
 
 

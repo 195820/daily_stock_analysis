@@ -275,6 +275,7 @@ def _build_reasoning(
     per_budget: float,
     rejection_notes: Mapping[str, str],
     as_of: Any,
+    frozen_watchlist_count: int = 0,
 ) -> str:
     """确定性多段落推理；不使用 LLM。"""
     lines: list[str] = [
@@ -314,10 +315,17 @@ def _build_reasoning(
     for candidate in candidates:
         if candidate.board_code not in boards:
             boards.append(candidate.board_code)
-    if not candidates:
+    if buy_budget <= 0:
         lines.append(
-            f"- 无可买候选（可买板块 {len(board_meta)} 个），当日 0 新开仓。"
+            f"- 买入预算为 ¥0，按约束跳过可执行新开仓粗选（可买板块 {len(board_meta)} 个）；"
+            f"只读观察池 {frozen_watchlist_count} 只见 frozen_buy_watchlist"
+            "（不进入 allocation/trade_plans）。"
         )
+    if not candidates:
+        if buy_budget > 0:
+            lines.append(
+                f"- 无可买候选（可买板块 {len(board_meta)} 个），当日 0 新开仓。"
+            )
     else:
         for board_code in boards:
             spec = board_meta.get(board_code)
@@ -375,6 +383,7 @@ def allocate(
     as_of: date,
     board_meta: Mapping[str, "BoardSpec"],
     bar_complete: bool = True,
+    frozen_watchlist_count: int = 0,
 ) -> AllocationResult:
     """确定性等权配仓（卖出优先，买入等权整手）。
 
@@ -388,6 +397,7 @@ def allocate(
         as_of: 运行日（仅用于确定性文本）。
         board_meta: ``board_code -> BoardSpec``。
         bar_complete: 日线是否完整，用于 ``intraday_snapshot`` 标记。
+        frozen_watchlist_count: 预算<=0 时只读观察池候选数（仅展示，不参与配仓）。
 
     Returns:
         ``AllocationResult``：卖出/买入建议、最小评分投影、摘要、警告、
@@ -524,7 +534,8 @@ def allocate(
         level = str(decision.alert_level or "hold").strip().lower()
         if level in ("alert", "reduce"):
             warnings.append(
-                f"持仓 {decision.symbol} 触发告警 {level}: {decision.reason}"
+                f"持仓 {decision.symbol} 触发告警 {level}（{decision.reason_code}），"
+                "处置见【持仓处置】"
             )
 
     summary = _build_summary(allocations)
@@ -538,6 +549,7 @@ def allocate(
         per_budget,
         rejection_notes,
         as_of,
+        frozen_watchlist_count=frozen_watchlist_count,
     )
 
     return AllocationResult(

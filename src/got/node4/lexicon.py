@@ -124,8 +124,54 @@ ANNOUNCEMENT_EVENT_TYPES: dict[str, tuple[str, ...]] = {
 }
 
 
+#: 宏观/大盘综述类标题关键词：综合稿件不归属单一板块，不作为板块证据/发酵簇输入。
+_MACRO_DIGEST_TITLE_KEYWORDS: tuple[str, ...] = (
+    "投资避雷针",
+    "午评",
+    "收评",
+    "股市午报",
+    "14点快评",
+    "午报",
+    "早盘",
+    "盘前",
+    "三大指数",
+    "两市",
+    "沪指",
+    "深成指",
+    "创业板指",
+    "美股收评",
+    "美股收盘",
+    "美联储",
+    "欧洲央行",
+    "日本央行",
+    "美国CPI",
+    "美国PPI",
+    "非农就业",
+)
+
+#: 问询函程序性回复/中介意见标题标记（与结构化公告解析口径一致）。
+_PROCEDURAL_INQUIRY_MARKERS: tuple[str, ...] = (
+    "回复",
+    "核查意见",
+    "法律意见",
+    "评估报告",
+    "评估事项",
+    "财务事项的说明",
+)
+
+
 def _contains_any(text: str, keywords: Iterable[str]) -> bool:
     return any(keyword and keyword in text for keyword in keywords)
+
+
+def is_macro_digest_title(title: str) -> bool:
+    """标题级噪声判定：宏观/大盘综述稿或问询函程序性回复（纯文本，无 IO）。"""
+    text = str(title or "")
+    if not text:
+        return False
+    if _contains_any(text, _MACRO_DIGEST_TITLE_KEYWORDS):
+        return True
+    return "问询函" in text and _contains_any(text, _PROCEDURAL_INQUIRY_MARKERS)
 
 
 def classify_event_bucket(title: str, summary: str = "", event_type: str = "") -> str:
@@ -219,4 +265,5 @@ __all__ = [
     "classify_event_bucket",
     "detect_direction",
     "extract_board_mentions",
+    "is_macro_digest_title",
 ]

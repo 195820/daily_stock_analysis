@@ -77,6 +77,7 @@ if str(ROOT) not in sys.path:
 DEFAULT_OUT = ROOT / "data" / "intraday_1330"
 DEFAULT_SUPPLY = ROOT / "data" / "defensive_supply"
 DEFAULT_BOOTSTRAP = ROOT / "data" / "_replay" / "v7_panel.parquet"
+DEFAULT_30M_STORE = ROOT / "data" / "_intraday_30m"
 DEFAULT_LIVE_FACTOR = ROOT / "data" / "_replay" / "v7_5_adj_factor_live.parquet"
 DEFAULT_CONSTITUENTS_ROOT = ROOT / "data" / "pit" / "tdx"
 DEFAULT_STATIC_CONSTITUENTS = ROOT / "data" / "_replay" / "tdx_board_constituents.json"
@@ -1275,6 +1276,25 @@ def _load_defensive_supply():
     return module
 
 
+def _load_amount_history():
+    """Load Node 2's amount-history module without importing ``src.got``.
+
+    Same file-load discipline as ``_load_defensive_supply``: the collector
+    stays independent from package initialization while sharing the exact
+    same-time 13:30 history builder.
+    """
+    import importlib.util
+
+    path = ROOT / "src" / "got" / "node2" / "amount_history.py"
+    spec = importlib.util.spec_from_file_location("dsa_amount_history", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def build_supply(
     *,
     window: pd.DataFrame,
@@ -1283,6 +1303,8 @@ def build_supply(
     supply_dir: Path,
     history_days: int,
     vol_surge_meta: Optional[Mapping[str, Any]] = None,
+    amount_1330_history: Optional[Mapping[str, float]] = None,
+    amount_1330_history_meta: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     """Build the v5-defensive supply snapshot.
 
@@ -1311,8 +1333,17 @@ def build_supply(
         history_days=history_days,
         board_position=board_position,
         vol_surge_meta=vol_surge_meta,
+        amount_1330_history=amount_1330_history,
     )
     supply.meta["input_constituents"] = str(constituents)
+    if amount_1330_history_meta is not None:
+        supply.meta["amount_1330_history_meta"] = dict(amount_1330_history_meta)
+    else:
+        supply.meta["amount_1330_history_meta"] = {
+            "basis": "missing",
+            "dates": [],
+            "warnings": ["amount_1330_history not provided"],
+        }
     supply.meta["input_window_dates"] = sorted(window["trade_date"].unique().tolist())
     supply.meta["input_window_sources"] = sorted(
         window.get("source", pd.Series(dtype=str)).dropna().unique().tolist()
@@ -1600,6 +1631,46 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"constituents missing: {constituents}; run "
                 "scripts/archive_pit_tdx_snapshot.py --refresh first"
             )
+        amount_history: dict[str, float] = {}
+        amount_history_meta: dict[str, Any] = {}
+        try:
+            amount_module = _load_amount_history()
+            amount_history, amount_history_meta = (
+                amount_module.build_1330_amount_history(
+                    as_of,
+                    store_dir=DEFAULT_30M_STORE,
+                    snapshot_dir=args.out_dir,
+                    bootstrap_panel=(
+                        None if args.no_bootstrap else args.bootstrap_panel
+                    ),
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - history is optional; fallback basis applies
+            amount_history = {}
+            amount_history_meta = {
+                "basis": "intraday_1330_same_time",
+                "dates": [],
+                "warnings": [f"{type(exc).__name__}: {exc}"],
+            }
+        history_dates = list(amount_history_meta.get("dates") or [])
+        history_window = (
+            f" window={history_dates[0]}..{history_dates[-1]}"
+            if history_dates
+            else ""
+        )
+        print(
+            f"[1330] amount_history basis={amount_history_meta.get('basis')} "
+            f"dates={len(history_dates)}{history_window} "
+            f"sources={json.dumps(amount_history_meta.get('sources') or {}, ensure_ascii=False)}"
+        )
+        overlap_latest = amount_history_meta.get("overlap_latest")
+        if overlap_latest:
+            print(
+                f"[1330] amount_history overlap date={overlap_latest.get('date')} "
+                f"ratio={overlap_latest.get('snapshot_to_30m_ratio')}"
+            )
+        if amount_history_meta.get("coverage_note"):
+            print(f"[1330] amount_history note={amount_history_meta['coverage_note']}")
         supply = build_supply(
             window=window,
             as_of=as_of,
@@ -1607,10 +1678,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             supply_dir=args.supply_dir,
             history_days=int(args.history_days),
             vol_surge_meta=window_meta.get("vol_surge"),
+            amount_1330_history=amount_history,
+            amount_1330_history_meta=amount_history_meta,
         )
         print(
             f"[1330] supply={supply['supply_path']} stocks={supply['stocks']} "
-            f"sectors={supply['sectors']} tiers={supply['tier_counts']}"
+            f"sectors={supply['sectors']} tiers={supply['tier_counts']} "
+            f"amount_pct60_basis={amount_history_meta.get('basis')}"
         )
 
     if args.run_got:

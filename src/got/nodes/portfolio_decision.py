@@ -38,7 +38,10 @@ from src.got.node7.risk import (
     compute_buy_budget,
     merge_positions,
 )
-from src.got.node7.selector import select_candidates
+from src.got.node7.selector import (
+    select_candidates,
+    select_watchlist_candidates,
+)
 from src.got.schemas import (
     CapitalContext,
     DataQuality,
@@ -490,14 +493,22 @@ class PortfolioDecisionNode:
                 _orphan_warnings.append(f"⚠️ 孤儿持仓论点清理异常：{_orphan_exc}")
                 logger.warning("[Phase 2] 孤儿持仓论点清理异常（已忽略）: %s", _orphan_exc)
 
-        # Step 1: 隔离输入 + 风险约束
-        inputs = Phase2InputAdapter.from_contexts(unified_context, sector_context, _as_of)
-        risk = build_risk_plan(unified_context, portfolio, as_of=_as_of)
-
-        # Step 2: 确定性持仓处置（含四态 thesis 锚）
+        # Step 1: 隔离输入（含持仓驱动板证据）+ 风险约束
+        # thesis 先于 adapter 加载：主/辅驱动板证据需要 thesis 锚点
         theses = load_open_theses(
             {p.get("symbol") for p in merge_positions(portfolio)}
         )
+        inputs = Phase2InputAdapter.from_contexts(
+            unified_context,
+            sector_context,
+            _as_of,
+            holdings=portfolio,
+            theses=theses,
+            news_context=news_context,
+        )
+        risk = build_risk_plan(unified_context, portfolio, as_of=_as_of)
+
+        # Step 2: 确定性持仓处置（含四态 thesis 锚）
         try:
             sector_weak_days = build_sector_weak_days(capital_context)
         except Exception as _weak_exc:  # noqa: BLE001 — 新供数失败不阻断
@@ -513,6 +524,10 @@ class PortfolioDecisionNode:
             )
             catalyst_stale = {}
 
+        review_extra: Dict[str, Any] = {}
+        _board_cards = getattr(inputs, "holding_board_cards", None)
+        if _board_cards:
+            review_extra["holding_board_cards"] = _board_cards
         decisions = review_holdings(
             portfolio,
             inputs.watch_alerts,
@@ -522,6 +537,7 @@ class PortfolioDecisionNode:
             as_of=_as_of,
             sector_weak_days=sector_weak_days,
             catalyst_stale=catalyst_stale,
+            **review_extra,
         )
         try:
             _trimmed = apply_overweight_trim(decisions, risk)
@@ -541,6 +557,27 @@ class PortfolioDecisionNode:
         candidates = select_candidates(
             inputs, held, buy_budget, cooldown_symbols=cooldown_symbols
         )
+        frozen_candidates = (
+            select_watchlist_candidates(
+                inputs,
+                held,
+                max_new_positions=3,
+                cooldown_symbols=cooldown_symbols,
+            )
+            if buy_budget <= 0
+            else []
+        )
+        frozen_watchlist = [
+            {
+                "symbol": candidate.symbol,
+                "name": candidate.name,
+                "board_code": candidate.board_code,
+                "board_name": candidate.board_name,
+                "avg_amt_20d": candidate.avg_amt_20d,
+                "rank_in_board": candidate.rank_in_board,
+            }
+            for candidate in frozen_candidates
+        ]
 
         # Step 4: 等权配仓
         board_meta = {b.board_code: b for b in inputs.actionable_boards}
@@ -554,6 +591,7 @@ class PortfolioDecisionNode:
             _as_of,
             board_meta,
             bar_complete=bar_complete,
+            frozen_watchlist_count=len(frozen_candidates),
         )
 
         # Step 5: thesis 四态落库 + 当日买入锚
@@ -587,6 +625,8 @@ class PortfolioDecisionNode:
                     "entry_price": _price_range[0],
                     "composite_at_entry": 50.0,
                     "catalyst_event_id": None,
+                    "primary_board_code": _cand.board_code,
+                    "secondary_driver_codes": [],
                 }
             )
 
@@ -596,7 +636,10 @@ class PortfolioDecisionNode:
         # Step 6: LLM 持仓复核影子（只记录，不改变决策；任何失败均不阻断）
         try:
             shadow = await asyncio.to_thread(
-                review_holdings_llm_shadow, decisions, risk.regime
+                review_holdings_llm_shadow,
+                decisions,
+                risk.regime,
+                holding_board_cards=getattr(inputs, "holding_board_cards", None),
             )
         except Exception as _llm_exc:  # noqa: BLE001 — 影子路径绝不阻断
             logger.warning("[Phase 2] LLM 持仓复核影子失败（已忽略）: %s", _llm_exc)
@@ -631,6 +674,7 @@ class PortfolioDecisionNode:
             },
             data_quality=DataQuality(),
             holdings_llm_review_shadow=shadow,
+            frozen_buy_watchlist=frozen_watchlist,
         )
 
         # ── C2b assemble 接线：allocation → trade_plans（行为逐字节不变）──

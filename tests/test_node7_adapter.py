@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import date, datetime
 from types import SimpleNamespace
 
@@ -373,3 +374,176 @@ def test_empty_contexts_fail_open():
     assert inputs.board_members == {}
     assert inputs.supply_stocks == {}
     assert inputs.watch_alerts == {}
+    assert inputs.holding_board_cards == {}
+    assert inputs.blocked_symbols == ()
+
+
+# ---------------------------------------------------------------------------
+# 7. 持仓驱动板卡片 / blocked_symbols
+# ---------------------------------------------------------------------------
+
+
+def test_holding_board_cards_from_all_sources_and_pit_inverse(monkeypatch):
+    _patch_metadata(
+        monkeypatch,
+        {
+            "880001": {"codes": ["600001"]},
+            "880009": {"codes": ["600002"]},
+        },
+    )
+    unified = SimpleNamespace(
+        confirmed_sectors=[
+            {
+                "sector_code": "880001",
+                "sector_name": "半导体",
+                "phase": "expansion",
+                "classification": "actionable",
+                "composite_score": 82.0,
+                "lane_hint": "mainline",
+                "capital_phase": "fading",
+                "capital_game_card": "资金卡-半导体",
+                "tech_supply_card": "供给卡-半导体",
+                "crowding_tag": "高位拥挤",
+                "verify_label": "logic_divergence_downgrade",
+            },
+            {
+                "sector_code": "880009",
+                "sector_name": "PIT板",
+                "classification": "watch",
+                "composite_score": 50.0,
+            },
+        ],
+        holdings_intel=[
+            {
+                "sector_code": "880002",
+                "sector_name": "白酒",
+                "classification": "watch",
+                "lane_hint": "ambush",
+                "capital_phase": "confirming",
+                "capital_semantic_card": "语义卡-白酒",
+            }
+        ],
+        node6_v5_meta={
+            "excluded": {"880003": "negative_catalyst: 监管处罚"},
+            "soft_downgrade": ["880002"],
+        },
+    )
+    sector_context = SimpleNamespace(
+        defensive_supply={
+            "sectors": {
+                "880004": {
+                    "code": "880004",
+                    "name": "银行",
+                    "tier": "active_core",
+                    "ma60_position": "above",
+                    "ma60_bias_pct": 2.5,
+                    "distribution_risk": 0.4,
+                    "semantic_card": "供给语义卡-银行",
+                    "soft_downgrade": True,
+                    "crowded_divergence": True,
+                    "turnover_share_pct60": 0.12,
+                }
+            },
+            "stocks": {},
+        },
+        features=[
+            {
+                "code": "880001",
+                "name": "半导体",
+                "lane_hint": "mainline",
+                "strength_score": 71.0,
+                "lifecycle": {"phase": "expansion"},
+            }
+        ],
+    )
+    holdings = {
+        "accounts": [
+            {
+                "positions": [
+                    {"symbol": "600001", "quantity": 100, "board_codes": ["880004"]},
+                    {"symbol": "600002", "quantity": 100},
+                    {"symbol": "600003", "quantity": 100},
+                ]
+            }
+        ]
+    }
+    theses = {
+        "600001": {"primary_board_code": "880001"},
+        "600003": {
+            "sector_name": "白酒",
+            "primary_board_code": "880003",
+            "secondary_driver_codes": '["880002"]',
+        },
+    }
+
+    inputs = Phase2InputAdapter.from_contexts(
+        unified,
+        sector_context,
+        "2026-12-09",
+        holdings=holdings,
+        theses=theses,
+    )
+    cards = inputs.holding_board_cards
+
+    # 600001：持仓 boards + thesis 主驱动板；confirmed/features/supply 合并
+    semi = cards["600001"]["880001"]
+    assert semi["board_name"] == "半导体"
+    assert semi["phase"] == "expansion"
+    assert semi["classification"] == "actionable"
+    assert semi["composite_score"] == 82.0
+    assert semi["lane_hint"] == "mainline"
+    assert semi["capital_phase"] == "fading"
+    assert semi["capital_card"] == "资金卡-半导体"
+    assert semi["tech_supply_card"] == "供给卡-半导体"
+    assert semi["crowding_tag"] == "高位拥挤"
+    assert semi["soft_downgrade"] is False
+    assert semi["sector_negative"] is False
+
+    bank = cards["600001"]["880004"]
+    assert bank["board_name"] == "银行"
+    assert bank["tier"] == "active_core"
+    assert bank["ma60_position"] == "above"
+    assert bank["ma60_bias_pct"] == 2.5
+    assert bank["distribution_risk"] == 0.4
+    assert bank["crowded_divergence"] is True
+    assert bank["soft_downgrade"] is True
+    assert bank["semantic_card"] == "供给语义卡-银行"
+
+    # 600002：无持仓 board_codes，经 PIT 成分反查得到 880009
+    assert set(cards["600002"]) == {"880009"}
+    assert cards["600002"]["880009"]["board_name"] == "PIT板"
+
+    # 600003：无持仓/PIT 板块时回退 thesis 主/辅板与 names 匹配
+    assert {"880003", "880002"} <= set(cards["600003"])
+    excluded = cards["600003"]["880003"]
+    assert excluded["sector_negative"] is True
+    assert "negative_catalyst" in excluded["excluded_reason"]
+    holding = cards["600003"]["880002"]
+    assert holding["board_name"] == "白酒"
+    assert holding["lane_hint"] == "ambush"
+    assert holding["capital_card"] == "语义卡-白酒"
+    assert holding["soft_downgrade"] is True
+    assert holding["sector_negative"] is False
+
+    # 卡片必须可 JSON 序列化
+    json.dumps(cards, ensure_ascii=False)
+
+
+def test_blocked_symbols_from_news_context_are_normalized_and_deduped():
+    news = SimpleNamespace(blocked_symbols=["600001.SH", "600001", "1", "", None])
+    inputs = Phase2InputAdapter.from_contexts(None, None, news_context=news)
+    assert inputs.blocked_symbols == ("600001", "000001")
+
+    as_dict = Phase2InputAdapter.from_contexts(
+        None, None, news_context={"blocked_symbols": ["000002", "000002.SZ"]}
+    )
+    assert as_dict.blocked_symbols == ("000002",)
+
+    assert Phase2InputAdapter.from_contexts(None, None).blocked_symbols == ()
+
+
+def test_holding_board_cards_empty_without_holdings():
+    unified = SimpleNamespace(
+        confirmed_sectors=[{"sector_code": "880001", "sector_name": "半导体"}]
+    )
+    assert Phase2InputAdapter.from_contexts(unified, None).holding_board_cards == {}

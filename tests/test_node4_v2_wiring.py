@@ -14,12 +14,18 @@ from unittest.mock import Mock, patch
 
 from src.got.catalyst_config import GOT_NODE4_PULL_LOOKBACK_DAYS
 from src.got.node4.pull import (
+    _evidence_row,
     detect_capital_anomaly_boards,
     pull_for_boards,
     pull_for_capital_anomalies,
 )
 from src.got.node6.policy import Node6V5Policy
-from src.got.node6.v5_defensive import _negative_reasons, _positive_wake
+from src.got.node6.v5_defensive import (
+    _build_watch_alerts,
+    _negative_reasons,
+    _positive_wake,
+    _soft_negative_alerts,
+)
 from src.got.nodes.sentiment_analysis import SentimentAnalysisNode
 from src.got.orchestrator import GOTOrchestrator
 
@@ -151,6 +157,7 @@ class TestPullEvidence:
             "status": "ok",
             "ledger_empty": False,
             "deduped": 0,
+            "macro_digest_filtered": 0,
         }
         pull.assert_called_once_with(
             ["881002"], D0, lookback_days=GOT_NODE4_PULL_LOOKBACK_DAYS,
@@ -187,6 +194,7 @@ class TestPullEvidence:
             "status": "empty",
             "ledger_empty": False,
             "deduped": 0,
+            "macro_digest_filtered": 0,
         }
         assert news.board_ledger_evidence == {}
         assert news.node4_v2_meta["pull"]["status"] == "empty"
@@ -206,6 +214,7 @@ class TestPullEvidence:
             "status": "empty",
             "ledger_empty": True,
             "deduped": 0,
+            "macro_digest_filtered": 0,
         }
         assert news.board_ledger_evidence == {}
 
@@ -244,6 +253,7 @@ class TestPullEvidence:
             "status": "failed",
             "ledger_empty": False,
             "deduped": 0,
+            "macro_digest_filtered": 0,
         }
         assert news.node4_v2_meta["pull"]["status"] == "failed"
         assert news.board_news_evidence == {}
@@ -277,6 +287,61 @@ class TestPullEvidence:
         assert rows[1]["source"] == "ledger_pull"
 
 
+class TestPullMacroDigestFilter:
+    def test_evidence_row_marks_macro_digest_title_and_tag(self):
+        assert _evidence_row({"title": "午评：半导体异动"})["macro_digest"] is True
+        assert _evidence_row(
+            {"title": "普通标题", "content_tag": "macro_digest"}
+        )["macro_digest"] is True
+        assert _evidence_row({"title": "半导体订单爆发"})["macro_digest"] is False
+
+    def test_pull_filters_macro_digest_rows_and_counts_them(self):
+        news = _news_ctx()
+        ctx = _capital_ctx(
+            board_capital_state={"881001": _state("881001", "probing")}
+        )
+        ledger_payload = {
+            "881001": {
+                "items": [
+                    {
+                        "item_id": "noise-title",
+                        "title": "投资避雷针：半导体资金动向",
+                        "confidence": 0.9,
+                    },
+                    {
+                        "item_id": "noise-tag",
+                        "title": "普通标题",
+                        "content_tag": "macro_digest",
+                        "confidence": 0.9,
+                    },
+                    {
+                        "item_id": "normal",
+                        "title": "半导体订单爆发",
+                        "confidence": 0.7,
+                    },
+                ]
+            }
+        }
+        with patch(
+            "src.got.node4.ledger.pull_ledger_for_boards",
+            return_value=ledger_payload,
+        ):
+            summary = pull_for_capital_anomalies(news, ctx, D0)
+
+        assert summary == {
+            "boards": 1,
+            "evidence_rows": 1,
+            "status": "ok",
+            "ledger_empty": False,
+            "deduped": 0,
+            "macro_digest_filtered": 2,
+        }
+        rows = news.board_ledger_evidence["881001"]
+        assert [row["evidence_id"] for row in rows] == ["ledger:normal"]
+        assert rows[0]["macro_digest"] is False
+        assert news.node4_v2_meta["pull"] == summary
+
+
 class TestPullForBoards:
     def test_merges_and_caps_at_config_limit(self):
         news = _news_ctx(
@@ -303,6 +368,7 @@ class TestPullForBoards:
             "status": "ok",
             "ledger_empty": False,
             "deduped": 0,
+            "macro_digest_filtered": 0,
         }
         pull.assert_called_once_with(
             ["881001", "881002"], D0, lookback_days=GOT_NODE4_PULL_LOOKBACK_DAYS,
@@ -362,6 +428,7 @@ class TestPullForBoards:
             "status": "empty",
             "ledger_empty": True,
             "deduped": 0,
+            "macro_digest_filtered": 0,
         }
         assert news.board_ledger_evidence == {"999999": [{"title": "旧证据"}]}
         assert news.node4_v2_meta["pull_pool"]["status"] == "empty"
@@ -440,6 +507,7 @@ class TestPullPricedIn:
             "status": "ok",
             "ledger_empty": False,
             "deduped": 0,
+            "macro_digest_filtered": 0,
         }
         expected = {
             "881001": (0, "2026-12-08", 9.0, False),
@@ -726,6 +794,7 @@ class TestV5NegativeAlerts:
             negative_alerts=[
                 {
                     "alert_scope": "sector_wide",
+                    "impact_scope": "sector",
                     "board_code": "881001",
                     "board_codes": ["881001"],
                     "board_name": "板块甲",
@@ -735,6 +804,7 @@ class TestV5NegativeAlerts:
                 },
                 {
                     "alert_scope": "leader_spillover",
+                    "impact_scope": "company",
                     "board_code": "",
                     "board_codes": ["881002"],
                     "board_name": "板块乙",
@@ -748,9 +818,179 @@ class TestV5NegativeAlerts:
         reasons_1 = _negative_reasons(news, "881001", None, policy)
         reasons_2 = _negative_reasons(news, "881002", None, policy)
         assert reasons_1 == ["negative_alert:supply_shock:a1"]
-        assert reasons_2 == ["negative_alert:regulatory:a2"]
+        assert reasons_2 == []
+        assert _soft_negative_alerts(news, "881002", None, policy) == [
+            "company_spillover_caution:regulatory:a2"
+        ]
+        assert _soft_negative_alerts(news, "881001", None, policy) == []
         # 无匹配板块不产生理由
         assert _negative_reasons(news, "881099", None, policy) == []
+        assert _soft_negative_alerts(news, "881099", None, policy) == []
+
+    def test_company_leader_spillover_is_soft_not_hard(self):
+        news = _v5_news(
+            negative_alerts=[{
+                "alert_scope": "leader_spillover",
+                "board_code": "881002",
+                "board_codes": ["881002"],
+                "board_name": "板块乙",
+                "event_type": "regulatory",
+                "alert_id": "soft1",
+                "confidence": 0.90,
+            }]
+        )
+        policy = Node6V5Policy()
+        assert _negative_reasons(news, "881002", None, policy) == []
+        assert _soft_negative_alerts(news, "881002", None, policy) == [
+            "company_spillover_caution:regulatory:soft1"
+        ]
+
+    def test_sector_wide_sector_hard_excluded_but_company_not(self):
+        hard = {
+            "alert_scope": "sector_wide",
+            "impact_scope": "sector",
+            "board_code": "881001",
+            "board_codes": ["881001"],
+            "board_name": "板块甲",
+            "event_type": "supply_shock",
+            "alert_id": "hard1",
+            "confidence": 0.90,
+        }
+        company = dict(hard, impact_scope="company", alert_id="soft2")
+        news = _v5_news(negative_alerts=[hard, company])
+        policy = Node6V5Policy()
+        assert _negative_reasons(news, "881001", None, policy) == [
+            "negative_alert:supply_shock:hard1"
+        ]
+        assert _soft_negative_alerts(news, "881001", None, policy) == []
+
+    def test_holding_direct_only_matches_own_stock_and_leader_does_not_penetrate(self):
+        policy = Node6V5Policy()
+        sectors = {
+            "881001": SimpleNamespace(
+                code="881001",
+                name="板块甲",
+                tier="active_core",
+                distribution_risk=0.0,
+                soft_downgrade=False,
+                turnover_share_pct60=None,
+            )
+        }
+        holding = SimpleNamespace(
+            symbol="002009",
+            name="东信和平",
+            sector_name="",
+            board_codes=["881001"],
+        )
+
+        def _watch(news):
+            return _build_watch_alerts(
+                [holding],
+                SimpleNamespace(stocks={}),
+                sectors,
+                None,
+                news,
+                SimpleNamespace(holdings_capital_alerts=[], board_capital_state={}),
+                policy,
+            )[0]
+
+        other_stock = _watch(_v5_news(negative_alerts=[{
+            "alert_scope": "holding_direct",
+            "impact_scope": "company",
+            "board_code": "881001",
+            "board_codes": ["881001"],
+            "board_name": "板块甲",
+            "stock_code": "003008",
+            "event_type": "major_reduction",
+            "alert_id": "h1",
+            "confidence": 0.95,
+        }]))
+        assert other_stock["news_alert"] is False
+        assert not any(r.startswith("holding_negative:") for r in other_stock["reasons"])
+
+        own_stock = _watch(_v5_news(negative_alerts=[{
+            "alert_scope": "holding_direct",
+            "impact_scope": "company",
+            "board_code": "881001",
+            "board_codes": ["881001"],
+            "board_name": "板块甲",
+            "stock_code": "002009",
+            "event_type": "major_reduction",
+            "alert_id": "h2",
+            "confidence": 0.95,
+        }]))
+        assert own_stock["news_alert"] is True
+        assert any(r.startswith("holding_negative:") for r in own_stock["reasons"])
+
+        spillover = _watch(_v5_news(negative_alerts=[{
+            "alert_scope": "leader_spillover",
+            "impact_scope": "company",
+            "board_code": "881001",
+            "board_codes": ["881001"],
+            "board_name": "板块甲",
+            "stock_code": "003008",
+            "event_type": "major_reduction",
+            "alert_id": "s1",
+            "confidence": 0.95,
+        }]))
+        assert spillover["news_alert"] is False
+        assert "sector_negative_catalyst" not in spillover["reasons"]
+        assert not any("company_spillover" in r for r in spillover["reasons"])
+
+    def test_simulated_003008_cluster_alert_does_not_spread_to_7_boards_or_002009(self):
+        boards = [f"88100{i}" for i in range(1, 8)]
+        alert = {
+            "alert_scope": "leader_spillover",
+            "impact_scope": "company",
+            "board_code": boards[0],
+            "board_codes": [boards[0]],
+            "board_name": "板块1",
+            "stock_code": "003008",
+            "event_type": "major_reduction",
+            "alert_id": "c1",
+            "confidence": 0.95,
+        }
+        news = _v5_news(negative_alerts=[alert])
+        policy = Node6V5Policy()
+        for code in boards:
+            assert _negative_reasons(news, code, None, policy) == []
+        assert _soft_negative_alerts(news, boards[0], None, policy) == [
+            "company_spillover_caution:major_reduction:c1"
+        ]
+        for code in boards[1:]:
+            assert _soft_negative_alerts(news, code, None, policy) == []
+
+        sectors = {
+            code: SimpleNamespace(
+                code=code,
+                name=f"板块{i}",
+                tier="active_core",
+                distribution_risk=0.0,
+                soft_downgrade=False,
+                turnover_share_pct60=None,
+            )
+            for i, code in enumerate(boards, start=1)
+        }
+        watch = _build_watch_alerts(
+            [SimpleNamespace(
+                symbol="002009",
+                name="东信和平",
+                sector_name="",
+                board_codes=boards[1:],
+            )],
+            SimpleNamespace(stocks={}),
+            sectors,
+            None,
+            news,
+            SimpleNamespace(holdings_capital_alerts=[], board_capital_state={}),
+            policy,
+        )[0]
+        assert watch["news_alert"] is False
+        assert "sector_negative_catalyst" not in watch["reasons"]
+        assert not any(
+            r.startswith("holding_negative") or "company_spillover" in r
+            for r in watch["reasons"]
+        )
 
     def test_holding_direct_and_suppressed_ignored(self):
         news = _v5_news(

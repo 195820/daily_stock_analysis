@@ -242,6 +242,9 @@ def test_shell_run_produces_decision_and_pending_trade_plans(
     ) <= 130_000.0
     assert "卖出 1 笔、买入 3 笔" in decision.summary
 
+    # ── 预算>0 时只读观察池保持空 ──
+    assert decision.frozen_buy_watchlist == []
+
     # ── v2.0 已退役字段保持空 ──
     assert decision.rotation_signals == []
     assert decision.crowding_warnings == []
@@ -276,6 +279,65 @@ def test_shell_run_produces_decision_and_pending_trade_plans(
     archived = archive_dir / AS_OF.strftime("%Y%m%d") / "portfolio_decision.json"
     assert archived.is_file()
     assert "portfolio_decision.json" in {p.name for p in archived.parent.iterdir()}
+
+
+def test_shell_zero_buy_budget_emits_readonly_frozen_watchlist(
+    isolated_db, tmp_path, monkeypatch
+) -> None:
+    """满仓/预算为 0：只读观察池仅展示，不进入 allocation/trade_plans。"""
+    _patch_runtime(monkeypatch, tmp_path)
+    full_snapshot = copy.deepcopy(SNAPSHOT)
+    full_snapshot["total_market_value"] = 180_000.0
+    full_snapshot["total_cash"] = 20_000.0
+    monkeypatch.setattr(
+        PortfolioDecisionNode,
+        "_get_portfolio_snapshot",
+        lambda self: copy.deepcopy(full_snapshot),
+    )
+
+    node = PortfolioDecisionNode()
+    decision = asyncio.run(
+        node.run(
+            _unified(),
+            None,
+            _sector_context(),
+            None,
+            None,
+            None,
+            as_of=AS_OF,
+        )
+    )
+
+    frozen = decision.frozen_buy_watchlist
+    assert frozen
+    assert {row["symbol"] for row in frozen} == {"600010", "600011", "600020"}
+    assert set(frozen[0]) == {
+        "symbol",
+        "name",
+        "board_code",
+        "board_name",
+        "avg_amt_20d",
+        "rank_in_board",
+    }
+    frozen_symbols = {row["symbol"] for row in frozen}
+
+    assert all(item.action != "buy" for item in decision.allocation)
+    assert frozen_symbols.isdisjoint({item.symbol for item in decision.allocation})
+    assert "无可买候选" not in decision.reasoning
+    assert "只读观察池 3 只" in decision.reasoning
+
+    session = isolated_db.get_session()
+    try:
+        plans = [
+            plan.symbol
+            for plan in session.query(TradePlanRecord)
+            .filter(TradePlanRecord.plan_date == AS_OF)
+            .all()
+        ]
+    finally:
+        session.close()
+    assert "600020" not in plans
+    assert frozen_symbols.isdisjoint(set(plans))
 
 
 def test_shell_skips_boards_without_pit_members(isolated_db, tmp_path, monkeypatch) -> None:

@@ -76,13 +76,24 @@ def _board_picks(
     held_symbols: set[str],
     supply_stocks: Mapping[str, Mapping[str, Any]],
     cooldown_symbols: Optional[set[str]] = None,
+    blocked_symbols: Optional[set[str]] = None,
 ) -> list[tuple[str, str, float]]:
-    """返回该板块健康可交易成员，按 (-avg_amt_20d, code) 排序并截断 2 只。"""
+    """返回该板块健康可交易成员，按 (-avg_amt_20d, code) 排序并截断 2 只。
+
+    冷却/黑名单标的按归一化符号排除，且不占用 2 只名额。
+    """
     cooldown = cooldown_symbols or set()
+    blocked = blocked_symbols or set()
     picks: list[tuple[str, str, float]] = []
     for raw_code in members:
         code = str(raw_code).strip()
-        if not code or code in held_symbols or code.upper() in cooldown:
+        normalized = code.upper()
+        if (
+            not code
+            or code in held_symbols
+            or normalized in cooldown
+            or normalized in blocked
+        ):
             continue
         row = supply_stocks.get(code)
         if not isinstance(row, Mapping):
@@ -94,31 +105,35 @@ def _board_picks(
     return picks[:2]
 
 
-def select_candidates(
+def _select_board_candidates(
     inputs: Phase2Inputs,
     held_symbols: set[str],
-    buy_budget: float,
-    max_new_positions: int = 3,
+    max_new_positions: int,
     *,
     cooldown_symbols: Optional[Iterable[str]] = None,
+    blocked_symbols: Optional[Iterable[str]] = None,
 ) -> list[Candidate]:
-    """从可行板块中粗选新开仓候选；结果确定且不做任何 IO。
-
-    ``cooldown_symbols`` 中的标的按归一化符号排除，且不占用 cap 名额。
-    """
-    if buy_budget <= 0 or not inputs.actionable_boards:
+    """共享粗选核心：排序/主次轮交错/cap 截断；纯函数无 IO。"""
+    if not inputs.actionable_boards:
         return []
     cap = max(0, int(max_new_positions))
     if cap == 0:
         return []
 
     cooldown = _normalize_cooldown_symbols(cooldown_symbols)
+    blocked = _normalize_cooldown_symbols(blocked_symbols)
     board_picks: list[tuple[Any, list[tuple[str, str, float]]]] = []
     for board in inputs.actionable_boards:
         members = inputs.board_members.get(board.board_code, ())
         if not members:
             continue
-        picks = _board_picks(members, held_symbols, inputs.supply_stocks, cooldown)
+        picks = _board_picks(
+            members,
+            held_symbols,
+            inputs.supply_stocks,
+            cooldown,
+            blocked,
+        )
         if picks:
             board_picks.append((board, picks))
 
@@ -144,4 +159,49 @@ def select_candidates(
     return selected
 
 
-__all__ = ["Candidate", "select_candidates"]
+def select_candidates(
+    inputs: Phase2Inputs,
+    held_symbols: set[str],
+    buy_budget: float,
+    max_new_positions: int = 3,
+    *,
+    cooldown_symbols: Optional[Iterable[str]] = None,
+) -> list[Candidate]:
+    """从可行板块中粗选新开仓候选；结果确定且不做任何 IO。
+
+    ``cooldown_symbols`` / ``inputs.blocked_symbols`` 中的标的按归一化符号排除，
+    且不占用 cap 名额。买入预算 <= 0 时返回空。
+    """
+    if buy_budget <= 0:
+        return []
+    return _select_board_candidates(
+        inputs,
+        held_symbols,
+        max_new_positions,
+        cooldown_symbols=cooldown_symbols,
+        blocked_symbols=inputs.blocked_symbols,
+    )
+
+
+def select_watchlist_candidates(
+    inputs: Phase2Inputs,
+    held_symbols: set[str],
+    max_new_positions: int = 3,
+    *,
+    cooldown_symbols: Optional[Iterable[str]] = None,
+) -> list[Candidate]:
+    """只读观察池粗选：忽略买入预算，仅用于满仓/预算为 0 时的展示。
+
+    与 ``select_candidates`` 共享排序/过滤/cap 逻辑（含持仓、黑名单、冷却、
+    健康可交易过滤），结果不得进入 allocation/trade_plans；纯函数无 IO。
+    """
+    return _select_board_candidates(
+        inputs,
+        held_symbols,
+        max_new_positions,
+        cooldown_symbols=cooldown_symbols,
+        blocked_symbols=inputs.blocked_symbols,
+    )
+
+
+__all__ = ["Candidate", "select_candidates", "select_watchlist_candidates"]

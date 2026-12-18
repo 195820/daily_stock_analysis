@@ -507,8 +507,8 @@ class CapitalAnalysisNode:
 
         `GOT_NODE3_GAME_ENGINE=0` 直接跳过；任何异常只记 warning 并保留旧评分。
         产出：`board_capital_state` / `migration_summary` / `holdings_capital_alerts`
-        / `data_quality_metrics`，并把持仓告警挂到
-        `evidence.holdings_flow_index['alerts']`。
+        / `data_quality_metrics`。持仓告警只落顶层 `holdings_capital_alerts`，
+        不混入 `evidence.holdings_flow_index`。
         """
         sector_flow = result.evidence.sector_flow or {}
         gates = sector_flow.get("gates") or {}
@@ -626,12 +626,6 @@ class CapitalAnalysisNode:
             result.holdings_capital_alerts = [
                 dict(row) for row in (alerts or []) if isinstance(row, dict)
             ]
-
-            # 持仓旁路：把告警挂进现有 holdings_flow_index（无持仓索引则按需新建）
-            if result.holdings_capital_alerts or result.evidence.holdings_flow_index is not None:
-                index = dict(result.evidence.holdings_flow_index or {})
-                index["alerts"] = result.holdings_capital_alerts
-                result.evidence.holdings_flow_index = index
 
             universe_size = len(universe)
             # Layer 1 “可用”只认供数证据（成交份额或成分股成员）；仅 Node 2 今日涨跌幅
