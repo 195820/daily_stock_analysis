@@ -3,7 +3,7 @@
 
 把每条原始新闻/抽取事件按 314 板块白名单接地后落 ``node4_board_ledger``：
 
-- **100% 挂载**：未命中任何板块的条目落一行 ``board_code=""``
+- **100% 挂载**：无显式板块字段的条目落一行 ``board_code=""``
   （``board_name="unmapped"``），保证「当日新闻总量」与台账行数可对账；
 - **一拍多板**：同一事件最多扇出 ``MAX_BOARDS_PER_ITEM``（4）个板块行；
 - **跨日发酵**：``(item_id, board_code, event_kind)`` 唯一键 UPSERT，
@@ -11,7 +11,7 @@
 - **窗口修剪**：``last_seen_date < as_of - GOT_NODE4_LEDGER_DAYS`` 的行在写入时删除；
 - **全路径 fail-open**：任何 DB 异常 warning 后返回零/空结果，绝不阻断 GOT。
 
-本模块零 LLM、零网络：只有确定性文本接地与 SQLite 读写。
+本模块零 LLM、零网络：只做显式 board 字段接地（``vocab.resolve``）与 SQLite 读写。
 """
 
 from __future__ import annotations
@@ -30,7 +30,6 @@ from src.got.node4.lexicon import (
     BUCKET_KEYS,
     classify_event_bucket,
     detect_direction,
-    extract_board_mentions,
     is_macro_digest_title,
 )
 from src.got.news_retrieval import normalize_title
@@ -293,6 +292,9 @@ def _explicit_boards(item: Mapping[str, Any], vocab: Any) -> list[tuple[str, str
         raw = item.get(key)
         if isinstance(raw, (list, tuple, set)):
             refs.extend(value for value in raw if value)
+        elif isinstance(raw, Mapping):
+            # board_names 可能为 {board_code: board_name}；按 code 解析（名称亦可 resolve）。
+            refs.extend(raw.keys())
 
     out: list[tuple[str, str]] = []
     for ref in refs:
@@ -303,35 +305,6 @@ def _explicit_boards(item: Mapping[str, Any], vocab: Any) -> list[tuple[str, str
             continue
         name = _board_name(vocab, code) or _as_str(ref, 64)
         out.append((code, name or code))
-        if len(out) >= MAX_BOARDS_PER_ITEM:
-            break
-    return out
-
-
-def _extract_mentions(text: str, vocab: Any) -> list[tuple[str, str]]:
-    """文本接地：返回 [(board_code, matched_term)]，只保留白名单 code。"""
-    try:
-        raw = extract_board_mentions(text, vocab, max_boards=MAX_BOARDS_PER_ITEM)
-    except Exception as exc:  # noqa: BLE001 - fail-open
-        logger.warning("[Node4/ledger] 板块提及提取失败（按未挂载处理）: %s", exc)
-        return []
-    by_code = getattr(vocab, "by_code", {}) or {}
-    out: list[tuple[str, str]] = []
-    for pair in raw or []:
-        if isinstance(pair, (list, tuple)) and pair:
-            code = _as_str(pair[0], 16)
-            term = _as_str(pair[1], 64) if len(pair) > 1 else ""
-        elif isinstance(pair, str):
-            code, term = _as_str(pair, 16), ""
-        else:
-            continue
-        if not code:
-            continue
-        if by_code and code not in by_code:
-            continue
-        if any(code == existing for existing, _ in out):
-            continue
-        out.append((code, term or _board_name(vocab, code) or code))
         if len(out) >= MAX_BOARDS_PER_ITEM:
             break
     return out
@@ -479,8 +452,10 @@ def build_ledger_rows(
 ) -> list[dict[str, Any]]:
     """把条目接地为台账行（纯函数，无 IO）。
 
-    每条 item 产出 1~4 行（``MAX_BOARDS_PER_ITEM``）；无板块命中时产 1 行
-    ``board_code=""`` / ``board_name="unmapped"``。同一 item 的重复板块只留首行。
+    只按显式 ``board_code/board_codes/board_name/board_names`` 字段接地
+    （调用 ``vocab.resolve``），不做任何文本规则映射；每条 item 产出 1~4 行
+    （``MAX_BOARDS_PER_ITEM``），无显式板块时产 1 行 ``board_code=""`` /
+    ``board_name="unmapped"``。同一 item 的重复板块只留首行。
     """
     day = _coerce_date(as_of)
     kind = _canonical_kind(event_kind)
@@ -519,7 +494,8 @@ def build_ledger_rows(
         direction = _direction(item, text)
         confidence = _confidence(item, kind)
 
-        mentions = _explicit_boards(item, vocab) or _extract_mentions(text, vocab)
+        # 仅按显式 board 字段挂载；无显式 board 时落 unmapped 行（规则词表映射已废除）。
+        mentions = _explicit_boards(item, vocab)
         if not mentions:
             mentions = [(UNMAPPED_BOARD_CODE, UNMAPPED_BOARD_NAME)]
 

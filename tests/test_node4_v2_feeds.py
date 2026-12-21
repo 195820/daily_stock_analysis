@@ -32,6 +32,7 @@ from src.got.node4.commodity import (
     compute_weekly_change,
     compute_window_change,
     parse_futures_payload,
+    to_commodity_signals,
 )
 from src.got.node4.lexicon import COMMODITY_BOARD_KEYWORDS
 
@@ -417,6 +418,9 @@ def test_build_commodity_events_threshold_and_mapping(tmp_path, monkeypatch, com
     assert len(events) == 1
     event = events[0]
     assert event["board_code"] == "880777"
+    assert event["board_codes"] == ["880777"]
+    assert event["root_code"] == "C"
+    assert event["impact_level"] == 2
     assert event["event_bucket"] == "supply_shock"
     assert event["direction"] == "positive"
     assert event["confidence"] == 0.7
@@ -425,6 +429,19 @@ def test_build_commodity_events_threshold_and_mapping(tmp_path, monkeypatch, com
     assert event["evidence_ids"] == ["commodity:C0:2026-12-08"]
     assert event["propagation_path"].endswith("行业")
     assert event["source_channel"] == "commodity_rule"
+    signals = to_commodity_signals(events)
+    assert len(signals) == 1
+    assert set(signals[0]) == {
+        "root_code", "board_codes", "impact_level", "direction", "confidence",
+        "window_days", "change_pct", "window_changes", "continuous_days",
+        "coverage", "as_of", "board_code", "board_name", "event_type",
+    }
+    assert signals[0]["root_code"] == "C"
+    assert signals[0]["board_codes"] == ["880777"]
+    assert signals[0]["impact_level"] == 2
+    assert signals[0]["as_of"] == "2026-12-08"
+    assert signals[0]["window_changes"] == event["window_changes"]
+    assert to_commodity_signals([]) == []
     # 历史已落盘（含未触发品种）
     history = json.loads(path.read_text(encoding="utf-8"))
     assert history["2026-12-08"] == {"C0": 5.0, "C1": 1.0}

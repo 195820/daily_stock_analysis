@@ -54,6 +54,41 @@ def _sector_names(sector_ctx) -> list[str]:
     return names
 
 
+def _run_node4_priced_in_pull(
+    news_ctx,
+    capital_ctx,
+    target_date: date,
+    max_boards: int,
+) -> dict:
+    """Phase 1 供数前置层：资金异动板块台账回拉 + PIT-safe 已计价预计算。
+
+    首次构建单轮共享的 ``CatalystRealizationTracker``（复用包 2.1 的 000300.SH
+    基准内存缓存），把 ``compute_sector_interval_return`` 作为 ``return_provider``
+    注入 ``pull_for_capital_anomalies``，使 ``board_ledger_evidence`` 行在 Node 6
+    前完成区间超额与 ``priced_in`` 预计算。追踪器初始化/计算异常 fail-open：
+    只记录 warning，不阻断 GOT，缺失字段保持 None。
+    """
+    return_provider = None
+    try:
+        from src.got.catalyst_realization import CatalystRealizationTracker
+
+        tracker = CatalystRealizationTracker()
+        return_provider = tracker.compute_sector_interval_return
+    except Exception as exc:  # noqa: BLE001 — 已计价供数 fail-open
+        logger.warning(
+            "[GOT] Node4 已计价追踪器初始化失败（priced_in 字段置空）: %s", exc,
+        )
+    from src.got.node4.pull import pull_for_capital_anomalies
+
+    return pull_for_capital_anomalies(
+        news_ctx,
+        capital_ctx,
+        target_date,
+        max_boards=max_boards,
+        return_provider=return_provider,
+    )
+
+
 class GOTOrchestrator:
     """GOT Phase 1 编排器"""
 
@@ -171,22 +206,22 @@ class GOTOrchestrator:
         market_ctx, sector_ctx, capital_ctx = tech_result
         news_ctx, sentiment_ctx = data_result
 
-        # Step 2.15（Node 4 v2.0）：资金异动板块 → 台账历史证据回拉（Node 2/3 后、
-        # Node 6 前）。只写 NewsContext.board_ledger_evidence 供数旁路，fail-open。
+        # Step 2.15（Node 4 v2.0，施工包 4.4）：Phase 1 供数前置层 —— 资金异动板块
+        # → 台账历史证据回拉，并注入共享 CatalystRealizationTracker 预计算
+        # PIT-safe 区间超额/priced_in（Node 2/3 后、Node 6 前）。只写
+        # NewsContext.board_ledger_evidence 供数旁路，fail-open。
         from src.got.catalyst_config import (
             GOT_NODE4_PULL_MAX_BOARDS,
             GOT_NODE4_V2_ENABLED,
         )
         if GOT_NODE4_V2_ENABLED and not self.use_mock:
             try:
-                from src.got.node4.pull import pull_for_capital_anomalies
-
                 pull_summary = await asyncio.to_thread(
-                    pull_for_capital_anomalies,
+                    _run_node4_priced_in_pull,
                     news_ctx,
                     capital_ctx,
                     target_date,
-                    max_boards=GOT_NODE4_PULL_MAX_BOARDS,
+                    GOT_NODE4_PULL_MAX_BOARDS,
                 )
                 logger.info(
                     "[GOT] Node4 Pull: boards=%s evidence=%s status=%s",

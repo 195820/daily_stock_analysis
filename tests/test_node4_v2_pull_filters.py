@@ -1,16 +1,19 @@
 # -*- coding: utf-8 -*-
-"""施工包 2.3：Pull 双 cluster_id 折叠 / 公告否定豁免读端过滤。
+"""施工包 2.3 / 4.4：Pull 双 cluster_id 折叠 / 公告否定豁免读端过滤 / 已计价契约。
 
 覆盖：
 - 同标题 ``news:llm_extracted:*`` 与 ``evt:ev:*`` 双 cluster_id 折叠为一行；
 - 折叠保留字段更完整的一行，完整性并列时优先 ``evt:ev:*``；
 - 不跨方向误合并；
 - Pull 读端防御过滤标题已否定豁免的公告负面旧误标行；
-- ``announcements.is_negative_announcement_title`` 复用否定豁免语义。
+- ``announcements.is_negative_announcement_title`` 复用否定豁免语义；
+- 施工包 4.4：Pull 不做任何行情拉取，仅显式注入 ``return_provider`` 时
+  才填充区间收益与 ``priced_in``（``trading_days >= 3 and excess >= 8.0``）。
 """
 
 from __future__ import annotations
 
+import logging
 from datetime import date
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -179,3 +182,117 @@ def test_pull_filters_negated_announcement_rows_but_keeps_followup_plan():
 def test_is_negative_announcement_title_reuses_negation_semantics(title, expected):
     assert "is_negative_announcement_title" in announcements.__all__
     assert announcements.is_negative_announcement_title(title) is expected
+
+
+def test_pull_without_provider_keeps_pricing_fields_none_and_skips_tracker():
+    """无 provider 时不主动拉取行情/不构造追踪器，仅保留首见日期与交易日年龄。"""
+    news = _news_ctx()
+    payload = {
+        "880387": {
+            "items": [
+                {
+                    "item_id": "evt:ev:aged",
+                    "title": "无 provider 的台账行",
+                    "direction": "positive",
+                    "first_seen": "2026-12-03",
+                },
+            ],
+        },
+    }
+    with patch(
+        "src.got.catalyst_realization.CatalystRealizationTracker",
+    ) as tracker_cls:
+        summary = _pull(news, payload)
+
+    tracker_cls.assert_not_called()
+    assert summary["evidence_rows"] == 1
+    row = news.board_ledger_evidence["880387"][0]
+    assert row["first_seen_date"] == "2026-12-03"
+    assert row["trading_days_since_first_seen"] == 3
+    assert row["sector_return_pct"] is None
+    assert row["benchmark_return_pct"] is None
+    assert row["sector_excess_return_pct"] is None
+    assert row["priced_in"] is None
+
+
+@pytest.mark.parametrize(
+    "first_seen, excess, expected_priced_in",
+    [
+        ("2026-12-03", 8.0, True),   # 3 个交易日且超额达到 8% 阈值
+        ("2026-12-03", 7.9, False),  # 年龄达标但超额不足
+        ("2026-12-08", 12.0, False), # 超额达标但年龄不足 3 个交易日
+    ],
+)
+def test_pull_with_explicit_provider_computes_priced_in_threshold(
+    first_seen, excess, expected_priced_in,
+):
+    news = _news_ctx()
+    payload = {
+        "880387": {
+            "items": [
+                {
+                    "item_id": "evt:ev:priced",
+                    "title": "显式 provider",
+                    "first_seen": first_seen,
+                },
+            ],
+        },
+    }
+    calls = []
+
+    def _provider(board_code, start_date, end_date):
+        calls.append((board_code, start_date, end_date))
+        return {
+            "sector_return_pct": 12.0,
+            "benchmark_return_pct": 4.0,
+            "excess_return_pct": excess,
+        }
+
+    with patch(
+        "src.got.node4.ledger.pull_ledger_for_boards",
+        return_value=payload,
+    ):
+        pull_for_boards(news, ["880387"], D0, return_provider=_provider)
+
+    assert calls == [("880387", date.fromisoformat(first_seen), D0)]
+    row = news.board_ledger_evidence["880387"][0]
+    assert row["sector_return_pct"] == 12.0
+    assert row["benchmark_return_pct"] == 4.0
+    assert row["sector_excess_return_pct"] == excess
+    assert row["priced_in"] is expected_priced_in
+
+
+def test_pull_provider_exception_fail_open_keeps_age_and_none_pricing(caplog):
+    news = _news_ctx()
+    payload = {
+        "880387": {
+            "items": [
+                {
+                    "item_id": "evt:ev:err",
+                    "title": "provider 异常",
+                    "first_seen": "2026-12-03",
+                },
+            ],
+        },
+    }
+
+    def _provider(board_code, start_date, end_date):
+        raise RuntimeError("provider down")
+
+    with caplog.at_level(logging.WARNING), patch(
+        "src.got.node4.ledger.pull_ledger_for_boards",
+        return_value=payload,
+    ):
+        summary = pull_for_boards(
+            news, ["880387"], D0, return_provider=_provider,
+        )
+
+    assert summary["status"] == "ok"
+    assert "区间收益获取失败" in caplog.text
+    row = news.board_ledger_evidence["880387"][0]
+    assert row["first_seen_date"] == "2026-12-03"
+    assert row["trading_days_since_first_seen"] == 3
+    assert row["sector_return_pct"] is None
+    assert row["benchmark_return_pct"] is None
+    assert row["sector_excess_return_pct"] is None
+    assert row["priced_in"] is None

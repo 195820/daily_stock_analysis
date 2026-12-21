@@ -11,7 +11,9 @@ Node 3 的板块级资金状态机（``CapitalContext.board_capital_state``）�
 
 - 只写 ``board_ledger_evidence``，**绝不**合并进 ``board_news_evidence``；
 - 证据行置信度封顶 0.6（历史台账不是当日新证据，不能压过当日抽取）；
-- 全路径 fail-open：任何异常只 warning，返回零/空摘要，不阻断 GOT。
+- 全路径 fail-open：任何异常只 warning，返回零/空摘要，不阻断 GOT；
+- 本模块零行情 IO：不导入/不调用行情拉取器，板块区间超额与 ``priced_in``
+  仅消费调用方显式注入的 ``return_provider``。
 """
 
 from __future__ import annotations
@@ -354,8 +356,9 @@ def _merge_ledger_evidence(
     宏观/大盘综述等 ``macro_digest`` 行只计不合并（归档事实不动，消费侧屏蔽）。
     Returns ``(新增行数, 去重丢弃行数, 噪声过滤行数)``。
 
-    ``return_provider(board_code, start_date, end_date)`` 可注入以替代默认兑现
-    追踪器（仅在台账行带有效首见日期时懒加载/调用），结果按板块+首见日缓存。
+    ``return_provider(board_code, start_date, end_date)`` 须由调用方显式注入
+    （本模块不主动拉取任何行情）；未注入时区间收益与 ``priced_in`` 保持 None，
+    仅保留首见日期/交易日年龄。结果按板块+首见日缓存。
     """
     existing = getattr(news_ctx, "board_ledger_evidence", None)
     merged: dict[str, list[Any]] = (
@@ -365,27 +368,10 @@ def _merge_ledger_evidence(
     )
     as_of_day = _parse_date_value(as_of)
     provider = return_provider
-    provider_resolved = provider is not None
     return_cache: dict[tuple[str, str], Optional[dict]] = {}
 
     def _lookup_returns(board_code: str, first_seen_day: date) -> Optional[dict]:
-        nonlocal provider, provider_resolved
-        if as_of_day is None:
-            return None
-        if not provider_resolved:
-            provider_resolved = True
-            try:
-                from src.got.catalyst_realization import (
-                    CatalystRealizationTracker,
-                )
-                tracker = CatalystRealizationTracker()
-                provider = tracker.compute_sector_interval_return
-            except Exception as exc:  # noqa: BLE001 — 旁路供数 fail-open
-                logger.warning(
-                    "[Node4/pull] 兑现追踪器初始化失败（fail-open）: %s", exc
-                )
-                provider = None
-        if provider is None:
+        if as_of_day is None or provider is None:
             return None
         cache_key = (board_code, first_seen_day.isoformat())
         if cache_key in return_cache:
@@ -393,7 +379,7 @@ def _merge_ledger_evidence(
         try:
             data = provider(board_code, first_seen_day, as_of_day)
         except Exception as exc:  # noqa: BLE001 — 收益供数 fail-open
-            logger.debug(
+            logger.warning(
                 "[Node4/pull] 板块 %s 区间收益获取失败（fail-open）: %s",
                 board_code, exc,
             )

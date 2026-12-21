@@ -37,7 +37,7 @@ class TestAnnotateEventTiming(unittest.TestCase):
             ("plus5", date(2026, 3, 16), 5, "pre_run"),   # T-5
             ("plus1", date(2026, 3, 10), 1, "pre_run"),   # T-1
             ("t0", date(2026, 3, 9), 0, "landing"),       # T0
-            ("minus1", date(2026, 3, 6), -1, "landing"),  # T+1（事件已过 1 交易日）
+            ("minus1", date(2026, 3, 6), -1, "post_surprise"),  # T+1（事件已过 1 交易日）
             ("minus2", date(2026, 3, 5), -2, "past"),     # T+2
             ("far", date(2026, 3, 17), 6, "far"),         # T-6
             ("deep_past", date(2026, 2, 27), -6, "past"),
@@ -61,7 +61,7 @@ class TestAnnotateEventTiming(unittest.TestCase):
         by_id = {e.event_id: (e.days_to_event, e.event_phase) for e in events}
         self.assertEqual(by_id["mon"], (1, "pre_run"))
         self.assertEqual(by_id["fri"], (0, "landing"))
-        self.assertEqual(by_id["thu"], (-1, "landing"))
+        self.assertEqual(by_id["thu"], (-1, "post_surprise"))
         self.assertEqual(by_id["wed"], (-2, "past"))
 
     def test_target_monday_to_friday_is_minus_one(self):
@@ -69,7 +69,7 @@ class TestAnnotateEventTiming(unittest.TestCase):
         event = _event("fri", date(2026, 3, 6))
         annotate_event_timing([event], target)
         self.assertEqual(event.days_to_event, -1)
-        self.assertEqual(event.event_phase, "landing")
+        self.assertEqual(event.event_phase, "post_surprise")
 
     def test_none_event_date(self):
         event = SimpleNamespace(event_date=None)
@@ -122,7 +122,7 @@ class TestBuildCalendarTiming(unittest.IsolatedAsyncioTestCase):
         calendar = await builder.build_calendar(target_date=target, force_full=True)
         self.assertEqual(calendar.status, "normal")
         by_id = {e.event_id: (e.days_to_event, e.event_phase) for e in calendar.events}
-        self.assertEqual(by_id["past"], (-1, "landing"))
+        self.assertEqual(by_id["past"], (-1, "post_surprise"))
         self.assertEqual(by_id["today"], (0, "landing"))
         self.assertEqual(by_id["pre"], (5, "pre_run"))
         # 原有顺序保持：按 event_date 升序
@@ -157,7 +157,7 @@ class TestBuildCalendarTiming(unittest.IsolatedAsyncioTestCase):
             )
 
         rows = [
-            _row("old", date(2026, 3, 6)),   # 已过事件日 → 剔除
+            _row("old", date(2026, 3, 5)),   # 早于上一交易日（03-06）→ 剔除
             _row("today", date(2026, 3, 9)),
             _row("next", date(2026, 3, 10)),
             _row("far", date(2026, 3, 17)),

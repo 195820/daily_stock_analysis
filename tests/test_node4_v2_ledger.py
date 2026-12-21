@@ -25,8 +25,6 @@ BOARD_CODES = {
     "保险": "881005",
 }
 
-KEYWORDS = list(BOARD_CODES)
-
 
 class _Entry:
     def __init__(self, code, name):
@@ -71,7 +69,6 @@ class Node4LedgerTest(unittest.TestCase):
         self.day = date(2026, 12, 8)
 
         self._patches = [
-            patch.object(ledger, "extract_board_mentions", side_effect=self._fake_mentions),
             patch.object(ledger, "classify_event_bucket", return_value="macro_policy"),
             patch.object(ledger, "detect_direction", return_value="positive"),
             patch.object(ledger, "_config_int", side_effect=self._config_int),
@@ -86,15 +83,6 @@ class Node4LedgerTest(unittest.TestCase):
         self._tmpdir.cleanup()
 
     # ── 测试辅助 ──
-
-    def _fake_mentions(self, text, vocab, max_boards=4):
-        """按关键词顺序返回命中（返回全部，让 build 自己执行 4 板封顶）。"""
-        hits = []
-        for keyword in KEYWORDS:
-            code = BOARD_CODES[keyword]
-            if keyword in (text or "") and code in vocab.by_code:
-                hits.append((code, keyword))
-        return hits
 
     def _config_int(self, name, default):
         """固定台账窗口/发酵门禁，隔离运行环境变量。"""
@@ -162,7 +150,19 @@ class Node4LedgerTest(unittest.TestCase):
             session.commit()
 
     def _news(self, title, source="cls", **extra):
+        """构造测试条目：按标题关键词注入显式 board_codes（模拟上游扫描归属）。"""
         item = {"title": title, "source": source, "summary": ""}
+        has_explicit = any(
+            key in extra
+            for key in ("board_code", "board_codes", "board_name", "board_names")
+        )
+        if not has_explicit:
+            codes = [
+                code for keyword, code in BOARD_CODES.items()
+                if keyword in (title or "") and code in self.vocab.by_code
+            ]
+            if codes:
+                item["board_codes"] = codes
         item.update(extra)
         return item
 
@@ -492,7 +492,7 @@ class Node4LedgerTest(unittest.TestCase):
         self._mount(
             [
                 self._news("午评：半导体 拉升"),
-                self._news("美联储 半导体 影响"),
+                self._news("盘前大涨：半导体 走强"),
             ],
             as_of=day1,
         )
@@ -672,6 +672,41 @@ class Node4LedgerTest(unittest.TestCase):
         # 同日重跑不增加 distinct item 数
         self._mount([self._news("半导体 新闻")])
         self.assertEqual(ledger.ledger_total_items(self.day, days=30), 2)
+
+    def test_text_mentions_without_explicit_board_stay_unmapped(self):
+        """规则词表映射已废除：标题含板块名但无显式 board 字段时落 unmapped 行。"""
+        stats = self._mount(
+            [{"title": "半导体 订单爆发", "source": "cls", "summary": ""}]
+        )
+        self.assertEqual(stats["rows"], 1)
+        self.assertEqual(stats["unmapped"], 1)
+        rows = self._db_rows()
+        self.assertEqual(rows[0]["board_code"], "")
+        self.assertEqual(rows[0]["board_name"], "unmapped")
+
+    def test_explicit_board_name_and_codes_resolve_via_vocab(self):
+        rows = ledger.build_ledger_rows(
+            [
+                {
+                    "title": "显式板块名称",
+                    "source": "cls",
+                    "board_names": ["半导体", "白酒"],
+                },
+                {
+                    "title": "显式板块代码",
+                    "source": "sina",
+                    "board_codes": {"881003": "银行"},
+                },
+            ],
+            self.vocab,
+            self.day,
+        )
+        name_codes = {
+            row["board_code"] for row in rows if row["title"] == "显式板块名称"
+        }
+        self.assertEqual(name_codes, {"881001", "881002"})
+        code_rows = [row for row in rows if row["title"] == "显式板块代码"]
+        self.assertEqual([row["board_code"] for row in code_rows], ["881003"])
 
     # ── mount_events 显式板块 ──
 

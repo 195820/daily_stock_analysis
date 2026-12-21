@@ -39,6 +39,8 @@ def _feature(
     lane: str = "mainline",
     family: str | None = None,
     strength: float = 50.0,
+    break_signals: dict | None = None,
+    indicators: dict | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         code=code,
@@ -47,7 +49,8 @@ def _feature(
         frame_group=family,
         strength_score=strength,
         lifecycle=None,
-        indicators={},
+        indicators=dict(indicators or {}),
+        break_signals=dict(break_signals or {}),
         overheat_severity=0.0,
         momentum_state=None,
         rs_mom_decay_2d=None,
@@ -166,6 +169,7 @@ def _news(
     negative_alerts: list | None = None,
     fermenting_clusters: list | None = None,
     ledger_codes: list[str] | None = None,
+    commodity_signals: list | None = None,
 ) -> SimpleNamespace:
     ledger = {
         code: [{
@@ -183,6 +187,7 @@ def _news(
         negative_alerts=list(negative_alerts or []),
         fermenting_clusters=list(fermenting_clusters or []),
         board_ledger_evidence=ledger,
+        commodity_signals=list(commodity_signals or []),
     )
 
 
@@ -2639,3 +2644,386 @@ def test_layer3_zscore_coverage_and_report_header():
     )
     assert "layer3_zscore=0/0" in empty_text
     assert "flow_metrics_missing" not in empty_text
+
+
+# ---------------------------------------------------------------------------
+# 施工包 4.4：跨模态承接（已计价 / 商品防二次共振 / 日历 T-k / Step5 枚举）
+# ---------------------------------------------------------------------------
+
+
+def _commodity_signal(**extra):
+    signal = {
+        "board_code": "B1",
+        "board_codes": ["B1"],
+        "board_name": "甲",
+        "direction": "positive",
+        "confidence": 0.80,
+        "impact_level": 2,
+        "change_pct": 6.0,
+        "window_days": 1,
+        "window_changes": {"1d": 6.0},
+        "root_code": "MA",
+    }
+    signal.update(extra)
+    return signal
+
+
+def test_lead_lag_consumes_precomputed_priced_in_without_market_io(monkeypatch):
+    class _MarketIoForbidden:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("Node 6 纯函数不得触发行情 IO")
+
+    monkeypatch.setattr("data_provider.base.DataFetcherManager", _MarketIoForbidden)
+    monkeypatch.setattr(
+        "src.got.catalyst_realization.CatalystRealizationTracker",
+        _MarketIoForbidden,
+    )
+    news = _news()
+    news.board_ledger_evidence = {
+        "B1": [{
+            "item_id": "b1-priced",
+            "title": "已计价台账",
+            "direction": "positive",
+            "confidence": 0.6,
+            "priced_in": True,
+            "sector_excess_return_pct": 9.5,
+            "trading_days_since_first_seen": 4,
+        }],
+    }
+
+    result = _one_board_result(state=_state("B1", "probing"), news=news)
+    intel = next(item for item in result.intels if item.sector_code == "B1")
+
+    assert intel.lead_lag["tag"] == v5.LEAD_LAG_TAG_PRICED_IN
+    assert intel.lead_lag["priced_in"] is True
+    assert intel.lead_lag["sector_excess_return_pct"] == pytest.approx(9.5)
+    assert intel.lead_lag["news_age_days"] == 4
+
+
+def test_lead_lag_derives_priced_in_from_precomputed_fields_when_flag_missing():
+    news = _news()
+    news.board_ledger_evidence = {
+        "B1": [{
+            "item_id": "b1-derived",
+            "title": "无显式标记",
+            "direction": "neutral",
+            "confidence": 0.6,
+            "sector_excess_return_pct": 8.5,
+            "trading_days_since_first_seen": 3,
+        }],
+    }
+    result = _one_board_result(state=_state("B1", "probing"), news=news)
+    intel = next(item for item in result.intels if item.sector_code == "B1")
+
+    assert intel.lead_lag["tag"] == v5.LEAD_LAG_TAG_PRICED_IN
+    assert intel.lead_lag["priced_in"] is True
+
+
+def test_commodity_positive_wake_only_when_board_lags():
+    features = [_feature("B1", "甲", break_signals={"price_chg_5d": 2.0})]
+    supply = _supply([_stock("S1", "持仓甲", ["B1"])], [_sector("B1", "甲")])
+    news = _news(commodity_signals=[_commodity_signal()])
+
+    result = v5.build_v5_defensive(
+        supply=supply,
+        features=features,
+        capital=_capital({"B1": _state("B1", "probing")}),
+        news=news,
+        as_of=D0,
+        enforce_verify=False,
+    )
+    intel = next(item for item in result.intels if item.sector_code == "B1")
+    assert "woken:" in intel.reasoning
+    assert "commodity:MA" in intel.reasoning
+
+
+@pytest.mark.parametrize(
+    "phase, price_chg_5d",
+    [
+        ("probing", 8.5),
+        ("climax", 2.0),
+    ],
+)
+def test_commodity_sync_big_move_or_climax_is_priced_in_not_woken(
+    phase, price_chg_5d,
+):
+    features = [
+        _feature("B1", "甲", break_signals={"price_chg_5d": price_chg_5d}),
+    ]
+    supply = _supply([_stock("S1", "持仓甲", ["B1"])], [_sector("B1", "甲")])
+    news = _news(commodity_signals=[_commodity_signal()])
+
+    result = v5.build_v5_defensive(
+        supply=supply,
+        features=features,
+        capital=_capital({"B1": _state("B1", phase)}),
+        news=news,
+        as_of=D0,
+        enforce_verify=False,
+    )
+    intel = next(
+        (item for item in result.intels if item.sector_code == "B1"),
+        None,
+    )
+    if intel is not None:
+        assert "woken:" not in intel.reasoning
+        assert "commodity:" not in intel.reasoning
+    else:
+        assert result.meta["excluded"].get("B1", "").startswith("capital_")
+
+
+def test_commodity_signal_matches_board_name_and_marks_priced_in():
+    news = _news(
+        commodity_signals=[_commodity_signal(board_code=None, board_codes=[])],
+    )
+    identity = v5.IdentityIndex([{"code": "B1", "name": "甲"}])
+    matched = v5._commodity_signals_for(
+        news,
+        "B1",
+        identity,
+        state=_state("B1", "probing"),
+        feature=_feature("B1", "甲", break_signals={"price_chg_5d": 1.5}),
+    )
+    assert len(matched) == 1
+    assert matched[0]["priced_in"] is False
+
+    climax = v5._commodity_signals_for(
+        news,
+        "B1",
+        identity,
+        state=_state("B1", "climax"),
+        feature=_feature("B1", "甲", break_signals={"price_chg_5d": 1.5}),
+    )
+    assert climax[0]["priced_in"] is True
+
+
+def test_commodity_negative_only_extreme_hard_excludes():
+    features = [_feature("B1", "甲")]
+    sectors = [_sector("B1", "甲")]
+
+    hard = v5.build_v5_defensive(
+        supply=_supply([_stock("S1", "持仓甲", ["B1"])], sectors),
+        features=features,
+        capital=_capital({"B1": _state("B1", "confirming")}),
+        news=_news(commodity_signals=[
+            _commodity_signal(direction="negative", change_pct=-9.0),
+        ]),
+        as_of=D0,
+        enforce_verify=False,
+    )
+    hard_reason = hard.meta["excluded"].get("B1", "")
+    assert hard_reason.startswith("negative_catalyst:")
+    assert "MA" in hard_reason
+
+    soft = v5.build_v5_defensive(
+        supply=_supply([_stock("S1", "持仓甲", ["B1"])], sectors),
+        features=features,
+        capital=_capital({"B1": _state("B1", "confirming")}),
+        news=_news(commodity_signals=[
+            _commodity_signal(direction="negative", change_pct=-4.5),
+        ]),
+        as_of=D0,
+        enforce_verify=False,
+    )
+    assert "B1" not in soft.meta["excluded"]
+    assert any(item.sector_code == "B1" for item in soft.intels)
+
+
+def test_calendar_rows_t_minus_k_phase_and_timeline():
+    cases = [
+        ("T-2事件", date(2026, 12, 8), 2, "pre_run", "T-2"),
+        ("T-1事件", date(2026, 12, 7), 1, "pre_run", "T-1"),
+        ("T0事件", D0, 0, "landing", "T0"),
+        ("T+1事件", date(2026, 12, 3), -1, "post_surprise", "T+1"),
+    ]
+    events = []
+    for title, event_date, *_ in cases:
+        event = _calendar_event(
+            "B1", direction="positive", confidence=0.80, title=title,
+        )
+        event.event_date = event_date
+        events.append(event)
+    news = _news(events)
+
+    rows = v5._calendar_rows_for(news, "B1", None, as_of=D0)
+    by_title = {row["title"]: row for row in rows}
+    for title, _event_date, days, phase, _tk in cases:
+        assert by_title[title]["days_to_event"] == days
+        assert by_title[title]["event_phase"] == phase
+
+    timeline = v5._event_timeline(news, "B1", None, as_of=D0)
+    for title, _event_date, _days, _phase, tk in cases:
+        assert any(
+            line.startswith(f"cal:positive:{tk}:") and title in line
+            for line in timeline
+        )
+    assert len(timeline) <= 8
+
+
+def test_phase_from_days_matches_t_minus_k_state_machine():
+    assert v5._phase_from_days(5) == "pre_run"
+    assert v5._phase_from_days(1) == "pre_run"
+    assert v5._phase_from_days(0) == "landing"
+    assert v5._phase_from_days(-1) == "post_surprise"
+    assert v5._phase_from_days(6) == "far"
+    assert v5._phase_from_days(-2) == "past"
+
+
+def test_lead_lag_consumes_calendar_t_minus_k_with_as_of():
+    event = _calendar_event("B1", direction="positive", confidence=0.80)
+    event.event_date = date(2026, 12, 8)
+    news = _news([event])
+    lead_lag = v5._lead_lag(
+        _sector("B1", "甲"),
+        _state("B1", "probing"),
+        news,
+        "B1",
+        None,
+        D0,
+    )
+    assert lead_lag["days_to_event"] == 2
+    assert lead_lag["event_phase"] == "pre_run"
+
+
+def test_verify_cards_and_evidence_index_carry_mechanism_enums():
+    news = _news(
+        board_evidence={
+            "B1": [{
+                "event_id": "ev:m1",
+                "title": "B1 机制事件",
+                "direction": "positive",
+                "confidence": 0.80,
+                "novelty_type": "policy",
+                "economic_driver": "demand",
+                "driver_layer": "macro",
+                "pricing_horizon": "short",
+            }],
+        },
+        board_events={
+            "B2": [{
+                "event_id": "ev:m2",
+                "title": "B2 机制事件",
+                "direction": "positive",
+                "confidence": 0.80,
+                "novelty_type": "event",
+                "economic_driver": "supply",
+                "driver_layer": "industry",
+                "pricing_horizon": "medium",
+            }],
+        },
+    )
+    states = {"B1": _state("B1", "confirming"), "B2": _state("B2", "probing")}
+    intels = [
+        SimpleNamespace(
+            classification="actionable",
+            sector_code="B1",
+            sector_name="甲",
+            tech_supply_card="tech",
+            capital_game_card="cap",
+            crowding_tag=None,
+            evidence_score=0.8,
+            lead_lag={"tag": "news_first_early"},
+        ),
+        SimpleNamespace(
+            classification="actionable",
+            sector_code="B2",
+            sector_name="乙",
+            tech_supply_card="tech",
+            capital_game_card="cap",
+            crowding_tag=None,
+            evidence_score=0.7,
+            lead_lag=None,
+        ),
+        SimpleNamespace(
+            classification="actionable",
+            sector_code="B3",
+            sector_name="丙",
+            tech_supply_card="tech",
+            capital_game_card="cap",
+            crowding_tag=None,
+            evidence_score=0.6,
+            lead_lag=None,
+        ),
+    ]
+    cards = v5._verify_cards(intels, {}, states, news=news, identity=None)
+    by_code = {card["board_code"]: card for card in cards}
+    assert by_code["B1"]["novelty_type"] == "policy"
+    assert by_code["B1"]["economic_driver"] == "demand"
+    assert by_code["B1"]["driver_layer"] == "macro"
+    assert by_code["B1"]["pricing_horizon"] == "short"
+    assert by_code["B2"]["novelty_type"] == "event"
+    assert by_code["B2"]["economic_driver"] == "supply"
+    assert by_code["B2"]["driver_layer"] == "industry"
+    assert by_code["B2"]["pricing_horizon"] == "medium"
+    for field_name in (
+        "novelty_type", "economic_driver", "driver_layer", "pricing_horizon",
+    ):
+        assert by_code["B3"][field_name] == "unknown"
+
+    index = v5._board_evidence_index(news, "B1", None, states["B1"], D0)
+    assert any(
+        entry.get("novelty_type") == "policy"
+        and entry.get("economic_driver") == "demand"
+        and entry.get("driver_layer") == "macro"
+        and entry.get("pricing_horizon") == "short"
+        for entry in index.values()
+    )
+
+
+def test_evidence_package_carries_mechanism_enums_and_commodity_catalyst():
+    from src.got.node6 import evidence as evidence_mod
+
+    def _package(price_5d: float, *, mechanism_row: bool):
+        entry = SimpleNamespace(
+            code="B1",
+            name="甲",
+            detail=SimpleNamespace(
+                frame_group="X",
+                break_signals={"price_chg_5d": price_5d},
+                indicators={},
+            ),
+            source="shortlist",
+            shortlist_rank=1,
+        )
+        board_evidence = {}
+        if mechanism_row:
+            board_evidence["B1"] = [{
+                "event_id": "ev:enum",
+                "title": "机制事件",
+                "direction": "neutral",
+                "confidence": 0.60,
+                "novelty_type": "policy",
+                "economic_driver": "demand",
+                "driver_layer": "macro",
+                "pricing_horizon": "short",
+            }]
+        return evidence_mod.build_evidence_package(
+            SimpleNamespace(entries=[entry]),
+            None,
+            _capital({"B1": _state("B1", "probing")}),
+            _news(
+                board_evidence=board_evidence,
+                commodity_signals=[_commodity_signal()],
+            ),
+            None,
+            None,
+            as_of=D0,
+        )[0]
+
+    board = _package(2.0, mechanism_row=True)
+    assert board.novelty_type == "policy"
+    assert board.economic_driver == "demand"
+    assert board.driver_layer == "macro"
+    assert board.pricing_horizon == "short"
+    assert board.terms["catalyst"] > 0.5
+    assert board.match_meta["catalyst"]["commodity_signals"] == 1
+    assert board.match_meta["catalyst"]["commodity_priced_in"] == 0
+
+    lagging = _package(2.0, mechanism_row=False)
+    assert lagging.novelty_type == "unknown"
+    assert lagging.terms["catalyst"] > 0.5
+
+    synced = _package(8.5, mechanism_row=False)
+    assert synced.terms["catalyst"] == pytest.approx(0.5)
+    assert synced.match_meta["catalyst"]["commodity_signals"] == 1
+    assert synced.match_meta["catalyst"]["commodity_priced_in"] == 1

@@ -67,8 +67,6 @@ TITLE_SIMILARITY_THRESHOLD = 0.45
 
 # 评分权重
 IMPACT_WEIGHTS = {"high": 2.0, "medium": 1.0, "low": 0.0}
-SOURCE_MULTIPLIER_THRESHOLD = 3
-SOURCE_MULTIPLIER_BONUS = 1.5
 
 # LLM 参数
 EVENT_EXTRACTION_TEMPERATURE = 0.2
@@ -1939,7 +1937,8 @@ class NewsAnalysisNode:
 
         low-impact 不参与评分。
         medium/high 按权重加权。
-        source_count ≥ 3 的事件额外 1.5x 加成。
+        注：v2 pipeline（``node4/pipeline.py``）已不使用 source_count 倍数加成，
+        旧链路同步移除 ``source_count >= 3 × 1.5`` 规则；source_count 仅作展示计数。
         """
         scored_events = [
             e for e in events if e.impact_level in ("high", "medium")
@@ -1953,14 +1952,8 @@ class NewsAnalysisNode:
         weight_total = 0.0
 
         for event in scored_events:
-            base_weight = IMPACT_WEIGHTS.get(event.impact_level, 0.0)
-            source_mult = (
-                SOURCE_MULTIPLIER_BONUS
-                if event.source_count >= SOURCE_MULTIPLIER_THRESHOLD
-                else 1.0
-            )
+            effective_weight = IMPACT_WEIGHTS.get(event.impact_level, 0.0)
             sentiment_val = sentiment_map.get(event.sentiment, 0.0)
-            effective_weight = base_weight * source_mult
 
             weighted_sum += sentiment_val * effective_weight
             weight_total += effective_weight

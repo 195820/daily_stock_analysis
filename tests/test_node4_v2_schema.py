@@ -54,6 +54,7 @@ class TestNewsContextBackwardCompatibility(unittest.TestCase):
         self.assertEqual(ctx.negative_alerts, [])
         self.assertEqual(ctx.fermenting_clusters, [])
         self.assertEqual(ctx.macro_events, [])
+        self.assertEqual(ctx.commodity_signals, [])
         self.assertEqual(ctx.board_ledger_evidence, {})
         self.assertIsNone(ctx.node4_v2_meta)
         # 默认工厂不共享可变对象
@@ -67,10 +68,12 @@ class TestNewsContextBackwardCompatibility(unittest.TestCase):
             negative_alerts=[{"board_code": "BK0002", "alert_scope": "holding"}],
             fermenting_clusters=[{"board_code": "BK0003", "mention_count": 4}],
             macro_events=[{"event_bucket": "macro_policy"}],
+            commodity_signals=[{"board_code": "BK0004", "title": "原油涨价"}],
             board_ledger_evidence={"BK0001": [{"item_id": "x", "title": "t"}]},
             node4_v2_meta={"bucket_counts": {"macro_policy": 1}},
         )
         self.assertEqual(ctx.board_events["BK0001"][0]["event_bucket"], "supply_shock")
+        self.assertEqual(ctx.commodity_signals[0]["board_code"], "BK0004")
         self.assertEqual(ctx.node4_v2_meta["bucket_counts"]["macro_policy"], 1)
 
 
@@ -99,6 +102,22 @@ class TestNewsEventV2Defaults(unittest.TestCase):
         self.assertIsNone(event.novelty)
         self.assertIsNone(event.ferment_days)
         self.assertIsNone(event.confidence)
+        self.assertIsNone(event.novelty_type)
+        self.assertIsNone(event.economic_driver)
+        self.assertIsNone(event.driver_layer)
+        self.assertIsNone(event.pricing_horizon)
+
+    def test_mechanism_enums_accept_values(self) -> None:
+        event = self._legacy_event(
+            novelty_type="first_seen",
+            economic_driver="technology",
+            driver_layer="fundamental",
+            pricing_horizon="long_term",
+        )
+        self.assertEqual(event.novelty_type, "first_seen")
+        self.assertEqual(event.economic_driver, "technology")
+        self.assertEqual(event.driver_layer, "fundamental")
+        self.assertEqual(event.pricing_horizon, "long_term")
 
     def test_confidence_bounds(self):
         self.assertAlmostEqual(self._legacy_event(confidence=0.0).confidence, 0.0)

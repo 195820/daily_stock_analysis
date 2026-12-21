@@ -1,21 +1,20 @@
 # -*- coding: utf-8 -*-
-"""Node 4 v2.0：事件定性、方向判定与轻量板块提及（零 LLM / 零网络）。
+"""Node 4 v2.0：事件定性、方向判定与标题噪声过滤（零 LLM / 零网络）。
 
-本模块只输出**受控枚举**与**314 词表内的板块引用**：
+本模块只输出**受控枚举**与**过滤判定**：
 - ``BUCKET_KEYS``：四桶（宏观政策 / 供给冲击 / 业绩突破 / 重大利空）；
 - ``classify_event_bucket``：标题+摘要+事件类型 → 单桶；
 - ``detect_direction``：文本方向（positive / negative / neutral）；
-- ``extract_board_mentions``：文本中命中的 314 板块规范名/别名，按出现位置排序；
+- ``is_macro_digest_title``：宏观/大盘综述稿与程序性问询回复判定；
+- ``is_commodity_price_digest_title``：纯商品期货涨跌播报判定；
 - 供给侧与公告触发词表，供账本挂载与结构化公告解析复用。
 
-词表外名称一律不返回；本模块不产生新板块身份。
+板块归属由全量标题 LLM 批扫完成；本模块不再做规则词表映射，也不产生新板块身份。
 """
 
 from __future__ import annotations
 
 from typing import Iterable, Optional
-
-from src.got.node4.vocabulary import BoardVocabulary
 
 BUCKET_KEYS: tuple[str, ...] = (
     "macro_policy",
@@ -124,16 +123,26 @@ ANNOUNCEMENT_EVENT_TYPES: dict[str, tuple[str, ...]] = {
 }
 
 
-#: 宏观/大盘综述类标题关键词：综合稿件不归属单一板块，不作为板块证据/发酵簇输入。
+#: 宏观/大盘综述类标题关键词：综合复述稿不归属单一板块，不作为板块证据/发酵簇输入。
+#: 注意：不得收录裸关键词“早盘/盘前/美联储/美国CPI/欧洲央行/日本央行/美国PPI/非农就业”，
+#: 否则会误杀纯海外临床/技术突破电报与宏观事实（降息/CPI/PPI/非农）。
 _MACRO_DIGEST_TITLE_KEYWORDS: tuple[str, ...] = (
     "投资避雷针",
     "午评",
     "收评",
     "股市午报",
-    "14点快评",
     "午报",
-    "早盘",
-    "盘前",
+    "14点快评",
+    "盘前大涨",
+    "盘前大跌",
+    "盘前要闻",
+    "早盘高开",
+    "早盘低开",
+    "早盘高走",
+    "早盘低走",
+    "早盘要闻",
+    "涨停分析",
+    "涨停复盘",
     "三大指数",
     "两市",
     "沪指",
@@ -141,12 +150,144 @@ _MACRO_DIGEST_TITLE_KEYWORDS: tuple[str, ...] = (
     "创业板指",
     "美股收评",
     "美股收盘",
-    "美联储",
-    "欧洲央行",
-    "日本央行",
-    "美国CPI",
-    "美国PPI",
-    "非农就业",
+)
+
+#: 商品期货/大宗商品词（纯涨跌播报判定使用）。
+_COMMODITY_PRICE_TERMS: tuple[str, ...] = (
+    "原油",
+    "油价",
+    "美油",
+    "布油",
+    "wti",
+    "布伦特",
+    "天然气",
+    "金价",
+    "银价",
+    "铜价",
+    "铝价",
+    "锌价",
+    "镍价",
+    "煤价",
+    "钢价",
+    "锂价",
+    "煤炭",
+    "焦煤",
+    "焦炭",
+    "螺纹钢",
+    "铁矿石",
+    "铜",
+    "铝",
+    "锌",
+    "镍",
+    "黄金",
+    "白银",
+    "锂",
+    "碳酸锂",
+    "多晶硅",
+    "尿素",
+    "磷肥",
+    "钾肥",
+    "纯碱",
+    "甲醇",
+    "pvc",
+    "橡胶",
+    "纸浆",
+    "白糖",
+    "大豆",
+    "玉米",
+    "小麦",
+    "棉花",
+    "生猪",
+    "豆粕",
+    "大宗商品",
+    "商品期货",
+    "期货",
+)
+
+#: 涨跌播报词（行情复述，不含实质事件）。
+_PRICE_MOVE_TERMS: tuple[str, ...] = (
+    "涨超",
+    "跌超",
+    "涨逾",
+    "跌逾",
+    "收涨",
+    "收跌",
+    "大涨",
+    "大跌",
+    "暴涨",
+    "暴跌",
+    "涨停",
+    "跌停",
+    "走高",
+    "走低",
+    "拉升",
+    "跳水",
+    "上涨",
+    "下跌",
+    "涨幅",
+    "跌幅",
+    "回落",
+    "反弹",
+    "飙升",
+    "急涨",
+    "急跌",
+    "收高",
+    "收低",
+    "涨",
+    "跌",
+)
+
+#: 供给/物理事件/政策/公司经营等实质词：命中任一项即不视为纯涨跌播报。
+_COMMODITY_SUBSTANTIVE_TERMS: tuple[str, ...] = (
+    "停产",
+    "减产",
+    "限产",
+    "检修",
+    "袭击",
+    "制裁",
+    "出口管制",
+    "禁运",
+    "罢工",
+    "库存",
+    "事故",
+    "爆炸",
+    "火灾",
+    "起火",
+    "获批",
+    "批准",
+    "订单",
+    "中标",
+    "签约",
+    "合同",
+    "政策",
+    "补贴",
+    "关税",
+    "降息",
+    "加息",
+    "央行",
+    "国务院",
+    "发改委",
+    "财政部",
+    "公告",
+    "业绩",
+    "预增",
+    "预亏",
+    "股权",
+    "上市",
+    "融资",
+    "收购",
+    "并购",
+    "扩产",
+    "投产",
+    "配额",
+    "涨价",
+    "提价",
+    "限价",
+    "降价",
+    "跌价",
+    "需求",
+    "产量",
+    "产能",
 )
 
 #: 问询函程序性回复/中介意见标题标记（与结构化公告解析口径一致）。
@@ -165,13 +306,33 @@ def _contains_any(text: str, keywords: Iterable[str]) -> bool:
 
 
 def is_macro_digest_title(title: str) -> bool:
-    """标题级噪声判定：宏观/大盘综述稿或问询函程序性回复（纯文本，无 IO）。"""
+    """标题级噪声判定：宏观/大盘复述稿或问询函程序性回复（纯文本，无 IO）。"""
     text = str(title or "")
     if not text:
         return False
     if _contains_any(text, _MACRO_DIGEST_TITLE_KEYWORDS):
         return True
     return "问询函" in text and _contains_any(text, _PROCEDURAL_INQUIRY_MARKERS)
+
+
+def is_commodity_price_digest_title(title: str) -> bool:
+    """纯商品期货涨跌播报判定（无 IO）。
+
+    同时命中「商品词 + 涨跌播报词」且不含供给/物理事件/政策/公司中标等实质词时返回 True；
+    例如「国际油价涨超3%」「WTI原油收涨2%」「原油期货大涨」会被拦截，
+    而「OPEC+宣布减产，油价大涨」「原油库存下降」等实质事件放行。
+    """
+    text = str(title or "")
+    if not text:
+        return False
+    lowered = text.lower()
+    if not _contains_any(lowered, _COMMODITY_PRICE_TERMS):
+        return False
+    if not _contains_any(lowered, _PRICE_MOVE_TERMS):
+        return False
+    if _contains_any(lowered, _COMMODITY_SUBSTANTIVE_TERMS):
+        return False
+    return True
 
 
 def classify_event_bucket(title: str, summary: str = "", event_type: str = "") -> str:
@@ -202,50 +363,6 @@ def detect_direction(text: str) -> str:
     return "neutral"
 
 
-def extract_board_mentions(
-    text: str,
-    vocab: BoardVocabulary,
-    max_boards: int = 4,
-) -> list[tuple[str, str]]:
-    """从文本中提取 314 板块提及（规范名/别名），按首次出现位置排序并去重。
-
-    - 同一起点优先更长词（``煤炭开采`` 优先于 ``煤炭``）；
-    - 已被更长命中覆盖的子串不再重复计入；
-    - 最多返回 ``max_boards`` 个 ``(board_code, board_name)``。
-    """
-    content = str(text or "")
-    if not content or not getattr(vocab, "entries", None) or max_boards <= 0:
-        return []
-
-    lowered = content.casefold()
-    hits: list[tuple[int, int, str, str]] = []
-    for entry in vocab.entries:
-        terms = (entry.name, *entry.aliases)
-        for term in terms:
-            length = len(term)
-            if length < 2:
-                continue
-            start = lowered.find(term.casefold())
-            if start >= 0:
-                hits.append((start, length, entry.code, entry.name))
-
-    hits.sort(key=lambda hit: (hit[0], -hit[1], hit[2]))
-    selected: list[tuple[int, int, str, str]] = []
-    used_codes: set[str] = set()
-    for start, length, code, name in hits:
-        if len(selected) >= max_boards:
-            break
-        if code in used_codes:
-            continue
-        end = start + length
-        if any(start >= s and end <= s + l for s, l, _, _ in selected):
-            continue
-        selected.append((start, length, code, name))
-        used_codes.add(code)
-
-    return [(code, name) for _, _, code, name in selected]
-
-
 def announcement_event_type(title: str) -> Optional[str]:
     """按 ``ANNOUNCEMENT_EVENT_TYPES`` 声明序首个命中返回公告事件类型。"""
     content = str(title or "")
@@ -264,6 +381,6 @@ __all__ = [
     "announcement_event_type",
     "classify_event_bucket",
     "detect_direction",
-    "extract_board_mentions",
+    "is_commodity_price_digest_title",
     "is_macro_digest_title",
 ]

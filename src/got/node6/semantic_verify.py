@@ -42,6 +42,14 @@ _CLASS_ACTIONABLE = "actionable"
 _CLASS_CAUTION = "caution"
 _CLASS_WATCH = "watch"
 
+#: Node 4 v2 四机制枚举（缺省 unknown；仅作 LLM 参考，不硬写加减分公式）
+_MECHANISM_FIELDS: tuple[str, ...] = (
+    "novelty_type",
+    "economic_driver",
+    "driver_layer",
+    "pricing_horizon",
+)
+
 #: 单卡在 prompt 中透传的字段（双卡并列，不互相覆盖）
 _CARD_FIELDS: tuple[str, ...] = (
     "tech_supply_card",
@@ -54,6 +62,10 @@ _CARD_FIELDS: tuple[str, ...] = (
     "up_breadth",
     "amt_share_delta_3d",
     "lead_lag",
+    "novelty_type",
+    "economic_driver",
+    "driver_layer",
+    "pricing_horizon",
 )
 
 
@@ -90,6 +102,12 @@ _INDEX_META_FIELDS: tuple[str, ...] = (
     "date",
     "summary",
     "lead_lag",
+    "days_to_event",
+    "event_phase",
+    "novelty_type",
+    "economic_driver",
+    "driver_layer",
+    "pricing_horizon",
 )
 
 
@@ -304,6 +322,19 @@ def _evidence_index_text(index: Mapping[str, Mapping[str, Any]]) -> str:
             parts.append(f"日期: {date_text}")
         if lead_lag:
             parts.append(f"时序: {lead_lag}")
+        for field_name in ("days_to_event", "event_phase"):
+            raw_value = meta.get(field_name)
+            raw = "" if raw_value is None else str(raw_value).strip()
+            if raw:
+                label = "T-k" if field_name == "days_to_event" else "相位"
+                parts.append(f"{label}: {raw}")
+        mechanism = [
+            f"{field_name}={str(meta.get(field_name) or '').strip()}"
+            for field_name in _MECHANISM_FIELDS
+            if str(meta.get(field_name) or "").strip()
+        ]
+        if mechanism:
+            parts.append("机制: " + ", ".join(mechanism))
         lines.append(" | ".join(parts))
     return "\n".join(lines)
 
@@ -401,6 +432,7 @@ def build_verify_prompt(
 - 只能依据上方双卡 + 事件时间线 + 拥挤度 + 迁移/资金事实与证据索引，禁止引入外部知识
 - 双卡（tech_supply_card / capital_game_card）必须同时阅读，冲突时优先警惕高位派发
 - 卡片/证据索引中的 lead_lag 时序标签（price_ahead_priced_in=价格领先/已计价、capital_first_confirm=资金先确认、news_first_early=消息先早期、unclear=未明）仅作辅助证据
+- 卡片与证据索引中的机制枚举（novelty_type / economic_driver / driver_layer / pricing_horizon，缺失为 unknown）仅作逻辑背离与利好兑现参考；不得据此自行套用确定性扣分或加减分公式
 - 不要输出数值分数或排名，只输出标签、短理由与证据 ID
 - 不得输出上方未列出的 board_code；每个 board_code 最多输出 1 条判定
 - {evidence_rule}

@@ -31,6 +31,7 @@ __all__ = [
     "compute_window_change",
     "compute_commodity_windows",
     "build_commodity_events",
+    "to_commodity_signals",
 ]
 
 _FUTURES_URL = "https://dq.10jqka.com.cn/fuyao/hot_list_data/out/hot_list/v1/future"
@@ -142,6 +143,16 @@ def _root_code(code: Any) -> str:
     text = str(code or "").strip().upper()
     root = re.sub(r"\d+$", "", text)
     return root or text
+
+
+def _impact_level_for_change(change: Any) -> int:
+    """商品异动影响等级（1~3）：|涨跌幅| <5%→1，5%~8%→2，>=8%→3。"""
+    pct = abs(_finite(change) or 0.0)
+    if pct >= 8.0:
+        return 3
+    if pct >= 5.0:
+        return 2
+    return 1
 
 
 def _is_payload_null(detail: Mapping[str, Any]) -> bool:
@@ -708,6 +719,9 @@ def build_commodity_events(
             board_name = str(getattr(board, "name", "") or "")
             events.append({
                 "event_id": f"n4c_{day}_{quote['code']}",
+                "root_code": _root_code(quote["code"]),
+                "board_codes": [board_code],
+                "impact_level": _impact_level_for_change(change),
                 "title": f"{quote['name']} {window}日累计{change:+.2f}%",
                 "summary": (
                     f"{quote['name']}期货近{window}日累计{change:+.2f}%"
@@ -751,3 +765,30 @@ def build_commodity_events(
         return [], "failed"
     finally:
         _write_detail(detail_sink, detail)
+
+
+_COMMODITY_SIGNAL_FIELDS = (
+    "root_code",
+    "board_codes",
+    "impact_level",
+    "direction",
+    "confidence",
+    "window_days",
+    "change_pct",
+    "window_changes",
+    "continuous_days",
+    "coverage",
+    "as_of",
+    "board_code",
+    "board_name",
+    "event_type",
+)
+
+
+def to_commodity_signals(events: Any) -> list[dict]:
+    """商品事件 → 精简结构化信号 dict 列表（独立供数通道，不依赖文本通道）。"""
+    return [
+        {key: event.get(key) for key in _COMMODITY_SIGNAL_FIELDS}
+        for event in (events or ())
+        if isinstance(event, Mapping)
+    ]

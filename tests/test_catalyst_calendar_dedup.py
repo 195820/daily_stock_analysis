@@ -337,6 +337,8 @@ class TestForwardWindowLoad(unittest.TestCase):
 
     实测病灶：1021 归档 22 条里 4 条 event_date 早于当日（社融 10-13 ×2 / LPR 10-20 ×2），
     增量路径按 expires_at 载入后每日原样重发——日历是前瞻窗口，已过事件归 P6 兑现追踪。
+    施工包 4.3：T+1 留存地板为上一交易日（target 10-21 周三 → 地板 10-20 周二），
+    早于地板（10-13）才剔除。
     """
 
     @staticmethod
@@ -356,7 +358,7 @@ class TestForwardWindowLoad(unittest.TestCase):
         target = date(2026, 10, 21)
         rows = [
             self._row(date(2026, 10, 13), date(2026, 10, 22), "past-1"),
-            self._row(date(2026, 10, 20), date(2026, 10, 22), "past-2"),
+            self._row(date(2026, 10, 20), date(2026, 10, 22), "t1"),
             self._row(date(2026, 10, 21), date(2026, 10, 23), "today"),
             self._row(date(2026, 10, 31), date(2026, 11, 14), "future"),
         ]
@@ -370,10 +372,11 @@ class TestForwardWindowLoad(unittest.TestCase):
             events = CatalystCalendarBuilder()._load_active_events(target)
 
         self.assertEqual(
-            [e.event_date for e in events], [date(2026, 10, 21), date(2026, 10, 31)],
-            "事件日当天保留（day-0 催化），已过事件日剔除",
+            [e.event_date for e in events],
+            [date(2026, 10, 20), date(2026, 10, 21), date(2026, 10, 31)],
+            "T+1 留存上一交易日事件 + 当日/未来事件，早于上一交易日剔除",
         )
-        self.assertEqual([e.event_id for e in events], ["today", "future"])
+        self.assertEqual([e.event_id for e in events], ["t1", "today", "future"])
 
 
 class TestGlobalMapStaleNewsDoesNotPoisonAnchor(unittest.TestCase):

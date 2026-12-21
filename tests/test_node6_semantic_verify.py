@@ -619,3 +619,44 @@ def test_build_verify_prompt_exposes_lead_lag_card_and_evidence():
     assert '"lead_lag": "news_first_early"' in prompt
     assert "时序: price_ahead_priced_in" in prompt
     assert "price_ahead_priced_in=价格领先/已计价" in prompt
+
+
+def test_build_verify_prompt_exposes_mechanism_enums_without_hard_scoring():
+    cards = [
+        dict(
+            CARDS[0],
+            novelty_type="policy",
+            economic_driver="demand",
+            driver_layer="macro",
+            pricing_horizon="short",
+        ),
+    ]
+    index = {
+        "news:mech": {
+            "board_code": "880491",
+            "kind": "news",
+            "title": "政策催化",
+            "source": "announcement",
+            "date": "2026-12-09",
+            "novelty_type": "policy",
+            "economic_driver": "demand",
+            "driver_layer": "macro",
+            "pricing_horizon": "short",
+            "days_to_event": "2",
+            "event_phase": "pre_run",
+        },
+    }
+
+    prompt = build_verify_prompt(cards, EVENTS, CAPITAL, MIGRATION, index)
+
+    assert '"novelty_type": "policy"' in prompt
+    assert '"economic_driver": "demand"' in prompt
+    assert '"driver_layer": "macro"' in prompt
+    assert '"pricing_horizon": "short"' in prompt
+    assert "novelty_type=policy" in prompt
+    assert "economic_driver=demand" in prompt
+    assert "driver_layer=macro" in prompt
+    assert "pricing_horizon=short" in prompt
+    assert "novelty_type / economic_driver / driver_layer / pricing_horizon" in prompt
+    assert "不硬写" not in prompt  # prompt 使用自然语言约束，不出现实现自述
+    assert "不得据此自行套用确定性扣分或加减分公式" in prompt

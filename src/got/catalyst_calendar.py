@@ -255,6 +255,20 @@ def _trade_days_offset(base: date, days: int) -> date:
     return result
 
 
+def _previous_trading_day(day: date) -> date:
+    """严格早于 ``day`` 的上一个交易日（确定性，基于 ``_is_cn_trading_day``）。
+
+    供 T+1 留存地板使用：事件日仍等于上一交易日时保留，早于该日才剔除。
+    极端情况下连续 30 日无交易日时回退 ``day - 1``（fail-safe 且确定性）。
+    """
+    cursor = day - timedelta(days=1)
+    for _ in range(30):
+        if _is_cn_trading_day(cursor):
+            return cursor
+        cursor -= timedelta(days=1)
+    return day - timedelta(days=1)
+
+
 def _count_trade_days(start: date, end: date) -> int:
     """两日期间的交易日数（含首尾交易日）。
 
@@ -299,12 +313,16 @@ def _signed_trading_day_distance(target_date: date, event_date: date) -> int:
 
 
 def _event_phase_for_distance(days_to_event: Optional[int]) -> Optional[str]:
+    """事件相对目标日的相位：T-5..T-1 pre_run / T0 landing / T+1 post_surprise /
+    >T-5 far / 更早 past（None=距离未知）。"""
     if days_to_event is None:
         return None
     if 1 <= days_to_event <= 5:
         return "pre_run"
-    if -1 <= days_to_event <= 0:
+    if days_to_event == 0:
         return "landing"
+    if days_to_event == -1:
+        return "post_surprise"
     if days_to_event > 5:
         return "far"
     return "past"
@@ -1395,10 +1413,16 @@ class CatalystCalendarBuilder:
         # 缺陷②：到期锤定到"首次入库日"（anchor），增量重跑命中的 UPDATE 分支不再续期，
         # 否则旧传导每日被刷新 expires_at → 霸屏不退出。drift 型（个股/全球传导类）
         # 额外把尾巴压到 3 交易日，其余沿用 14 日历日窗口。
+        # T+1 留存（施工包 4.3）：至少覆盖 event_date 的下一个交易日，避免锚定日晚于
+        # anchor+窗口时事件在发生前就被过期清理。
         def _expiry_for(event: CatalystEvent, anchor: date) -> date:
+            t1_expiry = _trade_days_offset(event.event_date, 1)
             if event.category_tag == "drift":
-                return _trade_days_offset(anchor, CATALYST_DRIFT_TAIL_TRADE_DAYS)
-            return anchor + timedelta(days=CATALYST_WINDOW_DAYS)
+                return max(
+                    _trade_days_offset(anchor, CATALYST_DRIFT_TAIL_TRADE_DAYS),
+                    t1_expiry,
+                )
+            return max(anchor + timedelta(days=CATALYST_WINDOW_DAYS), t1_expiry)
 
         with db.get_session() as session:
             for event in events:
@@ -1545,13 +1569,17 @@ class CatalystCalendarBuilder:
         )
 
     def _load_active_events(self, target_date: date) -> List[CatalystEvent]:
-        """加载前瞻窗口内的有效事件：expires_at >= target_date 且 event_date >= target_date。
+        """加载前瞻窗口内的有效事件：expires_at >= target_date 且
+        event_date >= 上一交易日（T+1 留存地板）。
 
         2026-10-21 修正：旧口径只按 expires_at 过滤，**已过事件日**的记录会继续留在
         前瞻日历里（1021 归档实测：社融 10-13 ×2、LPR 10-20 ×2 仍出现在 10-21 日历，
         且增量路径每日原样重发，用户读到的就是「持续传导的旧事件还在」）。
         日历是前瞻窗口（target_date ~ +CATALYST_WINDOW_DAYS），已过事件属 P6 兑现追踪
         范畴；剔除后同一事件只在事件日当天出现，次日即落历。
+
+        施工包 4.3（T+1 留存）：事件日次日的增量/全量加载仍需可见一次（T+1），
+        故保留 `event_date >= _previous_trading_day(target_date)`；早于上一交易日才剔除。
         """
         from src.storage import DatabaseManager, CatalystEventRecord
         db = DatabaseManager()
@@ -1563,12 +1591,14 @@ class CatalystCalendarBuilder:
                 .all()
             )
 
-        records = [r for r in rows if r.event_date >= target_date]
+        floor = _previous_trading_day(target_date)
+        records = [r for r in rows if r.event_date >= floor]
         dropped = len(rows) - len(records)
         if dropped:
             logger.info(
-                "[CatalystCalendar] 前瞻窗口剔除已过事件日记录: %d/%d（target=%s）",
-                dropped, len(rows), target_date,
+                "[CatalystCalendar] T+1 窗口剔除早于上一交易日记录: %d/%d"
+                "（target=%s, floor=%s）",
+                dropped, len(rows), target_date, floor,
             )
         if not GOT_MACRO_CALENDAR_ENABLED:
             kept = [r for r in records if getattr(r, "source", "") != "macro_rule"]

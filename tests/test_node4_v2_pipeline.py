@@ -121,6 +121,7 @@ def _run(
     patch_extract=True,
     ann_feed=None,
     com_feed=None,
+    raw_mounts=None,
 ):
     vocab = vocab or _vocab()
     monkeypatch.setattr(pipeline, "TRACE_DIR", tmp_path / "got_daily")
@@ -128,9 +129,13 @@ def _run(
     monkeypatch.setattr(
         pipeline, "load_raw_news", lambda as_of: list(ledger_items or [])
     )
-    monkeypatch.setattr(
-        pipeline, "mount_raw_news", lambda items, v, day, **kwargs: {}
-    )
+
+    def _mount_raw(items, v, day, **kwargs):
+        if raw_mounts is not None:
+            raw_mounts.append(list(items or []))
+        return {}
+
+    monkeypatch.setattr(pipeline, "mount_raw_news", _mount_raw)
 
     mounted: list[tuple[str, list]] = []
 
@@ -159,11 +164,14 @@ def _run(
         )
 
     def _extract(
-        raw, v, llm_call, *, cap=60, max_tokens=1600,
-        negative_max_tokens=None, negative_quota=None, as_of=None,
+        raw, v, llm_call, *, max_tokens=4096,
+        negative_max_tokens=None, negative_quota=None, as_of=None, **kwargs,
     ):
         if extract_capture is not None:
             extract_capture["bucket_input"] = list(raw)
+            extract_capture["max_tokens"] = max_tokens
+            extract_capture["negative_max_tokens"] = negative_max_tokens
+            extract_capture["negative_quota"] = negative_quota
         return list(buckets or [])
 
     if patch_extract:
@@ -250,7 +258,7 @@ def test_v2_branch_uses_fact_sources_and_returns_v2_fields(monkeypatch, tmp_path
     raw_news = [{"title": "白酒提价", "source": "cls"}]
     raw_pool = raw_news + [{"title": "热榜条目", "source": "ths_hot"}]
     node = _fake_node(raw_news, raw_pool)
-    event = _event("白酒提价", confidence=0.85)
+    event = _event("白酒提价", confidence=0.85, evidence_ids=["news:cls_1"])
     bucket = _bucket("supply_shock", [event])
 
     monkeypatch.setattr(
@@ -309,11 +317,13 @@ def test_v2_branch_uses_fact_sources_and_returns_v2_fields(monkeypatch, tmp_path
 
     assert node._fetch_calls == [("newsnow", "nga_forum", "ths_hot")]
     assert node._persisted == raw_pool
-    # 台账回读 + raw_pool 二次 UPSERT（补 snippet），两次都落 raw_news。
-    assert len(raw_mounts) == 2
-    assert raw_mounts[0] == raw_pool
-    assert raw_mounts[1] == raw_pool
-    # 四桶输入来自当日台账全量事实池，热榜行（ths_hot）被排除。
+    # 批扫归属完成后一次性 mount_raw_news 候选行（热榜已在前置过滤剔除）。
+    assert len(raw_mounts) == 1
+    assert [row["title"] for row in raw_mounts[0]] == ["白酒提价"]
+    assert raw_mounts[0][0]["board_codes"] == ["880001"]
+    assert raw_mounts[0][0]["direction"] == "positive"
+    assert raw_mounts[0][0]["event_bucket"] == "supply_shock"
+    # bucket_input 来自台账全量事实池前置过滤，热榜行（ths_hot）被排除。
     assert [item["title"] for item in captured["bucket_input"]] == ["白酒提价"]
     assert result.status == "normal"
     assert result.node4_v2_meta["version"] == "v2.0"
@@ -321,6 +331,8 @@ def test_v2_branch_uses_fact_sources_and_returns_v2_fields(monkeypatch, tmp_path
         "announcements": "ok",
         "commodity": "ok",
     }
+    assert result.node4_v2_meta["metrics"]["unmapped_rate"] == 0.0
+    assert result.commodity_signals == []
     assert len(result.major_events) == 1
     assert result.major_events[0].title == "白酒提价"
     assert result.board_events["880001"][0]["title"] == "白酒提价"
@@ -438,6 +450,8 @@ def test_board_news_evidence_projects_v2_events_and_alerts(monkeypatch, tmp_path
     assert positive_row["change_pct"] == -4.43
     assert positive_row["window_days"] == 4
     assert positive_row["evidence_ids"] == ["news:白酒提价"]
+    for key in ("novelty_type", "economic_driver", "driver_layer", "pricing_horizon"):
+        assert positive_row[key] == "unknown", key
 
     negative_row = evidence["880002"][0]
     assert negative_row["direction"] == "negative"
@@ -452,6 +466,8 @@ def test_board_news_evidence_projects_v2_events_and_alerts(monkeypatch, tmp_path
     assert negative_row["match_method"] == "node4_v2"
     assert negative_row["reviewed"] is False
     assert negative_row["evidence_ids"] == ["ann:2"]
+    for key in ("novelty_type", "economic_driver", "driver_layer", "pricing_horizon"):
+        assert negative_row[key] == "unknown", key
 
     assert result.node4_v2_meta["board_news_evidence_boards"] == 2
     assert result.node4_v2_meta["board_news_evidence_rows"] == 2
@@ -622,7 +638,13 @@ def test_negative_bucket_finish_reason_length_degrades_and_caps_impact(
     )
 
     assert step_calls == [
-        ("node4.bucket.negative_risk", pipeline.GOT_NODE4_NEGATIVE_MAX_TOKENS)
+        (
+            "node4.scan.batch.1",
+            max(
+                pipeline.GOT_NODE4_BUCKET_MAX_TOKENS,
+                pipeline.GOT_NODE4_NEGATIVE_MAX_TOKENS,
+            ),
+        )
     ]
     assert result.status == "degraded"
     # 正面供给事件本会推高 impact_score，但负面桶截断缺失时必须封顶 0
@@ -876,7 +898,7 @@ def test_bucket_llm_ok_empty_output_marks_truncated_and_degrades(
     node._call_llm_step = fake_step
     result, _ = _run(monkeypatch, tmp_path, node, patch_extract=False)
 
-    assert step_calls == ["node4.bucket.negative_risk"]
+    assert step_calls == ["node4.scan.batch.1"]
     assert result.status == "degraded"
     trace = json.loads(
         (tmp_path / "got_daily" / "20261208" / "node4_v2_trace.json").read_text(
@@ -917,3 +939,155 @@ def test_bucket_llm_fallback_empty_string_marks_truncated_and_degrades(
     assert neg_stats["truncated"] is True
     assert neg_stats["finish_reason"] == "empty_output"
     assert "empty_output" in neg_stats["llm_error"]
+
+
+def test_prefilter_single_mount_attribution_and_unmapped_rate(monkeypatch, tmp_path):
+    node = _fake_node([], [])
+    ledger_items = [
+        {"id": "news:m", "title": "Moderna宣布mRNA癌症疫苗II期临床达到主要终点", "source": "cls"},
+        {"id": "news:f", "title": "美联储宣布降息25个基点", "source": "sina"},
+        {"id": "news:ss", "title": "盘前大涨：三大指数齐升", "source": "cls"},
+        {"id": "news:oil", "title": "国际油价涨超3%", "source": "cls"},
+        {"id": "news:hot", "title": "热榜噪声", "source": "ths_hot"},
+    ]
+    event = _event(
+        "Moderna宣布mRNA癌症疫苗II期临床达到主要终点",
+        confidence=0.85,
+        board="880001",
+        event_bucket="supply_shock",
+        evidence_ids=["news:m"],
+        novelty_type="first_seen",
+        economic_driver="technology",
+        driver_layer="fundamental",
+        pricing_horizon="long_term",
+    )
+    bucket = _bucket(
+        "supply_shock",
+        [event],
+        batches=1,
+        parse_failures=0,
+        truncated_batches=0,
+    )
+    captured: dict = {}
+    raw_mounts: list[list] = []
+
+    result, _ = _run(
+        monkeypatch,
+        tmp_path,
+        node,
+        ledger_items=ledger_items,
+        buckets=[bucket],
+        merged=({"880001": [event]}, [], [event]),
+        extract_capture=captured,
+        raw_mounts=raw_mounts,
+    )
+
+    assert [item["title"] for item in captured["bucket_input"]] == [
+        "Moderna宣布mRNA癌症疫苗II期临床达到主要终点",
+        "美联储宣布降息25个基点",
+    ]
+    assert captured["negative_max_tokens"] == pipeline.GOT_NODE4_NEGATIVE_MAX_TOKENS
+    assert captured["negative_quota"] == pipeline.GOT_NODE4_NEGATIVE_QUOTA
+
+    # 一次性 mount_raw_news；归属回填到候选 item 副本。
+    assert len(raw_mounts) == 1
+    rows = {row["title"]: row for row in raw_mounts[0]}
+    self_row = rows["Moderna宣布mRNA癌症疫苗II期临床达到主要终点"]
+    assert self_row["board_codes"] == ["880001"]
+    assert self_row["direction"] == "positive"
+    assert self_row["event_bucket"] == "supply_shock"
+    fed_row = rows["美联储宣布降息25个基点"]
+    assert "board_codes" not in fed_row
+    assert len(rows) == 2
+
+    assert result.node4_v2_meta["metrics"]["unmapped_rate"] == 0.5
+    assert result.node4_v2_meta["unmapped_count"] == 1
+    assert result.node4_v2_meta["metrics"]["scan_batches"] == 1
+    trace = json.loads(
+        (tmp_path / "got_daily" / "20261208" / "node4_v2_trace.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert trace["metrics"]["unmapped_rate"] == 0.5
+    assert trace["counts"]["unmapped_rate"] == 0.5
+    assert trace["bucket_stats"][0]["batches"] == 1
+
+
+def test_mechanism_enums_flow_to_news_event_and_evidence(monkeypatch, tmp_path):
+    title = "Moderna宣布mRNA癌症疫苗II期临床达到主要终点"
+    node = _fake_node([{"id": "news:m", "title": title, "source": "cls"}], [])
+    event = _event(
+        title,
+        confidence=0.85,
+        board="880001",
+        event_bucket="earnings_breakthrough",
+        evidence_ids=["news:m"],
+        novelty_type="first_seen",
+        economic_driver="technology",
+        driver_layer="fundamental",
+        pricing_horizon="long_term",
+    )
+
+    result, _ = _run(
+        monkeypatch,
+        tmp_path,
+        node,
+        ledger_items=[{"id": "news:m", "title": title, "source": "cls"}],
+        buckets=[_bucket("earnings_breakthrough", [event])],
+        merged=({"880001": [event]}, [], [event]),
+    )
+
+    news_event = result.major_events[0]
+    assert news_event.novelty_type == "first_seen"
+    assert news_event.economic_driver == "technology"
+    assert news_event.driver_layer == "fundamental"
+    assert news_event.pricing_horizon == "long_term"
+    row = result.board_news_evidence["880001"][0]
+    assert row["novelty_type"] == "first_seen"
+    assert row["economic_driver"] == "technology"
+    assert row["driver_layer"] == "fundamental"
+    assert row["pricing_horizon"] == "long_term"
+
+
+def test_commodity_signals_are_separate_from_board_events(monkeypatch, tmp_path):
+    node = _fake_node([{"title": "raw", "source": "cls"}], [])
+    com = [
+        {
+            "title": "原油涨价",
+            "summary": "原油涨价",
+            "board_code": "880001",
+            "board_name": "白酒",
+            "direction": "positive",
+            "confidence": 0.8,
+            "event_bucket": "supply_shock",
+            "source_channel": "commodity_rule",
+        },
+        {
+            "title": "原油大跌",
+            "summary": "原油大跌",
+            "board_code": "880002",
+            "board_name": "半导体",
+            "direction": "negative",
+            "confidence": 0.8,
+            "event_bucket": "negative_risk",
+            "source_channel": "commodity_rule",
+        },
+    ]
+
+    result, _ = _run(monkeypatch, tmp_path, node, com=com)
+
+    assert result.commodity_signals == com
+    assert "880001" not in result.board_events
+    assert result.node4_v2_meta["commodity_signals"] == 2
+    negative_symbols = {
+        event["title"] for event in node._captured_negative
+        if event.get("source_channel") == "commodity_rule"
+    }
+    assert negative_symbols == {"原油大跌"}
+    trace = json.loads(
+        (tmp_path / "got_daily" / "20261208" / "node4_v2_trace.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert trace["inputs"]["commodity_signals"] == 2
+    assert trace["counts"]["commodity_signals"] == 2

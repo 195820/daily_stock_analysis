@@ -35,13 +35,23 @@ import os
 import tempfile
 import threading
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional
 
 from src.got.catalyst_config import GOT_NODE4_COMMODITY_HARD_EXCLUDE_PCT
 from src.got.indicators import clip
-from src.got.node6.evidence import BoardEvidence
+from src.got.node6.evidence import (
+    COMMODITY_SYNC_5D_RETURN_PCT,
+    MECHANISM_ENUM_DEFAULT,
+    MECHANISM_ENUM_FIELDS,
+    BoardEvidence,
+    board_mechanism_enums,
+    commodity_signal_priced_in,
+    commodity_signal_title,
+    commodity_signals_for,
+    detail_price_chg_5d,
+)
 from src.got.node6.identity import IdentityIndex
 from src.got.node6.output import role_for_lane
 from src.got.node6.policy import (
@@ -212,6 +222,64 @@ def _coerce_date(value: Any) -> date:
         return date.fromisoformat(str(value)[:10])
     except (TypeError, ValueError):
         return date.today()
+
+
+def _parse_date_value(value: Any) -> Optional[date]:
+    """可选日期解析（缺失/非法返回 None，不回落 today）。"""
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value or "").strip()
+    if len(text) >= 10:
+        try:
+            return date.fromisoformat(text[:10])
+        except ValueError:
+            return None
+    return None
+
+
+def _signed_trading_day_distance(target_date: date, event_date: date) -> int:
+    """as_of→event_date 带符号交易日距离（复用 catalyst_calendar 口径）。
+
+    0=当日，正=未来，负=过去；日历模块异常时回退工作日计数（纯函数零 IO）。
+    """
+    try:
+        from src.got.catalyst_calendar import (  # noqa: PLC0415
+            _signed_trading_day_distance as _distance,
+        )
+        return int(_distance(target_date, event_date))
+    except Exception:  # noqa: BLE001 — 工具函数缺失时回退工作日口径
+        if event_date == target_date:
+            return 0
+        step = timedelta(days=1)
+        if event_date > target_date:
+            count = 0
+            current = target_date + step
+            while current <= event_date:
+                if current.weekday() < 5:
+                    count += 1
+                current += step
+            return count
+        count = 0
+        current = target_date
+        while current > event_date:
+            if current.weekday() < 5:
+                count += 1
+            current -= step
+        return -count
+
+
+def _tk_label(days: Any) -> str:
+    """事件距离展示：T-5..T-1 / T0 / T+1..（未知返回空串）。"""
+    value = _clean_int(days)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return ""
+    if value == 0:
+        return "T0"
+    if value > 0:
+        return f"T-{int(value)}"
+    return f"T+{int(abs(value))}"
 
 
 def _short(text: Any, limit: int = 32) -> str:
@@ -477,10 +545,54 @@ def _commodity_hard_exclude(row: Any) -> bool:
     return abs(change) >= float(GOT_NODE4_COMMODITY_HARD_EXCLUDE_PCT)
 
 
+def _commodity_signals_for(
+    news: Any,
+    sector_code: str,
+    identity: Optional[IdentityIndex] = None,
+    state: Any = None,
+    feature: Any = None,
+    detail: Any = None,
+    phase: Optional[str] = None,
+) -> list[dict]:
+    """读取 `news.commodity_signals` 并按板块匹配，标注 `priced_in`。
+
+    相位取 Node3 state；板块 5 日收益取 `feature.detail.break_signals.price_chg_5d`
+    （或 detail.indicators 5 日收益）。同步大涨或 climax 标 `priced_in=True`。
+    """
+    resolved_phase = phase
+    if resolved_phase is None and state is not None:
+        resolved_phase = _capital_phase(state)
+    resolved_detail = detail if detail is not None else feature
+    return commodity_signals_for(
+        news,
+        sector_code,
+        identity,
+        phase=resolved_phase,
+        detail=resolved_detail,
+    )
+
+
 def _event_names(event: Any) -> list[str]:
     names = [_get(event, "sector")]
     names.extend(list(_get(event, "affected_sectors") or ()))
     return [str(name) for name in names if name]
+
+
+def _event_matches_board(
+    event: Any,
+    sector_code: str,
+    identity: Optional[IdentityIndex],
+) -> bool:
+    codes = [str(_get(event, "board_code") or "").strip()]
+    raw_codes = _get(event, "board_codes") or ()
+    if isinstance(raw_codes, str):
+        raw_codes = (raw_codes,)
+    codes.extend(str(code).strip() for code in raw_codes if str(code).strip())
+    if sector_code in codes:
+        return True
+    if _names_match_board(_event_names(event), sector_code, identity):
+        return True
+    return any(str(name).strip() == sector_code for name in _event_names(event))
 
 
 def _names_match_board(
@@ -570,6 +682,18 @@ def _negative_reasons(
         reason = f"negative_alert:{event_type}:{alert_id or sector_code}"
         if reason not in reasons:
             reasons.append(reason)
+    # 商品独立供数通道：负向极端（|change| >= 硬删阈值）才进板块硬删；
+    # 常规回撤不硬杀（仅留供数/证据参考），与正向防二次共振对称。
+    for signal in _commodity_signals_for(news, sector_code, identity):
+        direction = str(signal.get("direction") or "").strip().lower()
+        if direction != "negative":
+            continue
+        change = _num(signal.get("change_pct"))
+        if change is None or abs(change) < float(GOT_NODE4_COMMODITY_HARD_EXCLUDE_PCT):
+            continue
+        reason = f"negative_catalyst:{commodity_signal_title(signal)}"
+        if reason not in reasons:
+            reasons.append(reason)
     return reasons
 
 
@@ -652,17 +776,25 @@ def _positive_wake(
     sector_code: str,
     identity: Optional[IdentityIndex],
     policy: Node6V5Policy,
+    state: Any = None,
+    feature: Any = None,
 ) -> tuple[bool, list[str]]:
     """冷门唤醒：仅高置信（≥0.70）且实质（impact ≥ wake_min_impact）正向事件。
 
-    日历 / `board_news_evidence` / `board_events` 三源异构，同一事件可能同时
-    出现在多处：按规范化事件 token 与 `normalize_title` 归一化标题去重，
-    保持首次出现顺序，不改变 `(bool, details)` 返回契约。
+    日历 / `board_news_evidence` / `board_events` / `commodity_signals` 四源
+    异构，同一事件可能同时出现在多处：按规范化事件 token 与
+    `normalize_title` 归一化标题去重，保持首次出现顺序，不改变
+    `(bool, details)` 返回契约。
+
+    商品防二次共振：板块同期 5 日收益 >= `COMMODITY_SYNC_5D_RETURN_PCT` 或
+    Node3 相位为 `climax` 时，商品信号标 `priced_in`，不得叠加正向唤醒加分。
     """
     details: list[str] = []
     seen: set[str] = set()
     min_conf = float(policy.wake_min_confidence)
     min_impact = float(policy.wake_min_impact)
+    phase = _capital_phase(state)
+    price_5d = detail_price_chg_5d(feature)
 
     def _append(row: Any, display: str) -> None:
         keys = _wake_dedup_keys(row, display)
@@ -670,11 +802,18 @@ def _positive_wake(
             details.append(display)
         seen.update(keys)
 
+    def _priced_in_commodity(row: Any) -> bool:
+        return _is_commodity_evidence(row) and commodity_signal_priced_in(
+            row, phase=phase, price_chg_5d=price_5d,
+        )
+
     for event in _calendar_events(news):
         direction = str(_get(event, "direction", "") or "").lower()
         confidence = _num(_get(event, "confidence", 0.0)) or 0.0
         impact = _num(_get(event, "impact_level", 1)) or 1.0
         if direction != "positive" or confidence < min_conf or impact < min_impact:
+            continue
+        if _priced_in_commodity(event):
             continue
         if _names_match_board(_event_names(event), sector_code, identity):
             _append(event, str(_get(event, "title", "") or "positive_event"))
@@ -683,6 +822,8 @@ def _positive_wake(
         confidence = _num(row.get("confidence")) or 0.0
         impact = _num(row.get("impact", 1)) or 1.0
         if direction == "positive" and confidence >= min_conf and impact >= min_impact:
+            if _priced_in_commodity(row):
+                continue
             _append(
                 row,
                 str(row.get("title") or row.get("summary") or "positive_event"),
@@ -696,10 +837,35 @@ def _positive_wake(
         impact = 3 if confidence >= 0.8 else 2 if confidence >= 0.7 else 1
         if impact < min_impact:
             continue
+        if _priced_in_commodity(row):
+            continue
         _append(
             row,
             str(row.get("title") or row.get("summary") or "positive_event"),
         )
+    # 商品独立供数通道：仅在「商品先动、股票滞后」（未同步大涨且非 climax）时
+    # 参与唤醒；priced_in 的同步信号不重复加分。
+    for signal in _commodity_signals_for(
+        news, sector_code, identity, state=state, feature=feature,
+    ):
+        direction = str(signal.get("direction") or "").strip().lower()
+        if direction != "positive" or signal.get("priced_in"):
+            continue
+        confidence = _num(signal.get("confidence"))
+        if confidence is not None and confidence < min_conf:
+            continue
+        impact = _num(signal.get("impact_level"))
+        if impact is not None and impact < min_impact:
+            continue
+        title = commodity_signal_title(signal)
+        row = {
+            "event_id": (
+                f"commodity:{signal.get('root_code') or sector_code}:"
+                f"{signal.get('window_days')}:{signal.get('change_pct')}:{title}"
+            ),
+            "title": title,
+        }
+        _append(row, f"commodity:{title}")
     return bool(details), details
 
 
@@ -800,21 +966,37 @@ def _calendar_rows_for(
     news: Any,
     sector_code: str,
     identity: Optional[IdentityIndex],
+    as_of: Any = None,
 ) -> list[dict]:
     """催化剂日历 → 证据行；日历事件是唤醒/促升的直接触发源。
 
     日历事件可同时命中多个 `affected_sectors`，因此证据 token 必须带
     `sector_code` 后缀；否则富索引按全局 `setdefault` 只保留首个板块，
     第二个板块引用会被 `cross_board_dropped`。
+
+    T-k 状态机：行内补齐 `days_to_event`（as_of→event_date 带符号交易日距离，
+    0=当日，正=未来）与 `event_phase`（pre_run=T-5..T-1 / landing=T0 /
+    post_surprise=T+1 / far=更远 / past=更早）；`as_of` 缺省时仅消费事件
+    自带的 `days_to_event`（保持旧调用兼容且零隐式 IO）。
     """
     rows: list[dict] = []
+    as_of_date = _parse_date_value(as_of) if as_of is not None else None
     for event in _calendar_events(news):
-        if not _names_match_board(_event_names(event), sector_code, identity):
+        if not _event_matches_board(event, sector_code, identity):
             continue
         title = str(_get(event, "title") or "").strip()
         summary = str(_get(event, "summary") or title).strip()
         raw_event_id = str(_get(event, "event_id") or "").strip()
         token = raw_event_id or _title_token(title or summary)
+        event_date = _parse_date_value(_get(event, "event_date"))
+        if as_of_date is not None and event_date is not None:
+            days: Any = _signed_trading_day_distance(as_of_date, event_date)
+        else:
+            days = _clean_int(_get(event, "days_to_event"))
+        if days is not None:
+            event_phase = _phase_from_days(days)
+        else:
+            event_phase = str(_get(event, "event_phase") or "").strip() or None
         row = {
             "title": title,
             "summary": summary,
@@ -823,6 +1005,8 @@ def _calendar_rows_for(
                 _get(event, "event_date") or _get(event, "created_at") or ""
             )[:10],
             "direction": str(_get(event, "direction") or ""),
+            "days_to_event": days,
+            "event_phase": event_phase,
         }
         if token:
             row["event_id"] = f"{token}:{sector_code}"
@@ -1102,30 +1286,60 @@ def _event_timeline(
     news: Any,
     sector_code: str,
     identity: Optional[IdentityIndex],
+    as_of: Any = None,
 ) -> list[str]:
     """唤醒触发 + 推送事件 + AI 负面 + 台账历史 → 紧凑时间线（最多 8 行）。
 
     跨 cal/ferment/push/ai-/ledger 按规范化事件 token 与 `normalize_title`
-    去重（与 `_wake_dedup_keys` 同口径），保持既有行格式与最多 8 行上限。
+    去重（与 `_wake_dedup_keys` 同口径），保持既有行格式与最多 8 行上限；
+    日历行展示 T-k 标识（如 `cal:positive:T-2:标题` / `T0` / `T+1`）。
+
+    日历行若带 `days_to_event`，标题去重增加 T-k/日距离作用域：避免
+    `normalize_title` 去符号后把 `T-1事件` 与 `T+1事件` 误并为同一标题，
+    同时仍按原 title key 与跨源行（push/ai/ledger）去重。
     """
     lines: list[str] = []
-    seen: set[str] = set()
+    seen_tokens: set[str] = set()
+    seen_title_scopes: dict[str, set[Optional[str]]] = {}
 
-    def _append(row: Mapping[str, Any], raw_title: str, label: str) -> None:
+    def _append(
+        row: Mapping[str, Any],
+        raw_title: str,
+        label: str,
+        day_key: Optional[str] = None,
+    ) -> None:
         title = _short(raw_title or "")
         if not title:
             return
         keys = _wake_dedup_keys(row, raw_title or title)
-        if any(key in seen for key in keys):
+        title_keys = [key for key in keys if key.startswith("title:")]
+        token_keys = [key for key in keys if not key.startswith("title:")]
+        if any(key in seen_tokens for key in token_keys):
             return
-        seen.update(keys)
+        scope = day_key if title_keys else None
+        for title_key in title_keys:
+            scopes = seen_title_scopes.get(title_key)
+            if scopes is None:
+                continue
+            if scope is None:
+                return
+            if None in scopes or scope in scopes:
+                return
+        seen_tokens.update(token_keys)
+        for title_key in title_keys:
+            seen_title_scopes.setdefault(title_key, set()).add(scope)
         lines.append(f"{label}{title}")
 
-    for row in _calendar_rows_for(news, sector_code, identity):
+    for row in _calendar_rows_for(news, sector_code, identity, as_of=as_of):
+        label = f"cal:{row.get('direction') or 'neutral'}:"
+        tk = _tk_label(row.get("days_to_event"))
+        if tk:
+            label += f"{tk}:"
         _append(
             row,
             str(row.get("title") or ""),
-            f"cal:{row.get('direction') or 'neutral'}:",
+            label,
+            day_key=tk or None,
         )
     for row in _fermenting_rows_for(news, sector_code, identity):
         _append(
@@ -1264,11 +1478,22 @@ def _board_evidence_index(
                 "date": _row_date_text(row),
                 "summary": summary,
             }
+            for field_name in MECHANISM_ENUM_FIELDS:
+                value = str(row.get(field_name) or "").strip()
+                if value:
+                    entry[field_name] = value
+            for field_name in ("days_to_event", "event_phase"):
+                value = row.get(field_name)
+                if value not in (None, ""):
+                    entry[field_name] = value
             candidates.setdefault(token, []).append(
                 (_EVIDENCE_KIND_PRIORITY[kind], f"{kind}:{token}", entry)
             )
 
-    _collect("news", _calendar_rows_for(news, sector_code, identity))
+    _collect(
+        "news",
+        _calendar_rows_for(news, sector_code, identity, as_of=as_of),
+    )
     _collect("news", _fermenting_rows_for(news, sector_code, identity))
     _collect("news", _ai_rows_for(news, sector_code, identity))
     _collect(
@@ -2006,13 +2231,16 @@ def _lookup_text(row: Any, *keys: str) -> str:
 
 
 def _phase_from_days(days: Any) -> Optional[str]:
+    """T-k 三段状态机：T-5..T-1 pre_run / T0 landing / T+1 post_surprise。"""
     value = _clean_int(days)
-    if not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     if 1 <= value <= 5:
         return "pre_run"
-    if -1 <= value <= 0:
+    if value == 0:
         return "landing"
+    if value == -1:
+        return "post_surprise"
     if value > 5:
         return "far"
     return "past"
@@ -2099,15 +2327,12 @@ def _lead_lag_rows(
     news: Any,
     sector_code: str,
     identity: Optional[IdentityIndex],
+    as_of: Any = None,
 ) -> list[Any]:
     rows: list[Any] = []
     for key in ("board_ledger_evidence", "board_news_evidence", "board_events"):
         rows.extend(_rows_for_board(_get(news, key) or {}, sector_code, identity))
-    for event in _calendar_events(news):
-        if str(_get(event, "board_code") or "").strip() == sector_code:
-            rows.append(event)
-        elif _names_match_board(_event_names(event), sector_code, identity):
-            rows.append(event)
+    rows.extend(_calendar_rows_for(news, sector_code, identity, as_of=as_of))
     return rows
 
 
@@ -2148,9 +2373,13 @@ def _lead_lag(
 ) -> dict:
     """结构化时序证据：价格领先/资金先确认/消息先早期/不明（确定性规则）。
 
+    纯函数零 DB/网络 IO：只读证据行已带 `priced_in / sector_excess_return_pct /
+    trading_days_since_first_seen`（orchestrator/Phase 1 预注入，缺失保持 None）。
+
     优先级（文档化、单义）：price_ahead_priced_in > news_first_early >
     capital_first_confirm > unclear：
-    - price_ahead_priced_in：priced_in=true，或 excess>=8% 且 news_age>=3；
+    - price_ahead_priced_in：priced_in=true（已有字段优先），或缺失时由预计算
+      `trading_days>=3 and excess>=8.0` 推导；
     - news_first_early：新鲜消息（age<=1）/日历 pre_run/ferment/正向证据，
       且资金仍 silent/probing（或缺失）、未 priced_in；
     - capital_first_confirm：资金 confirming/climax 且 dwell>=2 或
@@ -2174,7 +2403,7 @@ def _lead_lag(
     event_candidates: list[tuple[float, Any, Optional[str]]] = []
     early_positive = False
 
-    for row in _lead_lag_rows(news, sector_code, identity):
+    for row in _lead_lag_rows(news, sector_code, identity, as_of):
         age = _num(_get(row, "trading_days_since_first_seen"))
         if age is None:
             age = _num(_get(row, "days_since_first_seen"))
@@ -2199,10 +2428,18 @@ def _lead_lag(
 
     news_age = _clean_int(min(news_ages)) if news_ages else None
     excess = max(excess_values) if excess_values else None
+    priced_by_precomputed = (
+        excess is not None
+        and news_age is not None
+        and excess >= 8.0
+        and news_age >= 3
+    )
     if any(priced_flags):
         priced_in: Optional[bool] = True
     elif priced_flags:
         priced_in = False
+    elif priced_by_precomputed:
+        priced_in = True
     else:
         priced_in = None
 
@@ -2226,15 +2463,7 @@ def _lead_lag(
             or _is_confirm_transition(transition)
         )
     )
-    price_ahead = (
-        priced_in is True
-        or (
-            excess is not None
-            and news_age is not None
-            and excess >= 8.0
-            and news_age >= 3
-        )
-    )
+    price_ahead = priced_in is True or priced_by_precomputed
 
     if price_ahead:
         tag = LEAD_LAG_TAG_PRICED_IN
@@ -2432,7 +2661,9 @@ def _build_core(
                 active_covered += 1
 
         # D4：消息权拉平——任何 314 板块都计算 confirm/wake，不再看证据分。
-        woke, wake_reasons = _positive_wake(news, code, identity, policy)
+        woke, wake_reasons = _positive_wake(
+            news, code, identity, policy, state=state, feature=feature,
+        )
         if not woke:
             cluster = _fermenting_wake(news, code, identity)
             if cluster:
@@ -2652,6 +2883,8 @@ def _build_core(
         try:
             from src.got.node4.pull import pull_for_boards  # noqa: PLC0415
 
+            # 纯函数红线：不传任何会抓行情的 return_provider；已计价字段仅
+            # 消费 orchestrator 预注入的 precomputed 行，缺失保持 None。
             ledger_pull = pull_for_boards(
                 news, pull_codes, as_of_date,
             )
@@ -2699,7 +2932,7 @@ def _build_core(
             feature=row.detail,
         )
         lead_lag_tags[row.code] = str(lead_lag.get("tag") or "") or None
-        timeline = _event_timeline(news, row.code, identity)
+        timeline = _event_timeline(news, row.code, identity, as_of=as_of_date)
         if timeline:
             timelines[row.code] = timeline
         board = BoardEvidence(
@@ -2844,6 +3077,8 @@ def _verify_cards(
     intels: Iterable[SectorIntel],
     timelines: Mapping[str, list[str]],
     states: Mapping[str, Any],
+    news: Any = None,
+    identity: Optional[IdentityIndex] = None,
 ) -> list[dict]:
     cards: list[dict] = []
     for intel in intels:
@@ -2861,6 +3096,15 @@ def _verify_cards(
         lead_lag_tag = ""
         if isinstance(intel.lead_lag, Mapping):
             lead_lag_tag = str(intel.lead_lag.get("tag") or "").strip()
+        if news is not None:
+            mechanism = board_mechanism_enums(
+                news, intel.sector_code, identity,
+            )
+        else:
+            mechanism = {
+                field_name: MECHANISM_ENUM_DEFAULT
+                for field_name in MECHANISM_ENUM_FIELDS
+            }
         cards.append({
             "board_code": intel.sector_code,
             "board_name": intel.sector_name,
@@ -2874,6 +3118,18 @@ def _verify_cards(
             "up_breadth": _num(_get(layer1, "up_breadth")),
             "amt_share_delta_3d": _num(_get(layer1, "amt_share_delta_3d")),
             "lead_lag": lead_lag_tag or None,
+            "novelty_type": mechanism.get(
+                "novelty_type", MECHANISM_ENUM_DEFAULT,
+            ),
+            "economic_driver": mechanism.get(
+                "economic_driver", MECHANISM_ENUM_DEFAULT,
+            ),
+            "driver_layer": mechanism.get(
+                "driver_layer", MECHANISM_ENUM_DEFAULT,
+            ),
+            "pricing_horizon": mechanism.get(
+                "pricing_horizon", MECHANISM_ENUM_DEFAULT,
+            ),
         })
     return cards
 
@@ -3051,6 +3307,8 @@ def _apply_verify(
         actionable,
         result.meta.get("event_timeline") or {},
         states,
+        news=news,
+        identity=identity,
     )
     allowed_codes = [card["board_code"] for card in cards]
     allowed_evidence_ids: list[str] = []
@@ -3084,7 +3342,7 @@ def _apply_verify(
             if evidence_id not in allowed_evidence_ids:
                 allowed_evidence_ids.append(evidence_id)
             evidence_index.setdefault(evidence_id, meta)
-        for line in _event_timeline(news, code, identity):
+        for line in _event_timeline(news, code, identity, as_of=as_of):
             events.append({"board_code": code, "fact": line})
 
     capital_summary = _capital_summary(capital, allowed_codes)

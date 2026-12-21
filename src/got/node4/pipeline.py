@@ -24,7 +24,6 @@ from typing import Any, Callable, Iterable, Mapping, Optional
 
 from src.got.catalyst_config import (
     GOT_NODE4_ANNOUNCEMENTS_ENABLED,
-    GOT_NODE4_BUCKET_ITEM_CAP,
     GOT_NODE4_BUCKET_MAX_TOKENS,
     GOT_NODE4_COMMODITY_ENABLED,
     GOT_NODE4_COMMODITY_THRESHOLD_PCT,
@@ -35,10 +34,16 @@ from src.got.catalyst_config import (
     GOT_NODE4_NEGATIVE_QUOTA,
 )
 from src.got.news_attribution import load_raw_news
+from src.got.news_feeds import _deduplicate
 from src.got.node4.announcements import build_announcement_feed
 from src.got.node4.buckets import (
+    DRIVER_LAYERS,
+    ECONOMIC_DRIVERS,
+    NOVELTY_TYPES,
+    PRICING_HORIZONS,
     BucketExtractionResult,
     BucketLLMError,
+    _assign_item_ids,
     extract_buckets,
     merge_bucket_events,
 )
@@ -52,6 +57,11 @@ from src.got.node4.ledger import (
     ledger_total_items,
     mount_events,
     mount_raw_news,
+)
+from src.got.node4.lexicon import (
+    detect_direction,
+    is_commodity_price_digest_title,
+    is_macro_digest_title,
 )
 from src.got.node4.negative import (
     SCOPE_KEYS,
@@ -97,6 +107,12 @@ def _direction(event: Mapping[str, Any]) -> str:
     return text if text in ("positive", "negative", "neutral") else "neutral"
 
 
+def _enum_or_unknown(value: Any, allowed: tuple[str, ...]) -> str:
+    """机制枚举白名单接地；缺失/非法归一为 ``unknown``。"""
+    text = str(value or "").strip().lower()
+    return text if text in allowed else "unknown"
+
+
 #: 事实池排除的热榜/情绪源（四桶抽取只吃事实源，避免热榜噪声占配额）。
 HOTLIST_SOURCES = frozenset({"newsnow", "nga_forum", "ths_hot", "NGA论坛", "同花顺热榜"})
 _HOTLIST_SOURCES_CACHE: Optional[frozenset[str]] = None
@@ -127,6 +143,123 @@ def _is_hotlist_item(item: Any) -> bool:
         if value in sources or value.startswith("intelligence_newsnow"):
             return True
     return False
+
+
+def _item_direction(item: Mapping[str, Any]) -> str:
+    """条目方向：优先显式 direction，否则按标题+摘要词频判定。"""
+    explicit = str(item.get("direction") or "").strip().lower()
+    if explicit in ("positive", "negative", "neutral"):
+        return explicit
+    text = (
+        f"{item.get('title') or ''} "
+        f"{item.get('summary') or item.get('snippet') or ''}"
+    ).strip()
+    try:
+        derived = detect_direction(text)
+    except Exception:  # noqa: BLE001 — 方向旁路失败按中性分组
+        derived = "neutral"
+    return derived if derived in ("positive", "negative", "neutral") else "neutral"
+
+
+def _item_completeness(item: Mapping[str, Any]) -> int:
+    """字段完整度（用于同方向去重时优先保留字段更完整的条目）。"""
+    return sum(
+        1 for value in item.values() if value not in (None, "", [], {}, (), set())
+    )
+
+
+def _prefilter_bucket_input(items: Iterable[Any]) -> list[dict[str, Any]]:
+    """bucket_input 前置处理：热榜/宏观综述/纯期货涨跌播报过滤 + 同方向去重。
+
+    去重与 ``news_feeds._deduplicate`` 协同但按方向分组，避免跨方向误合并；
+    输入条目一律浅拷贝，不修改采集/台账回读对象。
+    """
+    filtered: list[dict[str, Any]] = []
+    for item in items or []:
+        if not isinstance(item, Mapping):
+            continue
+        if _is_hotlist_item(item):
+            continue
+        title = str(item.get("title") or "").strip()
+        if not title:
+            continue
+        if is_macro_digest_title(title):
+            continue
+        if is_commodity_price_digest_title(title):
+            continue
+        filtered.append(dict(item))
+
+    groups: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+    for index, item in enumerate(filtered):
+        groups.setdefault(_item_direction(item), []).append((index, item))
+    kept_ids: set[int] = set()
+    for group in groups.values():
+        ordered = sorted(
+            group,
+            key=lambda pair: (-_item_completeness(pair[1]), pair[0]),
+        )
+        deduped = _deduplicate([item for _, item in ordered])
+        for item in deduped:
+            kept_ids.add(id(item))
+    return [item for item in filtered if id(item) in kept_ids]
+
+
+def _apply_scan_attribution(
+    bucket_input: list[dict[str, Any]],
+    normalized: Iterable[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], float, int]:
+    """把扫描事件按 evidence_ids 回填到候选 item 副本，并计算 unmapped_rate。
+
+    返回 ``(candidate_rows, unmapped_rate, unmapped_count)``；候选行仍保留未映射项，
+    以便台账落 unmapped 行。
+    """
+    pairs = _assign_item_ids(bucket_input)
+    attribution: dict[str, dict[str, Any]] = {}
+    for event in normalized or []:
+        if not isinstance(event, Mapping):
+            continue
+        codes = _board_codes(event)
+        direction = _direction(event)
+        bucket = str(
+            event.get("event_bucket") or event.get("signal_bucket") or ""
+        ).strip()
+        for item_id in _evidence_ids(event.get("evidence_ids")):
+            entry = attribution.setdefault(
+                item_id, {"board_codes": [], "direction": None, "event_bucket": None}
+            )
+            for code in codes:
+                if code not in entry["board_codes"]:
+                    entry["board_codes"].append(code)
+            if not entry["direction"] or (
+                entry["direction"] == "neutral" and direction != "neutral"
+            ):
+                entry["direction"] = direction
+            if bucket and not entry["event_bucket"]:
+                entry["event_bucket"] = bucket
+
+    mapped_ids: set[str] = set()
+    candidates: list[dict[str, Any]] = []
+    for item_id, item in pairs:
+        copy = dict(item)
+        info = attribution.get(item_id)
+        if info:
+            codes = list(info.get("board_codes") or [])
+            if codes:
+                copy["board_code"] = codes[0]
+                copy["board_codes"] = codes
+                mapped_ids.add(item_id)
+            if info.get("direction"):
+                copy["direction"] = info["direction"]
+            if info.get("event_bucket"):
+                copy["event_bucket"] = info["event_bucket"]
+        if copy.get("board_code") or copy.get("board_codes"):
+            mapped_ids.add(item_id)
+        candidates.append(copy)
+
+    total = len(pairs)
+    unmapped = max(0, total - sum(1 for item_id, _ in pairs if item_id in mapped_ids))
+    unmapped_rate = (unmapped / total) if total else 0.0
+    return candidates, unmapped_rate, unmapped
 
 
 def _load_watchlist() -> list[str]:
@@ -294,6 +427,10 @@ def _to_news_event(
         evidence_tier="confirmed" if source_channel == "structured_announcement" else "reported",
         catalyst_weight=weight_fn(impact_level, sentiment),
         catalyst_onset_days=None,
+        novelty_type=str(event.get("novelty_type") or "").strip() or None,
+        economic_driver=str(event.get("economic_driver") or "").strip() or None,
+        driver_layer=str(event.get("driver_layer") or "").strip() or None,
+        pricing_horizon=str(event.get("pricing_horizon") or "").strip() or None,
     )
 
 
@@ -329,28 +466,47 @@ def _impact_score(node: Any, events: Iterable[NewsEvent]) -> float:
 def _bucket_metrics(
     results: Iterable[BucketExtractionResult],
 ) -> tuple[dict[str, int], dict[str, float | int]]:
+    result_list = list(results or [])
     bucket_counts: dict[str, int] = {}
     calls = 0
     truncated_calls = 0
+    parse_failures = 0
     invalid_refs = 0
     output_items = 0
     evidence_dropped = 0
-    for result in results or []:
+    first_stats: dict[str, Any] = {}
+    for index, result in enumerate(result_list):
         stats = result.stats or {}
+        if index == 0:
+            first_stats = stats
         bucket_counts[result.bucket] = len(result.events or [])
-        if int(stats.get("input_items") or 0) > 0:
-            calls += 1
-            if stats.get("truncated"):
-                truncated_calls += 1
         invalid_refs += int(stats.get("invalid_board_refs") or 0)
         output_items += int(stats.get("output_items") or 0)
         evidence_dropped += int(stats.get("dropped_evidence") or 0)
-    metrics = {
+
+    if "batches" in first_stats:
+        calls = int(first_stats.get("batches") or 0)
+        truncated_calls = int(first_stats.get("truncated_batches") or 0)
+        parse_failures = int(first_stats.get("parse_failures") or 0)
+    else:
+        # 兼容旧单桶 stats（无 batches 字段）：按 input_items>0 的桶计调用数。
+        for result in result_list:
+            stats = result.stats or {}
+            if int(stats.get("input_items") or 0) > 0:
+                calls += 1
+                if stats.get("truncated"):
+                    truncated_calls += 1
+                if not stats.get("parse_ok"):
+                    parse_failures += 1
+    metrics: dict[str, float | int] = {
         "llm_truncation_rate": (truncated_calls / calls) if calls else 0.0,
         "board_hallucination_rate": (
             invalid_refs / max(1, invalid_refs + output_items)
         ),
         "evidence_dropped": evidence_dropped,
+        "scan_batches": calls,
+        "parse_failures": parse_failures,
+        "truncated_batches": truncated_calls,
     }
     return bucket_counts, metrics
 
@@ -429,6 +585,18 @@ def _build_board_news_evidence(
                 "window_days": event.get("window_days"),
                 "evidence_ids": _evidence_ids(event.get("evidence_ids")),
                 "summary": str(event.get("summary") or title).strip(),
+                "novelty_type": _enum_or_unknown(
+                    event.get("novelty_type"), NOVELTY_TYPES
+                ),
+                "economic_driver": _enum_or_unknown(
+                    event.get("economic_driver"), ECONOMIC_DRIVERS
+                ),
+                "driver_layer": _enum_or_unknown(
+                    event.get("driver_layer"), DRIVER_LAYERS
+                ),
+                "pricing_horizon": _enum_or_unknown(
+                    event.get("pricing_horizon"), PRICING_HORIZONS
+                ),
             })
 
     for alert in alerts or []:
@@ -473,6 +641,18 @@ def _build_board_news_evidence(
                 "reviewed": False,
                 "evidence_ids": alert_evidence_ids,
                 "summary": summary,
+                "novelty_type": _enum_or_unknown(
+                    alert.get("novelty_type"), NOVELTY_TYPES
+                ),
+                "economic_driver": _enum_or_unknown(
+                    alert.get("economic_driver"), ECONOMIC_DRIVERS
+                ),
+                "driver_layer": _enum_or_unknown(
+                    alert.get("driver_layer"), DRIVER_LAYERS
+                ),
+                "pricing_horizon": _enum_or_unknown(
+                    alert.get("pricing_horizon"), PRICING_HORIZONS
+                ),
             })
     return evidence
 
@@ -525,23 +705,12 @@ async def run_v2(
         ledger_items = []
     if not ledger_items:
         ledger_items = list(raw_pool or [])
-    try:
-        mount_raw_news(ledger_items, vocab, as_of)
-    except Exception as exc:  # noqa: BLE001 — 台账 fail-open
-        logger.warning("[Node 4 v2] 原始新闻挂载失败（已忽略）: %s", exc)
-    if raw_pool:
-        try:
-            # 二次 UPSERT：raw_pool 带 snippet，补齐台账 items 的 summary/板块匹配；
-            # item_id/board/kind 相同，不产生重复行。
-            mount_raw_news(raw_pool, vocab, as_of)
-        except Exception as exc:  # noqa: BLE001 — 台账 fail-open
-            logger.warning("[Node 4 v2] 原始新闻补挂载失败（已忽略）: %s", exc)
 
-    # 四桶抽取吃当日全量事实池（node4_raw_news），排除热榜/论坛/情绪源；
-    # 空池回退 raw_pool（再退 raw_news），cap 仍由 route_news_to_buckets 兜底。
-    bucket_input = [item for item in ledger_items if not _is_hotlist_item(item)]
+    # bucket_input 前置：热榜/宏观综述/纯期货涨跌播报过滤 + 同方向标题聚类去重。
+    # 不再先 mount_raw_news 落 unmapped 再补挂：等批扫归属完成后一次性挂载候选行。
+    bucket_input = _prefilter_bucket_input(ledger_items)
     if not bucket_input:
-        bucket_input = list(raw_pool or raw_news or [])
+        bucket_input = _prefilter_bucket_input(list(raw_pool or raw_news or []))
 
     # ── c. 公告 / 商品事实源（并行，各自 fail-open） ──
     async def _safe_feed(factory: Callable[..., Any], *args: Any, **kwargs: Any) -> tuple[list[dict[str, Any]], str]:
@@ -587,6 +756,7 @@ async def run_v2(
     )
     ann_events = list(ann_events or [])
     com_events = list(com_events or [])
+    commodity_signals = list(com_events)
     blocked_symbols = _blocked_symbols(ann_events)
     if ann_events:
         try:
@@ -661,14 +831,13 @@ async def run_v2(
             bucket_input,
             vocab,
             llm_call,
-            cap=GOT_NODE4_BUCKET_ITEM_CAP,
             max_tokens=GOT_NODE4_BUCKET_MAX_TOKENS,
             negative_max_tokens=GOT_NODE4_NEGATIVE_MAX_TOKENS,
             negative_quota=GOT_NODE4_NEGATIVE_QUOTA,
             as_of=as_of,
         )
     except Exception as exc:  # noqa: BLE001 — 抽取整体失败只降级
-        logger.warning("[Node 4 v2] 四桶抽取失败（降级空结果）: %s", exc)
+        logger.warning("[Node 4 v2] 全量批扫抽取失败（降级空结果）: %s", exc)
         bucket_results = []
         bucket_extract_failed = True
     bucket_results = list(bucket_results or [])
@@ -682,7 +851,15 @@ async def run_v2(
     macro_events_raw = macro_events_raw or []
     normalized = list(normalized or [])
 
-    # ── e. 桶事件入账 + 负面门禁 ──
+    # ── e. 候选原始行一次性入账（含扫描归属回填/unmapped）+ 桶事件入账 + 负面门禁 ──
+    candidate_rows, unmapped_rate, unmapped_count = _apply_scan_attribution(
+        bucket_input, normalized
+    )
+    if candidate_rows:
+        try:
+            mount_raw_news(candidate_rows, vocab, as_of)
+        except Exception as exc:  # noqa: BLE001 — 台账 fail-open
+            logger.warning("[Node 4 v2] 候选原始新闻挂载失败（已忽略）: %s", exc)
     if normalized:
         try:
             mount_events(normalized, vocab, as_of, event_kind=EVENT_KIND_BUCKET)
@@ -801,11 +978,7 @@ async def run_v2(
         if kept:
             board_events[str(board_code)] = kept
     by_code = getattr(vocab, "by_code", {}) or {}
-    for event in com_events:
-        code = str(event.get("board_code") or "").strip()
-        if not code or code not in by_code:
-            continue
-        board_events.setdefault(code, []).append(event)
+    # 商品事件改走独立 commodity_signals 通道，不再混入 board_events（防二次共振）。
 
     macro_events: list[dict[str, Any]] = []
     seen_macro: set[str] = set()
@@ -884,6 +1057,7 @@ async def run_v2(
 
     # ── k. 质量字段 ──
     bucket_counts, metrics = _bucket_metrics(bucket_results)
+    metrics["unmapped_rate"] = float(unmapped_rate)
     feed_status = {"announcements": ann_status, "commodity": com_status}
     commodity_feed_detail: dict[str, Any] = {
         "raw_rows": 0,
@@ -950,6 +1124,9 @@ async def run_v2(
         "raw_pool_items": len(raw_pool or []),
         "ledger_items": len(ledger_items),
         "bucket_input_items": len(bucket_input),
+        "commodity_signals": len(commodity_signals),
+        "unmapped_count": int(unmapped_count),
+        "unmapped_rate": float(unmapped_rate),
         "board_news_evidence_boards": len(board_news_evidence),
         "board_news_evidence_rows": board_news_evidence_rows,
     }
@@ -968,6 +1145,7 @@ async def run_v2(
                     "announcements": len(ann_events),
                     "commodity": len(com_events),
                 },
+                "commodity_signals": len(commodity_signals),
                 "feeds_detail": feed_detail,
             },
             "vocab": {
@@ -978,12 +1156,18 @@ async def run_v2(
                 {
                     "bucket": result.bucket,
                     "input_items": (result.stats or {}).get("input_items"),
+                    "raw_items": (result.stats or {}).get("raw_items"),
                     "output_items": (result.stats or {}).get("output_items"),
+                    "batches": (result.stats or {}).get("batches"),
                     "parse_ok": (result.stats or {}).get("parse_ok"),
+                    "parse_failures": (result.stats or {}).get("parse_failures"),
                     "truncated": (result.stats or {}).get("truncated"),
+                    "truncated_batches": (result.stats or {}).get("truncated_batches"),
                     "invalid_board_refs": (result.stats or {}).get("invalid_board_refs"),
                     "dropped_evidence": (result.stats or {}).get("dropped_evidence"),
                     "dropped_invalid_board": (result.stats or {}).get("dropped_invalid_board"),
+                    "unmapped_count": (result.stats or {}).get("unmapped_count"),
+                    "unmapped_rate": (result.stats or {}).get("unmapped_rate"),
                     "llm_error": (result.stats or {}).get("llm_error"),
                     "finish_reason": (result.stats or {}).get("finish_reason"),
                     "quota_trimmed": (result.stats or {}).get("quota_trimmed"),
@@ -995,6 +1179,9 @@ async def run_v2(
                 "major_events": len(major_events),
                 "board_events": sum(len(items) for items in board_events.values()),
                 "macro_events": len(macro_events),
+                "commodity_signals": len(commodity_signals),
+                "unmapped_count": int(unmapped_count),
+                "unmapped_rate": float(unmapped_rate),
                 "board_news_evidence_boards": len(board_news_evidence),
                 "board_news_evidence_rows": board_news_evidence_rows,
             },
@@ -1021,6 +1208,7 @@ async def run_v2(
         negative_alerts=alerts,
         fermenting_clusters=clusters,
         macro_events=macro_events,
+        commodity_signals=commodity_signals,
         board_ledger_evidence={},
         node4_v2_meta=node4_v2_meta,
         blocked_symbols=blocked_symbols,

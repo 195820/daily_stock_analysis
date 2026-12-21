@@ -753,6 +753,22 @@ class NewsEvent(BaseModel):
         default_factory=list,
         description="支撑该事件的输入条目 ID（必须是 prompt 输入集合的子集）",
     )
+    novelty_type: Optional[str] = Field(
+        default=None,
+        description="机制枚举：first_seen / recurring / escalation / unknown",
+    )
+    economic_driver: Optional[str] = Field(
+        default=None,
+        description="经济驱动枚举：demand / supply / cost / policy / technology / risk / unknown",
+    )
+    driver_layer: Optional[str] = Field(
+        default=None,
+        description="驱动层枚举：fundamental / policy / liquidity / sentiment / unknown",
+    )
+    pricing_horizon: Optional[str] = Field(
+        default=None,
+        description="定价周期枚举：intraday / short_term / medium_term / long_term / unknown",
+    )
 
 
 class CatalystEvent(BaseModel):
@@ -852,6 +868,10 @@ class NewsContext(BaseModel):
     macro_events: list[dict] = Field(
         default_factory=list,
         description="宏观/政策桶事件（无板块归属，供 regime 与日历消费）",
+    )
+    commodity_signals: list[dict] = Field(
+        default_factory=list,
+        description="商品独立供数字段（由 node4 商品通道产出，不混入 board_events）",
     )
     board_ledger_evidence: dict[str, list[dict]] = Field(
         default_factory=dict,
