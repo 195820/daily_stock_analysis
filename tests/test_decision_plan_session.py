@@ -686,19 +686,78 @@ def test_reconcile_base_sell_delta_marks_executed_or_partial(
         assert check.query(TradePlanRecord).one().execution_status == expected_status
 
 
-def test_reconcile_base_sell_unchanged_cancelled_without_snapshot_timestamp(
+def test_reconcile_base_sell_unchanged_stays_pending_until_updated_or_valid_until(
     isolated_db,
 ) -> None:
-    """4700→4700 未变且无快照时间戳：快照可信即直接 cancelled（未变即 cancelled）。"""
-    _seed_base_sell_plan(isolated_db)
-    as_of = date(2026, 10, 27)
+    """4700→4700 未变且快照未更新、未到期：保持 pending；到达 valid_until 才 cancelled。"""
+    _seed_base_sell_plan(
+        isolated_db,
+        plan_date=date(2026, 10, 26),
+        valid_until=date(2026, 10, 29),
+        created_at=datetime(2026, 10, 26, 13, 30),
+    )
 
-    updated = reconcile(as_of, {"600001": 4700})
+    # 无快照时间戳且未到期 → 保持 pending
+    updated = reconcile(date(2026, 10, 27), {"600001": 4700})
+    assert updated == []
+    with isolated_db.get_session() as check:
+        assert check.query(TradePlanRecord).one().execution_status == "pending"
 
+    # 快照时间戳不晚于计划创建时间且未到期 → 保持 pending
+    updated_stale = reconcile(
+        date(2026, 10, 27),
+        {"600001": 4700, "__snapshot_updated_at__": "2026-10-26T13:30:00"},
+    )
+    assert updated_stale == []
+    with isolated_db.get_session() as check:
+        assert check.query(TradePlanRecord).one().execution_status == "pending"
+
+    # 到达 valid_until 仍未变 → cancelled
+    updated_due = reconcile(date(2026, 10, 29), {"600001": 4700})
+    assert len(updated_due) == 1
+    assert updated_due[0].execution_status == "cancelled"
+    with isolated_db.get_session() as check:
+        assert check.query(TradePlanRecord).one().execution_status == "cancelled"
+
+
+def test_reconcile_base_sell_unchanged_cancelled_when_snapshot_newer(
+    isolated_db,
+) -> None:
+    """4700→4700 未变但快照更新时间晚于计划创建时间：直接判 cancelled。"""
+    _seed_base_sell_plan(
+        isolated_db,
+        plan_date=date(2026, 10, 26),
+        valid_until=date(2026, 10, 29),
+        created_at=datetime(2026, 10, 26, 13, 30),
+    )
+
+    updated = reconcile(
+        date(2026, 10, 27),
+        {"600001": 4700},
+        snapshot_updated_at=datetime(2026, 10, 27, 9, 45),
+    )
     assert len(updated) == 1
     assert updated[0].execution_status == "cancelled"
     with isolated_db.get_session() as check:
         assert check.query(TradePlanRecord).one().execution_status == "cancelled"
+
+
+def test_reconcile_base_sell_unchanged_expired_after_valid_until(
+    isolated_db,
+) -> None:
+    """4700→4700 未变且已超过 valid_until：判 expired。"""
+    _seed_base_sell_plan(
+        isolated_db,
+        plan_date=date(2026, 10, 26),
+        valid_until=date(2026, 10, 29),
+        created_at=datetime(2026, 10, 26, 13, 30),
+    )
+
+    updated = reconcile(date(2026, 10, 30), {"600001": 4700})
+    assert len(updated) == 1
+    assert updated[0].execution_status == "expired"
+    with isolated_db.get_session() as check:
+        assert check.query(TradePlanRecord).one().execution_status == "expired"
 
 
 @pytest.mark.parametrize(

@@ -169,17 +169,22 @@ def _news(
     negative_alerts: list | None = None,
     fermenting_clusters: list | None = None,
     ledger_codes: list[str] | None = None,
+    ledger_evidence: dict | None = None,
     commodity_signals: list | None = None,
 ) -> SimpleNamespace:
-    ledger = {
-        code: [{
-            "item_id": f"{code}-id",
-            "title": f"{code} 台账",
-            "direction": "positive",
-            "confidence": 0.6,
-        }]
-        for code in (ledger_codes or [])
-    }
+    ledger = (
+        dict(ledger_evidence)
+        if ledger_evidence is not None
+        else {
+            code: [{
+                "item_id": f"{code}-id",
+                "title": f"{code} 台账",
+                "direction": "positive",
+                "confidence": 0.6,
+            }]
+            for code in (ledger_codes or [])
+        }
+    )
     return SimpleNamespace(
         catalyst_calendar=SimpleNamespace(events=list(events or [])),
         board_news_evidence=dict(board_evidence or {}),
@@ -3027,3 +3032,55 @@ def test_evidence_package_carries_mechanism_enums_and_commodity_catalyst():
     assert synced.terms["catalyst"] == pytest.approx(0.5)
     assert synced.match_meta["catalyst"]["commodity_signals"] == 1
     assert synced.match_meta["catalyst"]["commodity_priced_in"] == 1
+
+
+def test_lead_lag_precomputed_priced_in_is_evaluated_per_row():
+    """预计算 priced_in 兜底推导必须按单行判定，防止多行间 age/excess 错配。"""
+    sector = _sector("B1", "甲")
+    state = _state("B1", "probing")
+
+    # 场景 1：老催化 (age=5, excess=10.0) + 今日新消息 (age=0, excess=None) → 仍判 priced_in
+    news_old_priced = _news(
+        ledger_evidence={
+            "B1": [
+                {
+                    "title": "老催化已涨",
+                    "direction": "positive",
+                    "trading_days_since_first_seen": 5,
+                    "sector_excess_return_pct": 10.0,
+                },
+                {
+                    "title": "今日新进展",
+                    "direction": "positive",
+                    "trading_days_since_first_seen": 0,
+                    "sector_excess_return_pct": None,
+                },
+            ],
+        },
+    )
+    res_old = v5._lead_lag(sector, state, news_old_priced, "B1", None, D0)
+    assert res_old["priced_in"] is True
+    assert res_old["tag"] == v5.LEAD_LAG_TAG_PRICED_IN
+
+    # 场景 2：老催化未涨 (age=5, excess=1.0) + 新消息刚涨 (age=1, excess=9.5) → 不得跨行错配
+    news_mismatched = _news(
+        ledger_evidence={
+            "B1": [
+                {
+                    "title": "老催化未兑现",
+                    "direction": "positive",
+                    "trading_days_since_first_seen": 5,
+                    "sector_excess_return_pct": 1.0,
+                },
+                {
+                    "title": "今日新催化",
+                    "direction": "positive",
+                    "trading_days_since_first_seen": 1,
+                    "sector_excess_return_pct": 9.5,
+                },
+            ],
+        },
+    )
+    res_mismatch = v5._lead_lag(sector, state, news_mismatched, "B1", None, D0)
+    assert res_mismatch["priced_in"] is not True
+    assert res_mismatch["tag"] != v5.LEAD_LAG_TAG_PRICED_IN

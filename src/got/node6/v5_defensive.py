@@ -2400,6 +2400,7 @@ def _lead_lag(
     news_ages: list[float] = []
     excess_values: list[float] = []
     priced_flags: list[bool] = []
+    row_priced_by_precomputed = False
     event_candidates: list[tuple[float, Any, Optional[str]]] = []
     early_positive = False
 
@@ -2412,6 +2413,13 @@ def _lead_lag(
         excess = _num(_get(row, "sector_excess_return_pct"))
         if excess is not None:
             excess_values.append(excess)
+        if (
+            age is not None
+            and excess is not None
+            and age >= 3
+            and excess >= 8.0
+        ):
+            row_priced_by_precomputed = True
         priced = _opt_bool(_get(row, "priced_in"))
         if priced is not None:
             priced_flags.append(priced)
@@ -2428,12 +2436,7 @@ def _lead_lag(
 
     news_age = _clean_int(min(news_ages)) if news_ages else None
     excess = max(excess_values) if excess_values else None
-    priced_by_precomputed = (
-        excess is not None
-        and news_age is not None
-        and excess >= 8.0
-        and news_age >= 3
-    )
+    priced_by_precomputed = row_priced_by_precomputed
     if any(priced_flags):
         priced_in: Optional[bool] = True
     elif priced_flags:

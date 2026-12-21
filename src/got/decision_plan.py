@@ -27,6 +27,69 @@ logger = logging.getLogger(__name__)
 _SNAPSHOT_META_KEYS = {"__snapshot_updated_at__", "snapshot_updated_at", "__meta__"}
 
 
+def _parse_timestamp(value) -> tuple[Optional[datetime], Optional[date]]:
+    """将 datetime / date / ISO 字符串解析为 (naive_datetime, date)。"""
+    if value is None or isinstance(value, bool):
+        return None, None
+    if isinstance(value, datetime):
+        dt = value.replace(tzinfo=None) if value.tzinfo is not None else value
+        return dt, dt.date()
+    if isinstance(value, date):
+        return None, value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None, None
+        normalized = text.replace("Z", "+00:00")
+        try:
+            dt = datetime.fromisoformat(normalized)
+            if dt.tzinfo is not None:
+                dt = dt.replace(tzinfo=None)
+            return dt, dt.date()
+        except ValueError:
+            pass
+        try:
+            return None, date.fromisoformat(text[:10])
+        except ValueError:
+            return None, None
+    return None, None
+
+
+def _extract_snapshot_updated_at(holdings_snapshot, explicit=None):
+    """提取快照更新时间：显式参数优先，其次读取快照元数据键。"""
+    if explicit is not None:
+        return explicit
+    if not isinstance(holdings_snapshot, Mapping):
+        return None
+    for key in ("__snapshot_updated_at__", "snapshot_updated_at"):
+        val = holdings_snapshot.get(key)
+        if val is not None:
+            return val
+    meta = holdings_snapshot.get("__meta__")
+    if isinstance(meta, Mapping):
+        for key in ("snapshot_updated_at", "updated_at"):
+            val = meta.get(key)
+            if val is not None:
+                return val
+    return None
+
+
+def _is_snapshot_newer_than_plan(snapshot_updated_at, plan) -> bool:
+    """快照更新时间是否严格晚于计划创建时间（缺失/不可解析返回 False）。"""
+    snap_dt, snap_date = _parse_timestamp(snapshot_updated_at)
+    if snap_dt is None and snap_date is None:
+        return False
+    plan_dt, plan_date = _parse_timestamp(getattr(plan, "created_at", None))
+    if plan_dt is None and plan_date is None:
+        plan_dt, plan_date = _parse_timestamp(getattr(plan, "plan_date", None))
+    if plan_dt is None and plan_date is None:
+        return False
+    if snap_dt is not None and plan_dt is not None:
+        return snap_dt > plan_dt
+    assert snap_date is not None and plan_date is not None
+    return snap_date > plan_date
+
+
 def _parse_holdings_snapshot(holdings_snapshot) -> Optional[dict]:
     """解析持仓快照 → 可信数量映射（不可信返回 None）。
 
@@ -36,7 +99,8 @@ def _parse_holdings_snapshot(holdings_snapshot) -> Optional[dict]:
       （或任意 ``__`` 前缀键）不参与持仓映射。
     - 空 dict / None / 非 Mapping / 含非法数量 → 返回 None，调用方不得把
       「标的缺失」误判为已清仓。
-    - 截图差值四态（executed/partial/cancelled/pending）不依赖快照更新时间。
+    - 卖出/减仓未变（``reduced <= 0``）仅在快照更新时间晚于计划创建时间或到达
+      ``valid_until`` 时判 ``cancelled``，否则保持 ``pending``。
     """
     if not isinstance(holdings_snapshot, Mapping):
         return None
@@ -484,8 +548,9 @@ def reconcile(
     - 只有「可信非空快照」（非空 Mapping 且所有持仓数量可转数值）才把
       ``symbol not in snapshot`` 视为 ``actual_qty=0``（已清仓）；空 dict / None /
       非法值视为不可信，保持 pending（除非已过期），绝不误判清仓。
-    - 截图差值四态不依赖快照更新时间：持仓未变即 cancelled；快照内保留元数据键
-      仅被忽略，不参与判定。
+    - 卖出/减仓且有 ``base_quantity`` 时，``reduced <= 0`` 仅在**快照更新时间晚于
+      计划创建时间（``snapshot_updated_at`` 或快照元数据键）或到达 ``valid_until``**
+      时判 ``cancelled``（超期判 ``expired``），否则保持 ``pending``。
     - 兼容既有调用 ``reconcile(as_of, {symbol: qty})``。
 
     对账规则（单账户口径，W3-pending：多账户合并口径待 Step 0 B1 裁决后重列）：
@@ -494,8 +559,9 @@ def reconcile(
     - 卖出/减仓且有 ``base_quantity``（卖出前基线持仓，新装配行）：
       ``reduced = base_quantity - actual_qty``；``actual_qty == 0`` 或
       ``reduced >= target_quantity`` → 'executed'；``0 < reduced < target_quantity``
-      → 'partial'（既有枚举，直接结案）；``reduced <= 0`` 且快照可信 →
-      'cancelled'（未变即 cancelled，不依赖快照更新时间或 valid_until）。
+      → 'partial'（既有枚举，直接结案）；``reduced <= 0`` 时，若已过 ``valid_until``
+      → 'expired'，若快照更新时间晚于计划创建时间或到达 ``valid_until``（或 immediate
+      次日未动）→ 'cancelled'，否则保持 'pending'。
       快照不可信时保持 pending（除非已过期）。
     - ``base_quantity`` 为 NULL 的旧行保留兼容回退：
       - immediate 计划：不被 valid_until 过期，直接按持仓快照评估；但 legacy 守卫例外：
@@ -518,9 +584,10 @@ def reconcile(
 
     Args:
         as_of: 对账基准日期（显式时钟；扫描 plan_date <= as_of 的 pending 计划）
-        holdings_snapshot: 当日持仓快照 dict，symbol → 数量（股）；元数据键会被忽略
+        holdings_snapshot: 当日持仓快照 dict，symbol → 数量（股）；可携带
+            ``__snapshot_updated_at__`` / ``snapshot_updated_at`` / ``__meta__`` 元数据
         session: SQLAlchemy Session（可选；为 None 时自建，用完提交关闭）
-        snapshot_updated_at: 兼容保留参数，不参与截图差值判定
+        snapshot_updated_at: 快照更新时间（date/datetime/ISO 字符串，显式优先于快照元数据）
 
     Returns:
         状态已更新的 TradePlanRecord 列表
@@ -529,8 +596,9 @@ def reconcile(
     staged: list[TradePlanRecord] = []
     cancelled_buy_symbols: set[str] = set()
     own_session = session is None
-    # snapshot_updated_at 仅为兼容保留，截图差值四态不依赖快照更新时间
-    _ = snapshot_updated_at
+    resolved_updated_at = _extract_snapshot_updated_at(
+        holdings_snapshot, explicit=snapshot_updated_at
+    )
     snapshot_map = _parse_holdings_snapshot(holdings_snapshot)
     snapshot_trusted = snapshot_map is not None
     
@@ -623,12 +691,33 @@ def reconcile(
                             f"{plan.symbol} {plan.action} @ {as_of}"
                         )
                     else:
-                        # reduced <= 0：快照可信即「未变 → cancelled」，不依赖
-                        # 快照更新时间或 valid_until
-                        plan.execution_status = 'cancelled'
-                        logger.info(
-                            f"卖出计划未执行（持仓未变）: {plan.symbol} {plan.action} @ {as_of}"
+                        # reduced <= 0：先检查是否已过 valid_until；否则仅在快照更新时间
+                        # 晚于计划创建时间或到达 valid_until 时判 cancelled，其余保持 pending。
+                        if _expired:
+                            plan.execution_status = 'expired'
+                            logger.info(
+                                f"卖出计划已过期（持仓未变）: {plan.symbol} {plan.action} @ {as_of}"
+                            )
+                            staged.append(plan)
+                            continue
+                        _snapshot_newer = _is_snapshot_newer_than_plan(
+                            resolved_updated_at, plan
                         )
+                        _reached_valid_until = (
+                            _valid_until is not None and _as_of_date >= _valid_until
+                        )
+                        if _snapshot_newer or _reached_valid_until:
+                            plan.execution_status = 'cancelled'
+                            logger.info(
+                                f"卖出计划未执行（持仓未变）: {plan.symbol} {plan.action} @ {as_of}"
+                            )
+                            staged.append(plan)
+                        else:
+                            logger.debug(
+                                "卖出计划保持 pending（快照未更新且未到期）: %s %s @ %s",
+                                plan.symbol, plan.action, as_of,
+                            )
+                        continue
                     staged.append(plan)
                     continue
 

@@ -72,6 +72,9 @@ class CommodityPriceDigestFilterTest(unittest.TestCase):
             "布伦特原油跳水跌逾2%",
             "黄金期货收跌1.2%",
             "螺纹钢主力合约涨超2%",
+            "沪铜主力合约涨超2%",
+            "碳酸锂期货跌超3%",
+            "伦镍收涨1.8%",
         ]
         for title in samples:
             self.assertTrue(is_commodity_price_digest_title(title), title)
@@ -87,6 +90,9 @@ class CommodityPriceDigestFilterTest(unittest.TestCase):
             "煤炭库存下降，煤价上涨",
             "美联储宣布降息25个基点",
             "Moderna宣布mRNA癌症疫苗II期临床达到主要终点",
+            "高速铜缆连接技术突破，行业关注度大涨",
+            "固态锂电池量产提速，续航暴涨",
+            "铝镁合金人形机器人外壳首发，市场看涨",
         ]
         for title in samples:
             self.assertFalse(is_commodity_price_digest_title(title), title)

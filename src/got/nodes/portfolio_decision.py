@@ -454,7 +454,17 @@ class PortfolioDecisionNode:
         # ── C2b reconcile 接线：pending 计划（plan_date <= as_of）回填执行状态 ──
         try:
             from src.got.decision_plan import reconcile, reconcile_log_lines
-            _reconciled = reconcile(_as_of, _holdings_dict)
+            _snapshot_updated_at = (
+                portfolio.get("snapshot_updated_at")
+                or portfolio.get("updated_at")
+                if isinstance(portfolio, dict)
+                else None
+            )
+            _reconciled = reconcile(
+                _as_of,
+                _holdings_dict,
+                snapshot_updated_at=_snapshot_updated_at,
+            )
             self._trade_plan_log = reconcile_log_lines(_as_of, _reconciled or [])
         except Exception as _recon_exc:
             logger.warning("[Phase 2] C2b reconcile 失败（不阻断）: %s", _recon_exc)
