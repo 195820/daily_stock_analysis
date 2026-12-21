@@ -1,6 +1,6 @@
 # GOT 待验证 / 影子期清单
 
-> 更新：2026-12-17。旧版已退役影子线与历史读数已清理；当前保留生效中的验证事项与 2026-12-10 基线、2026-12-17 复盘修复验证。
+> 更新：2026-12-21。旧版已退役影子线与历史读数已清理；当前保留生效中的验证事项与 2026-12-10 基线、2026-12-17 复盘修复验证、2026-12-21 四包实施验证。
 
 ## 当前生效影子（登记真源：`src/got/shadow_registry.py`）
 
@@ -70,11 +70,45 @@ python scripts/check_shadow_registry.py --fail-on-expired
 - **检查**：Node 2/3/4/6/7 + shadow + thesis 定向 pytest 合计 **481** 项通过；`py_compile` 通过；`scripts/check_shadow_registry.py --fail-on-expired` OK（entries=11 discovered=11）；文档死链自检通过。**未执行全量测试套件**；`tests/test_holdings_board_codes.py` 5 个 setup error 为预存在旧单测残债（monkeypatch 已删除的 `_load_ambush_symbols`）。
 - **ECS 实盘前核对（2026-12-17/18）**：ECS `/opt/dsa/venv/bin/python` 3.14.4 + `pyarrow 26.0.1` 可用；`/opt/dsa/data/_intraday_30m` 不存在；`/opt/dsa/data/_replay/v7_panel.parquet` 存在（2026-07-20..11-09、390,305 行、仅含 `morning_amount`，无 `n_bars`/`amount`；11-09 合计 1,123,247,658,172.0781 与同时点 30m 一致，可作 bootstrap 补足；快照目录仅含 12-11/12-15/12-16/12-17，ECS 合并为 **60 个可用同日点、非连续 60 交易日**，11-10..12-10 缺档）；`board_ohlcv_cache.json` 最新日期同为 2026-11-09（过期策略生效，线上自动归因降级 `unknown_primary`，不应用陈旧双窗口结果）；`.env` 未设置 `GOT_HOLDING_PRIMARY_BOARD_READ` / `GOT_HOLDINGS_LLM_REVIEW_SHADOW`（均走缺省 1）；DB 已备份 `/opt/dsa/data/stock_analysis.db.bak_20261217_190013`（md5 一致）；提交前本地 shell 无 `DSA_DISABLE_ECS_SYNC=1`。ECS 首次启动将幂等迁移 `holding_thesis_snapshots` / `node4_board_ledger` 新列。
 
+## 2026-12-21 四包实施验证
+
+> 范围：施工包 1–4（提交 `8e43a272` / `2f6c44ae4a` / `b53a81bfd6` / `262309167f`）。以下仅记录实际执行的检查与读数；未执行真实 LLM 在线调用、全量 pytest 与 ECS 同步/定时器重启。
+
+### 定向回归（本地仓内 pytest）
+
+| 测试组 | 结果 |
+|---|---|
+| 施工包 4 目标 17 个测试文件 | **353 passed**（32.97s） |
+| Node 4 全套 `tests/test_node4*.py` | **284 passed** |
+| Node 6/7 全套 `tests/test_node6*.py tests/test_node7*.py` | **338 passed** |
+| catalyst / orchestrator / aggregator / shadow / cache 组 | **96 passed** |
+| archive / holdings / trade_plan / decision_plan 组 | **81 passed, 5 errors** |
+| thesis / holding_name / intraday / backfill / news_weight 组 | **59 passed** |
+| `tests/test_phase2_exit_code.py` | **3 passed**（需 `-s`） |
+
+- 5 errors 均为既有文档已登记的 `tests/test_holdings_board_codes.py` 旧单测残债（monkeypatch 已删除的 `_load_ambush_symbols`），非本次引入。
+- `tests/test_phase2_exit_code.py` 不带 `-s` 时因 `main.py` 顶层重包 `sys.stdout` 与 Windows pytest capture 冲突抛 `ValueError: I/O operation on closed file`，属既有环境问题。
+- 全部改动 Python 文件 `py_compile` 通过；`scripts/check_shadow_registry.py --fail-on-expired` OK（entries=11 discovered=11）。
+- 未执行真实 LLM 在线调用（遵守 `.env` API key 禁用于临时调用规则）；未执行全量 pytest suite；未在 ECS 执行同步与定时器重启。
+
+### 2026-12-18 归档离线 Node 6 重放
+
+参数：`enforce_verify=False`、`pull_ledger=False`、不注入 holdings。
+
+| 项 | 读数 |
+|---|---|
+| `layer3_zscore_available / total / coverage` | **123 / 314 / 0.3917** |
+| `flow_metrics_missing` | **False**（不再恒 True） |
+| 唤醒去重 | `880904 机器人概念` 正常唤醒且 `woken:` 无重复（九部门人形机器人标准体系指南） |
+| 唤醒到期 | `880491 半导体` 维持 `excluded=wake_episode_expired` |
+| `watch_alerts` | **0**（本次重放未注入 holdings） |
+
 ## 待验证事项
 
 1. **Node 2/3/4/6 v2.0 运行期验收**：使用 fresh 13:30 快照连续运行，确认 Node 3 资金博弈供数、Node 4 台账/证据闭包、Node 6 `v5_defensive` 硬删/软 caution/唤醒与 `watch_alerts` 稳定；不以 2026 OOS 调参。
 2. **Node 7 持仓 LLM 复核影子**：按 `GOT_HOLDINGS_LLM_REVIEW_SHADOW` 判据积累 15–20 个新鲜交易日；缺省关闭键 `=0` 零 LLM 调用。
 3. **30m 13:30 增量性能（可选口径）**：241s > 150s 门禁；D2 方案 B 切换后不再作为生产缺省依赖，仅在显式 `--vol-surge-mode 30m` / 离线 parity 场景评估。
+4. **2026-12-21 四包 ECS 上线步骤与回滚**：上线前备份 `data/stock_analysis.db`（首次启动将幂等迁移 `trade_plans.base_quantity` 与 `holding_thesis_snapshots` 新建档列）；ECS 首次无缓存先运行 `scripts/build_board_ohlcv_cache.py` 全量首建（已有缓存则跑 `scripts/update_board_ohlcv_cache.py` 增量），确认 `data/_replay/board_ohlcv_cache.json` 最新日期未落后于 10 自然日过期阈值，再启用 `dsa-board-ohlcv.timer`（Mon..Fri 13:05，错开 13:15 PIT 与 13:30 GOT）；回滚设 `GOT_HOLDINGS_ONBOARDING_AGENT=0` 关闭建档 Agent 的 LLM 调用、`GOT_NODE4_V2_ENABLED=0` 回退 Node 4 旧链路；上线后观察 Node 4 trace/metrics 的 `unmapped_rate` 与 `feed_detail`（`root_coverage` / `history_gap_days`）。本次未在 ECS 执行同步、定时器重启与真实 LLM 在线调用。
 
 ## 口径提醒
 
