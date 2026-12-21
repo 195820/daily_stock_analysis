@@ -1447,6 +1447,9 @@ class TradePlanRecord(Base):
     # 计划动作数量/名义金额：买入为买入股数/金额；卖出/减仓为**卖出股数/卖出金额**（正数）
     target_quantity = Column(Float)
     target_value = Column(Float)
+    # 卖出/减仓基线持仓（卖出前股数），供 reconcile 按截图差值识别部分减仓；
+    # 买入计划与旧行为 NULL（兼容回退既有逻辑）。
+    base_quantity = Column(Float, nullable=True)
     target_weight = Column(Float, nullable=True)
     trigger_price = Column(Float, nullable=True)
     valid_until = Column(Date, nullable=True)
@@ -2368,10 +2371,11 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             logger.warning("[storage] 框废除迁移失败，降级运行: %s", exc)
 
     def _migrate_trade_plan_timing_columns(self) -> None:
-        """幂等轻量迁移：为 trade_plans 补齐执行时序列。
+        """幂等轻量迁移：为 trade_plans 补齐执行时序列与卖出基线持仓。
 
         SQLAlchemy create_all 只建新表、不补旧表列。老库缺 execution_mode /
-        fill_price / executed_at 会导致对账/装配路径读取新列时抛 OperationalError。
+        fill_price / executed_at / base_quantity 会导致对账/装配路径读取新列时
+        抛 OperationalError。
         模式同 _migrate_node4_run_based_columns：PRAGMA table_info → ALTER TABLE。
         新增列全部 nullable，不做破坏性修改；已存在的列跳过。
         """
@@ -2381,6 +2385,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             "execution_mode": "VARCHAR(16)",
             "fill_price": "FLOAT",
             "executed_at": "DATETIME",
+            "base_quantity": "FLOAT",
         }
         try:
             with self._SessionLocal() as session:

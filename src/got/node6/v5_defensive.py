@@ -49,6 +49,7 @@ from src.got.node6.policy import (
     Node6V5Policy,
     load_node6_v5_policy,
 )
+from src.got.news_retrieval import normalize_title
 from src.got.schemas import SectorIntel
 
 logger = logging.getLogger(__name__)
@@ -398,6 +399,19 @@ def _capital_mode(states: Mapping[str, Any]) -> tuple[str, int]:
     return "active", len(phases)
 
 
+def _layer3_zscore_stats(states: Mapping[str, Any]) -> tuple[int, int, float]:
+    """从 Node 3 状态统计 `layer3_netflow.zscore_20d` 真实覆盖（分母=状态数）。"""
+    total = len(states)
+    if not total:
+        return 0, 0, 0.0
+    available = sum(
+        1
+        for state in states.values()
+        if _num(_get(_get(state, "layer3_netflow") or {}, "zscore_20d")) is not None
+    )
+    return available, total, round(available / total, 4)
+
+
 # ---------------------------------------------------------------------------
 # Node 4：利空硬删除 / 冷门唤醒 / 发酵簇
 # ---------------------------------------------------------------------------
@@ -559,6 +573,14 @@ def _negative_reasons(
     return reasons
 
 
+def _strip_negative_catalyst_prefix(reason: str) -> str:
+    """剥掉条目自带的 `negative_catalyst:`，统一由上层拼唯一外层前缀。"""
+    text = str(reason)
+    while text.startswith("negative_catalyst:"):
+        text = text[len("negative_catalyst:"):]
+    return text
+
+
 def _soft_negative_alerts(
     news: Any,
     sector_code: str,
@@ -598,16 +620,56 @@ def _soft_negative_alerts(
     return reasons
 
 
+def _wake_dedup_keys(row: Any, display: str) -> list[str]:
+    """唤醒详情稳定去重键：规范化事件 token + `normalize_title` 标题。"""
+    if isinstance(row, Mapping):
+        mapping = row
+    else:
+        mapping = {
+            "event_id": _get(row, "event_id"),
+            "cluster_id": _get(row, "cluster_id"),
+            "item_id": _get(row, "item_id"),
+            "title": _get(row, "title"),
+            "summary": _get(row, "summary"),
+        }
+    token = _canonical_event_token(mapping)
+    title_text = str(
+        _get(row, "title") or _get(row, "summary") or display or ""
+    ).strip()
+    norm = normalize_title(title_text)
+    keys: list[str] = []
+    if token:
+        keys.append(f"token:{token}")
+    if norm:
+        keys.append(f"title:{norm}")
+    if not keys:
+        keys.append(f"text:{display}")
+    return keys
+
+
 def _positive_wake(
     news: Any,
     sector_code: str,
     identity: Optional[IdentityIndex],
     policy: Node6V5Policy,
 ) -> tuple[bool, list[str]]:
-    """冷门唤醒：仅高置信（≥0.70）且实质（impact ≥ wake_min_impact）正向事件。"""
+    """冷门唤醒：仅高置信（≥0.70）且实质（impact ≥ wake_min_impact）正向事件。
+
+    日历 / `board_news_evidence` / `board_events` 三源异构，同一事件可能同时
+    出现在多处：按规范化事件 token 与 `normalize_title` 归一化标题去重，
+    保持首次出现顺序，不改变 `(bool, details)` 返回契约。
+    """
     details: list[str] = []
+    seen: set[str] = set()
     min_conf = float(policy.wake_min_confidence)
     min_impact = float(policy.wake_min_impact)
+
+    def _append(row: Any, display: str) -> None:
+        keys = _wake_dedup_keys(row, display)
+        if not any(key in seen for key in keys):
+            details.append(display)
+        seen.update(keys)
+
     for event in _calendar_events(news):
         direction = str(_get(event, "direction", "") or "").lower()
         confidence = _num(_get(event, "confidence", 0.0)) or 0.0
@@ -615,13 +677,16 @@ def _positive_wake(
         if direction != "positive" or confidence < min_conf or impact < min_impact:
             continue
         if _names_match_board(_event_names(event), sector_code, identity):
-            details.append(str(_get(event, "title", "") or "positive_event"))
+            _append(event, str(_get(event, "title", "") or "positive_event"))
     for row in _ai_rows_for(news, sector_code, identity):
         direction = str(row.get("direction") or "").lower()
         confidence = _num(row.get("confidence")) or 0.0
         impact = _num(row.get("impact", 1)) or 1.0
         if direction == "positive" and confidence >= min_conf and impact >= min_impact:
-            details.append(str(row.get("title") or row.get("summary") or "positive_event"))
+            _append(
+                row,
+                str(row.get("title") or row.get("summary") or "positive_event"),
+            )
     for row in _rows_for_board(_get(news, "board_events") or {}, sector_code, identity):
         if str(row.get("direction") or "").lower() != "positive":
             continue
@@ -631,7 +696,10 @@ def _positive_wake(
         impact = 3 if confidence >= 0.8 else 2 if confidence >= 0.7 else 1
         if impact < min_impact:
             continue
-        details.append(str(row.get("title") or row.get("summary") or "positive_event"))
+        _append(
+            row,
+            str(row.get("title") or row.get("summary") or "positive_event"),
+        )
     return bool(details), details
 
 
@@ -2032,6 +2100,10 @@ def _build_core(
             "capital_state_mode": "engine_off",
             "capital_state_size": 0,
             "capital_coverage": 0.0,
+            "layer3_zscore_available": 0,
+            "layer3_zscore_total": 0,
+            "layer3_zscore_coverage": 0.0,
+            "flow_metrics_missing": True,
             "counts": {"actionable": 0, "caution": 0, "watch": 0, "exclude": 0},
             "excluded": {},
             "woken_dormant": [],
@@ -2128,7 +2200,11 @@ def _build_core(
 
         negative = _negative_reasons(news, code, identity, policy)
         if negative:
-            excluded[code] = "negative_catalyst:" + "; ".join(negative)
+            # 统一外层前缀供 Node 7 `"negative_catalyst" in reason.lower()` 命中；
+            # 内部条目自带的同名前缀仅剥离一次，避免双前缀。
+            excluded[code] = "negative_catalyst:" + "; ".join(
+                _strip_negative_catalyst_prefix(item) for item in negative
+            )
             continue
         soft_reasons = _soft_negative_alerts(news, code, identity, policy)
 
@@ -2441,6 +2517,7 @@ def _build_core(
         )
     board_memory = {"as_of": as_of_date.isoformat(), "boards": memory_boards}
     supply_meta = _get(supply, "meta") or {}
+    layer3_available, layer3_total, layer3_coverage = _layer3_zscore_stats(states)
     meta = {
         "status": "ok",
         "policy_version": POLICY_VERSION_V5_DEFENSIVE,
@@ -2474,7 +2551,10 @@ def _build_core(
         "watch_alerts": len(watch_alerts),
         "event_timeline": timelines,
         "ledger_pull": ledger_pull,
-        "flow_metrics_missing": bool(_get(supply_meta, "flow_metrics_missing", False)),
+        "layer3_zscore_available": layer3_available,
+        "layer3_zscore_total": layer3_total,
+        "layer3_zscore_coverage": layer3_coverage,
+        "flow_metrics_missing": layer3_available == 0,
         "supply_status": _get(supply_meta, "status") or "unknown",
         "position_limit": position_limit,
     }

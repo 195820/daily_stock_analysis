@@ -75,8 +75,8 @@ def test_assemble_log_records() -> None:
     lines = assemble_log_lines(written)
     assert lines == [
         "当日计划装配: 2 条写入 trade_plans",
-        "- [mainline] 600001 buy 1100股 @触发 ¥9.80 → pending（有效至 2026-10-23）",
-        "- [ambush] 600003 buy 600股 @触发 — → pending（有效至 2026-10-23）",
+        "- [mainline] 600001 buy 1100股 @参考底价 ¥9.80 → pending（有效至 2026-10-23）",
+        "- [ambush] 600003 buy 600股 @参考底价 — → pending（有效至 2026-10-23）",
     ]
 
 
@@ -94,7 +94,7 @@ def test_assemble_log_exit_line_shows_sold_quantity_and_no_trigger() -> None:
     ]
     assert assemble_log_lines(written) == [
         "当日计划装配: 1 条写入 trade_plans",
-        "- [holding_exit] 600001 sell 4200股 @触发 — → pending（有效至 2026-10-23）",
+        "- [holding_exit] 600001 sell 4200股 @参考底价 — → pending（有效至 2026-10-23）",
     ]
 
 

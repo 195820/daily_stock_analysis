@@ -2078,3 +2078,229 @@ def test_semantic_card_uses_structured_ma60_fields_and_evidence_title():
         ma60_position="中位(P52)",
     )
     assert "位置:MA60中位(P52)" in index["cap:B1"]["title"]
+
+
+# ---------------------------------------------------------------------------
+# 施工包 1.2：唤醒去重 / 利空前缀 / Node 7 sector_negative
+# ---------------------------------------------------------------------------
+
+
+def test_positive_wake_dedupes_calendar_ai_and_board_events():
+    event = _calendar_event("甲", direction="positive", confidence=0.85, impact=2,
+                            title="政策落地")
+    event.event_id = "evt:ev:dup1"
+    news = _news(
+        [event],
+        board_evidence={
+            "B1": [{
+                "event_id": "evt:dup1",
+                "title": "政策 落地！",
+                "direction": "positive",
+                "confidence": 0.85,
+                "impact": 2,
+            }],
+        },
+        board_events={
+            "B1": [{
+                "event_id": "dup1",
+                "title": "政策落地",
+                "direction": "positive",
+                "confidence": 0.85,
+            }],
+        },
+    )
+    identity = v5.IdentityIndex([{"code": "B1", "name": "甲"}])
+
+    woke, details = v5._positive_wake(
+        news, "B1", identity, load_node6_v5_policy(),
+    )
+
+    assert woke is True
+    assert details == ["政策落地"]
+
+
+def test_woken_reasoning_has_no_duplicate_details():
+    features = [_feature("B1", "甲")]
+    sectors = [_sector("B1", "甲")]
+    supply = _supply([_stock("S1", "持仓", ["B1"])], sectors)
+    duplicate = "政策落地"
+    news = _news(
+        [_calendar_event("甲", direction="positive", confidence=0.85,
+                         impact=2, title=duplicate)],
+        board_evidence={
+            "B1": [{
+                "event_id": "evt:ev:dup1",
+                "title": duplicate,
+                "direction": "positive",
+                "confidence": 0.85,
+                "impact": 2,
+            }],
+        },
+        board_events={
+            "B1": [{
+                "event_id": "evt:dup1",
+                "title": duplicate,
+                "direction": "positive",
+                "confidence": 0.85,
+            }],
+        },
+    )
+
+    result = v5.build_v5_defensive(
+        supply=supply,
+        features=features,
+        capital=_capital({"B1": _state("B1", "fading")}),
+        news=news,
+        as_of=D0,
+        enforce_verify=False,
+    )
+
+    intel = next(item for item in result.intels if item.sector_code == "B1")
+    assert "woken:政策落地" in intel.reasoning
+    assert "woken:政策落地; 政策落地" not in intel.reasoning
+
+
+def test_negative_catalyst_outer_prefix_is_single_and_negative_alert_reaches_node7():
+    supply = _supply([_stock("S1", "持仓甲", ["B1"])], [_sector("B1", "甲")])
+    features = [_feature("B1", "甲")]
+    capital = _capital({"B1": _state("B1", "confirming")})
+
+    mixed = v5.build_v5_defensive(
+        supply=supply,
+        features=features,
+        capital=capital,
+        news=_news(
+            [{
+                "sector": "甲",
+                "affected_sectors": [],
+                "direction": "negative",
+                "confidence": 0.90,
+                "impact_level": 2,
+                "title": "利空事件",
+            }],
+            board_evidence={
+                "B1": [{
+                    "direction": "negative",
+                    "confidence": 0.90,
+                    "title": "利空事件",
+                    "alert_scope": "sector_wide",
+                    "impact_scope": "sector",
+                }],
+            },
+        ),
+        as_of=D0,
+        enforce_verify=False,
+    )
+    mixed_reason = mixed.meta["excluded"]["B1"]
+    assert mixed_reason.startswith("negative_catalyst:")
+    assert mixed_reason.count("negative_catalyst:") == 1
+    assert "negative_catalyst:negative_catalyst:" not in mixed_reason
+
+    pure = v5.build_v5_defensive(
+        supply=supply,
+        features=features,
+        capital=capital,
+        news=_news(negative_alerts=[{
+            "alert_scope": "sector_wide",
+            "impact_scope": "sector",
+            "board_code": "B1",
+            "board_codes": ["B1"],
+            "board_name": "甲",
+            "event_type": "regulatory",
+            "alert_id": "pure",
+            "confidence": 0.90,
+        }]),
+        as_of=D0,
+        enforce_verify=False,
+    )
+    pure_reason = pure.meta["excluded"]["B1"]
+    assert pure_reason == "negative_catalyst:negative_alert:regulatory:pure"
+
+    from src.got.node7.adapter import Phase2InputAdapter
+
+    unified = SimpleNamespace(
+        node6_v5_meta=pure.meta,
+        confirmed_sectors=[],
+        holdings_intel=[],
+    )
+    sector_context = SimpleNamespace(
+        defensive_supply={"sectors": {}, "stocks": {}},
+        features=[],
+    )
+    holdings = {
+        "accounts": [{
+            "positions": [{
+                "symbol": "600001",
+                "quantity": 100,
+                "board_codes": ["B1"],
+            }],
+        }],
+    }
+    theses = {"600001": {"primary_board_code": "B1"}}
+
+    inputs = Phase2InputAdapter.from_contexts(
+        unified,
+        sector_context,
+        D0,
+        holdings=holdings,
+        theses=theses,
+    )
+
+    card = inputs.holding_board_cards["600001"]["B1"]
+    assert card["sector_negative"] is True
+    assert card["excluded_reason"] == pure_reason
+
+
+# ---------------------------------------------------------------------------
+# 施工包 1.3：layer3 zscore 覆盖与报告头部真值
+# ---------------------------------------------------------------------------
+
+
+def test_layer3_zscore_coverage_and_report_header():
+    sectors = [_sector("B1", "甲"), _sector("B2", "乙"), _sector("B3", "丙")]
+    supply = _supply([], sectors)
+    capital = _capital({
+        "B1": _state("B1", "confirming", layer3_netflow={"zscore_20d": -1.2}),
+        "B2": _state("B2", "silent", layer3_netflow={"zscore_20d": 0.4}),
+        "B3": _state("B3", "silent", layer3_netflow={"flow_ratio": 0.1}),
+    })
+
+    result = v5.build_v5_defensive(
+        supply=supply,
+        features=[],
+        capital=capital,
+        news=_news(),
+        as_of=D0,
+        enforce_verify=False,
+    )
+
+    assert result.meta["layer3_zscore_available"] == 2
+    assert result.meta["layer3_zscore_total"] == 3
+    assert result.meta["layer3_zscore_coverage"] == round(2 / 3, 4)
+    assert result.meta["flow_metrics_missing"] is False
+
+    from src.got.nodes.aggregator import AggregatorNode
+
+    text = AggregatorNode._build_reasoning(
+        SimpleNamespace(regime="cautious", risk_budget=0.5),
+        result,
+    )
+    assert "layer3_zscore=2/3" in text
+    assert "flow_metrics_missing" not in text
+
+    missing = v5.build_v5_defensive(
+        supply=None,
+        features=[],
+        capital=None,
+        news=_news(),
+        as_of=D0,
+        enforce_verify=False,
+    )
+    assert missing.meta["layer3_zscore_available"] == 0
+    assert missing.meta["layer3_zscore_total"] == 0
+    empty_text = AggregatorNode._build_reasoning(
+        SimpleNamespace(regime="cautious", risk_budget=0.5),
+        missing,
+    )
+    assert "layer3_zscore=0/0" in empty_text
+    assert "flow_metrics_missing" not in empty_text

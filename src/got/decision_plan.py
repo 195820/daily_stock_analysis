@@ -14,13 +14,57 @@ W3-pending: reconcile 对账口径当前只实现单账户（accounts[0]）口�
 """
 
 import logging
-from datetime import date, timedelta
+from collections.abc import Mapping
+from datetime import date, datetime, timedelta
 from typing import Optional
 
 from src.got.schemas import PortfolioDecision, UnifiedContext
 from src.storage import TradePlanRecord
 
 logger = logging.getLogger(__name__)
+
+# 持仓快照可选元数据键：不参与 symbol → quantity 映射，避免把元数据当持仓。
+_SNAPSHOT_META_KEYS = {"__snapshot_updated_at__", "snapshot_updated_at", "__meta__"}
+
+
+def _parse_holdings_snapshot(holdings_snapshot) -> Optional[dict]:
+    """解析持仓快照 → 可信数量映射（不可信返回 None）。
+
+    约定（2026-12-21 施工包 1.1）：
+    - 可信快照：非空 Mapping，且所有非元数据项的值均可转为数值（股数）；
+      元数据键 ``__snapshot_updated_at__`` / ``snapshot_updated_at`` / ``__meta__``
+      （或任意 ``__`` 前缀键）不参与持仓映射。
+    - 空 dict / None / 非 Mapping / 含非法数量 → 返回 None，调用方不得把
+      「标的缺失」误判为已清仓。
+    - 截图差值四态（executed/partial/cancelled/pending）不依赖快照更新时间。
+    """
+    if not isinstance(holdings_snapshot, Mapping):
+        return None
+
+    quantities: dict = {}
+    for key, value in holdings_snapshot.items():
+        if key in _SNAPSHOT_META_KEYS or str(key).startswith("__"):
+            continue
+        if isinstance(value, bool) or value is None:
+            return None
+        try:
+            quantities[str(key)] = float(value)
+        except (TypeError, ValueError):
+            return None
+    if not quantities:
+        return None
+    return quantities
+
+
+def _allocation_current_quantity(alloc) -> Optional[float]:
+    """卖出/减仓计划的基线持仓股数；缺失或 None 返回 None（兼容旧行）。"""
+    raw = getattr(alloc, "current_quantity", None)
+    if raw is None:
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
 
 
 def _is_sell_action(action: Optional[str]) -> bool:
@@ -49,7 +93,7 @@ def allocation_notional(alloc) -> float:
 
     - sell/reduce：按实际卖出股数 ``abs(quantity_delta)`` × 参考价
       （``price_range`` 上限；缺失时回退 ``target_value/target_quantity``）；
-      卖出计划的 ``target_quantity`` 是卖后剩余量，不能用它算名义金额。
+      卖出计划的 ``target_quantity`` 是计划卖出股数（delta）。
     - buy/hold：沿用 ``target_value``。
 
     Args:
@@ -184,6 +228,9 @@ def assemble(
     - target_quantity / target_value ← buy 沿用同名字段；sell/reduce 写入**计划动作
       数量/名义金额**（卖出股数 = abs(quantity_delta)，缺失时回退
       abs(current_quantity - target_quantity)；金额 = 卖出股数 × price_range 上限）
+    - base_quantity ← 仅 sell/reduce 写入 ``TradeAllocation.current_quantity``
+      （卖出前基线持仓，供 reconcile 按差值识别部分减仓）；缺失/None 保留 None，
+      旧行 NULL 由 reconcile 兼容回退；buy 恒为 None
     - source_composite ← unified_scoring 中该 symbol 的 composite_score（找不到 → None）
     - execution_mode ← lane == 'holding_exit' → 'immediate'，其余 → 'conditional'
     - valid_until ← immediate（holding_exit）为 today（当日立即计划，不展 +3d 条件窗口）；
@@ -196,6 +243,10 @@ def assemble(
     并存后同时执行；当日同标的重跑行与 pending 买单不受影响。
     UPSERT 语义：(plan_date, symbol, action) 已存在 → 更新字段；不存在 → 插入。
     全程 try/except，异常 logger.warning 后返回已成功部分，不抛出。
+
+    ``written`` 语义：自建 session 只有在 ``commit()`` 成功后才把记录计入返回值；
+    commit 失败立即 rollback 并返回空列表，绝不把未提交记录误报为已写入。
+    外部传入 session 由调用方 commit，本函数只做 flush 校验，不代替调用方提交。
     
     Args:
         decision: PortfolioDecision（Phase 2 输出）
@@ -206,7 +257,8 @@ def assemble(
     Returns:
         成功写入的 TradePlanRecord 列表
     """
-    written = []
+    written: list[TradePlanRecord] = []
+    staged: list[TradePlanRecord] = []
     own_session = session is None
     
     try:
@@ -237,6 +289,11 @@ def assemble(
                 else:
                     trigger_price = alloc.price_range[0] if alloc.price_range else None
                 
+                # 卖出/减仓基线持仓：用于 reconcile 按前后股数差值判定执行/部分执行
+                base_quantity = (
+                    _allocation_current_quantity(alloc) if is_sell else None
+                )
+
                 # 计划动作数量/金额：卖出写卖出股数与卖出名义金额，买入沿用同名字段
                 if is_sell:
                     action_quantity = abs(float(getattr(alloc, "quantity_delta", 0) or 0))
@@ -301,9 +358,12 @@ def assemble(
                     existing.valid_until = valid_until
                     existing.execution_mode = execution_mode
                     existing.source_composite = source_composite
+                    # 卖出/减仓写入基线持仓；alloc 缺失时保留旧行值，买入恒置 None
+                    if base_quantity is not None or not is_sell:
+                        existing.base_quantity = base_quantity
                     # blocked_reason 保留原值（GATE-1 拦截原因不应被覆盖）
                     logger.info(f"交易计划已更新（同日重跑）: {alloc.symbol} {alloc.action} @ {today}")
-                    written.append(existing)
+                    staged.append(existing)
                 else:
                     # 新插入
                     record = TradePlanRecord(
@@ -314,6 +374,7 @@ def assemble(
                         action=alloc.action,
                         target_quantity=float(plan_target_quantity),
                         target_value=float(plan_target_value),
+                        base_quantity=base_quantity,
                         target_weight=None,  # 本版不计算权重
                         trigger_price=trigger_price,
                         valid_until=valid_until,
@@ -324,7 +385,7 @@ def assemble(
                         blocked_reason='',
                     )
                     session.add(record)
-                    written.append(record)
+                    staged.append(record)
                     logger.info(f"交易计划已创建: {alloc.symbol} {alloc.action} @ {today}")
             
             except Exception as e:
@@ -333,10 +394,17 @@ def assemble(
         
         if own_session:
             session.commit()
+            written = staged
             logger.info(f"交易计划装配完成: {len(written)} 条 @ {today}")
+        else:
+            # 外部 session 由调用方 commit：仅 flush 校验可落库，不代替提交；
+            # flush 失败时不返回未落库记录，避免日志层误报「写入」。
+            session.flush()
+            written = staged
     
     except Exception as e:
         logger.warning(f"交易计划装配整体失败: {e}")
+        written = []
         if own_session and session:
             try:
                 session.rollback()
@@ -402,49 +470,69 @@ def _resolve_execution_mode(plan) -> str:
 
 def reconcile(
     as_of: date,
-    holdings_snapshot: dict,
+    holdings_snapshot: Optional[dict],
     session=None,
+    *,
+    snapshot_updated_at=None,
 ) -> list[TradePlanRecord]:
     """
     对账交易计划：读 plan_date <= as_of 且 execution_status='pending' 的全部行，
     与 holdings_snapshot 比对，回填执行状态。显式以 as_of 为对账时钟，不读宿主
     系统当前日期，便于历史回放。
-    
+
+    持仓快照约定（2026-12-21 施工包 1.1）：
+    - 只有「可信非空快照」（非空 Mapping 且所有持仓数量可转数值）才把
+      ``symbol not in snapshot`` 视为 ``actual_qty=0``（已清仓）；空 dict / None /
+      非法值视为不可信，保持 pending（除非已过期），绝不误判清仓。
+    - 截图差值四态不依赖快照更新时间：持仓未变即 cancelled；快照内保留元数据键
+      仅被忽略，不参与判定。
+    - 兼容既有调用 ``reconcile(as_of, {symbol: qty})``。
+
     对账规则（单账户口径，W3-pending：多账户合并口径待 Step 0 B1 裁决后重列）：
     - 执行语义 execution_mode：优先取 plan.execution_mode；存量旧行按 lane 推断
       （holding_exit，或 sell/reduce 且 target_quantity <= 0 → immediate，否则 conditional）
-    - immediate 计划：不被 valid_until 过期，直接按持仓快照评估；但 legacy 守卫例外：
-      lane == 'holding_reduce' 且 execution_mode 为 NULL 的旧行（仅因 target_quantity <= 0
-      被推断为 immediate）若 valid_until < as_of，仍先判 'expired'，不进持仓评估
-    - conditional 计划：valid_until 非空且 valid_until < as_of 且仍 pending → 先判 'expired'，
-      再做持仓比对
-    - buy 计划（数量语义 = 期望持仓量）：票在快照且数量 >= target_quantity*0.5 → 'executed'；
-      票在但 < 半仓 → 'partial'；票不在 → 'cancelled'
-    - 立即清仓计划：
-      数量语义 = 卖出的股数，不评估触发价，只看当日持仓快照——快照数量 <= 0 → 'executed'；
-      0 < 当前持仓 < plan.target_quantity → 'partial'（部分卖出）；其余（仍持有
-      >= 卖出目标或旧计划无卖出股数）→ 'cancelled'
-    - 其余 sell/reduce 计划（holding_reduce 道，数量语义 = 期望减掉的量）：票已从快照消失 →
-      'executed'（卖光即全额执行）；票仍在 → 'cancelled'（缺昨日基线无法算减掉量）
+    - 卖出/减仓且有 ``base_quantity``（卖出前基线持仓，新装配行）：
+      ``reduced = base_quantity - actual_qty``；``actual_qty == 0`` 或
+      ``reduced >= target_quantity`` → 'executed'；``0 < reduced < target_quantity``
+      → 'partial'（既有枚举，直接结案）；``reduced <= 0`` 且快照可信 →
+      'cancelled'（未变即 cancelled，不依赖快照更新时间或 valid_until）。
+      快照不可信时保持 pending（除非已过期）。
+    - ``base_quantity`` 为 NULL 的旧行保留兼容回退：
+      - immediate 计划：不被 valid_until 过期，直接按持仓快照评估；但 legacy 守卫例外：
+        lane == 'holding_reduce' 且 execution_mode 为 NULL 的旧行（仅因 target_quantity <= 0
+        被推断为 immediate）若 valid_until < as_of，仍先判 'expired'，不进持仓评估
+      - conditional 计划：valid_until 非空且 valid_until < as_of 且仍 pending → 先判
+        'expired'，再做持仓比对
+      - buy 计划（数量语义 = 期望持仓量）：票在快照且数量 >= target_quantity*0.5 →
+        'executed'；票在但 < 半仓 → 'partial'；票不在 → 'cancelled'
+      - 立即清仓计划：
+        数量语义 = 卖出的股数，不评估触发价，只看当日持仓快照——快照数量 <= 0 →
+        'executed'；0 < 当前持仓 < plan.target_quantity → 'partial'（部分卖出）；
+        其余（仍持有 >= 卖出目标或旧计划无卖出股数）→ 'cancelled'
+      - 其余 sell/reduce 计划（holding_reduce 道，数量语义 = 期望减掉的量）：票已从快照
+        消失 → 'executed'（卖光即全额执行）；票仍在 → 'cancelled'（缺昨日基线无法算减掉量）
 
-    注意卖出计划的数量语义与买入相反：持仓减少才是执行方向。清仓/减仓计划在
-    持仓快照无昨日基线时（holdings_snapshot 只有当日），减仓只看「消失/仍在」；
-    清仓计划用 plan.target_quantity（卖出股数）区分 partial（仍剩部分仓位）。
-    
     状态写回 + updated_at 由 ORM onupdate 承担。
     全程 try/except，异常 logger.warning 后返回已成功部分，不抛出。
-    
+    自建 session 仅在 commit() 成功后返回已更新记录；commit 失败 rollback 返回空。
+
     Args:
         as_of: 对账基准日期（显式时钟；扫描 plan_date <= as_of 的 pending 计划）
-        holdings_snapshot: 当日持仓快照 dict，symbol → 数量（股）
+        holdings_snapshot: 当日持仓快照 dict，symbol → 数量（股）；元数据键会被忽略
         session: SQLAlchemy Session（可选；为 None 时自建，用完提交关闭）
-    
+        snapshot_updated_at: 兼容保留参数，不参与截图差值判定
+
     Returns:
         状态已更新的 TradePlanRecord 列表
     """
-    updated = []
+    updated: list[TradePlanRecord] = []
+    staged: list[TradePlanRecord] = []
     cancelled_buy_symbols: set[str] = set()
     own_session = session is None
+    # snapshot_updated_at 仅为兼容保留，截图差值四态不依赖快照更新时间
+    _ = snapshot_updated_at
+    snapshot_map = _parse_holdings_snapshot(holdings_snapshot)
+    snapshot_trusted = snapshot_map is not None
     
     try:
         if own_session:
@@ -471,24 +559,96 @@ def reconcile(
                     plan.lane == 'holding_reduce'
                     and not getattr(plan, 'execution_mode', None)
                 )
-                if (
-                    plan.valid_until is not None
-                    and plan.valid_until < as_of
-                    and (_mode != 'immediate' or _legacy_holding_reduce)
-                ):
-                    plan.execution_status = 'expired'
-                    updated.append(plan)
-                    logger.info(f"交易计划已过期: {plan.symbol} {plan.action} @ {as_of}")
-                    continue
-                
-                # 比对持仓快照
-                current_quantity = holdings_snapshot.get(plan.symbol, 0)
-                
                 _is_sell = (plan.lane in ('holding_reduce', 'holding_exit')) or (
                     (plan.action or '').lower().startswith(('sell', 'reduce'))
                 )
                 _plan_sell_qty = float(plan.target_quantity or 0)
                 _is_immediate_exit = _mode == 'immediate'
+
+                _valid_until = getattr(plan, 'valid_until', None)
+                if isinstance(_valid_until, datetime):
+                    _valid_until = _valid_until.date()
+                _as_of_date = as_of.date() if isinstance(as_of, datetime) else as_of
+                _expired = (
+                    _valid_until is not None
+                    and _valid_until < _as_of_date
+                    and (_mode != 'immediate' or _legacy_holding_reduce)
+                )
+
+                _base_raw = getattr(plan, 'base_quantity', None)
+                _base_qty = None
+                if _base_raw is not None:
+                    try:
+                        _base_qty = float(_base_raw)
+                    except (TypeError, ValueError):
+                        _base_qty = None
+                _has_base = _is_sell and _base_qty is not None and _base_qty > 0
+
+                if _has_base:
+                    # 截图差值对账：reduced = 卖出前基线 - 当前实际持仓
+                    if not snapshot_trusted:
+                        # 快照缺失/不可信：不误判清仓，仅按有效期过期
+                        if _expired:
+                            plan.execution_status = 'expired'
+                            staged.append(plan)
+                            logger.info(
+                                f"交易计划已过期: {plan.symbol} {plan.action} @ {as_of}"
+                            )
+                        continue
+
+                    actual_qty = snapshot_map.get(plan.symbol, 0.0)
+                    reduced = float(_base_qty) - actual_qty
+                    target_qty = _plan_sell_qty
+                    if actual_qty <= 0:
+                        plan.execution_status = 'executed'
+                        logger.info(
+                            f"卖出计划已执行（票消失）: {plan.symbol} {plan.action} @ {as_of}"
+                        )
+                    elif target_qty > 0 and reduced >= target_qty:
+                        plan.execution_status = 'executed'
+                        logger.info(
+                            f"卖出计划已执行（减仓 {reduced:.0f}/{target_qty:.0f}）: "
+                            f"{plan.symbol} {plan.action} @ {as_of}"
+                        )
+                    elif target_qty > 0 and reduced > 0:
+                        plan.execution_status = 'partial'
+                        logger.info(
+                            f"卖出计划部分执行（减仓 {reduced:.0f}/{target_qty:.0f}）: "
+                            f"{plan.symbol} {plan.action} @ {as_of}"
+                        )
+                    elif target_qty <= 0 and reduced > 0:
+                        plan.execution_status = 'executed'
+                        logger.info(
+                            f"卖出计划已执行（减仓 {reduced:.0f}）: "
+                            f"{plan.symbol} {plan.action} @ {as_of}"
+                        )
+                    else:
+                        # reduced <= 0：快照可信即「未变 → cancelled」，不依赖
+                        # 快照更新时间或 valid_until
+                        plan.execution_status = 'cancelled'
+                        logger.info(
+                            f"卖出计划未执行（持仓未变）: {plan.symbol} {plan.action} @ {as_of}"
+                        )
+                    staged.append(plan)
+                    continue
+
+                # 兼容旧行（base_quantity NULL）与买入计划：过期优先
+                if _expired:
+                    plan.execution_status = 'expired'
+                    staged.append(plan)
+                    logger.info(f"交易计划已过期: {plan.symbol} {plan.action} @ {as_of}")
+                    continue
+
+                if not snapshot_trusted:
+                    # 快照缺失/不可信：不得把标的缺失当作已清仓，保持 pending
+                    logger.debug(
+                        "对账保持 pending（持仓快照不可信）: %s %s @ %s",
+                        plan.symbol, plan.action, as_of,
+                    )
+                    continue
+
+                # 比对持仓快照（可信非空快照：缺失标的视为 0 股）
+                current_quantity = snapshot_map.get(plan.symbol, 0.0)
 
                 if _is_immediate_exit:
                     # 立即清仓：不评估触发价，只看持仓快照
@@ -528,9 +688,9 @@ def reconcile(
                     else:
                         plan.execution_status = 'partial'
                         logger.info(f"买入计划部分执行: {plan.symbol} {plan.action} @ {as_of}")
-                
-                updated.append(plan)
-            
+
+                staged.append(plan)
+
             except Exception as e:
                 logger.warning(f"对账交易计划失败（跳过）: {plan.symbol} {plan.action} @ {as_of} - {e}")
                 continue
@@ -543,10 +703,15 @@ def reconcile(
 
         if own_session:
             session.commit()
+            updated = staged
             logger.info(f"交易计划对账完成: {len(updated)} 条 @ {as_of}")
-    
+        else:
+            # 外部 session 由调用方 commit；返回值只代表已更新的内存记录
+            updated = staged
+
     except Exception as e:
         logger.warning(f"交易计划对账整体失败: {e}")
+        updated = []
         if own_session and session:
             try:
                 session.rollback()
@@ -629,7 +794,7 @@ def assemble_log_lines(written: list, error: Optional[str] = None) -> list[str]:
         _valid_until = getattr(p, "valid_until", None)
         lines.append(
             f"- [{getattr(p, 'lane', '') or '-'}] {getattr(p, 'symbol', '')} "
-            f"{getattr(p, 'action', '')} {_qty:.0f}股 @触发 {_trigger_txt} → "
+            f"{getattr(p, 'action', '')} {_qty:.0f}股 @参考底价 {_trigger_txt} → "
             f"{getattr(p, 'execution_status', '')}（有效至 {_valid_until or '—'}）"
         )
     return lines

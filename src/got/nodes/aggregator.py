@@ -400,6 +400,8 @@ class AggregatorNode:
         verify_labels = Counter(
             str(getattr(intel, "verify_label", "") or "none") for intel in intels
         )
+        layer3_zscore_available = int(meta.get("layer3_zscore_available") or 0)
+        layer3_zscore_total = int(meta.get("layer3_zscore_total") or 0)
         name_by_code = {
             str(getattr(intel, "sector_code", "") or ""): str(
                 getattr(intel, "sector_name", "") or ""
@@ -444,7 +446,7 @@ class AggregatorNode:
             ),
             (
                 f"- 供数: status={meta.get('supply_status', '—')}；"
-                f"flow_metrics_missing={bool(meta.get('flow_metrics_missing'))}；"
+                f"layer3_zscore={layer3_zscore_available}/{layer3_zscore_total}；"
                 f"as_of={meta.get('as_of', '—')}"
             ),
         ]

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -192,7 +192,8 @@ def test_reconcile_cancelled_buy_closes_open_anchors(isolated_db) -> None:
     session.commit()
     session.close()
 
-    updated = reconcile(yesterday, {})
+    # 可信非空快照中不含 002741 → actual_qty=0（票消失）；空 dict 不可信不得误判清仓
+    updated = reconcile(yesterday, {"000001": 100})
     assert len(updated) == 1
 
     with isolated_db.get_session() as check:
@@ -250,6 +251,7 @@ def test_assemble_sell_writes_action_quantity_and_notional(isolated_db) -> None:
         assert exit_row.valid_until == plan_date
         assert exit_row.fill_price is None
         assert exit_row.executed_at is None
+        assert exit_row.base_quantity == pytest.approx(4200.0)
         reduce_row = (
             session.query(TradePlanRecord)
             .filter_by(symbol="600002")
@@ -258,6 +260,7 @@ def test_assemble_sell_writes_action_quantity_and_notional(isolated_db) -> None:
         assert reduce_row.lane == "holding_reduce"
         assert reduce_row.target_quantity == pytest.approx(300.0)
         assert reduce_row.target_value == pytest.approx(3000.0)
+        assert reduce_row.base_quantity == pytest.approx(1000.0)
         assert reduce_row.trigger_price == pytest.approx(9.8)
         assert reduce_row.execution_mode == "conditional"
         assert reduce_row.valid_until > plan_date
@@ -308,6 +311,7 @@ def test_assemble_writes_execution_mode_and_immediate_valid_until(isolated_db) -
     assert len(written) == 1
     assert written[0].execution_mode == "conditional"
     assert written[0].valid_until > plan_date
+    assert written[0].base_quantity is None
 
     # 同日重跑更新路径也必须写入 execution_mode / valid_until（旧行原为 NULL/远期）
     session = isolated_db.get_session()
@@ -339,6 +343,7 @@ def test_assemble_writes_execution_mode_and_immediate_valid_until(isolated_db) -
     assert len(updated_written) == 1
     assert updated_written[0].execution_mode == "immediate"
     assert updated_written[0].valid_until == plan_date
+    assert updated_written[0].base_quantity == pytest.approx(100.0)
 
 
 def test_reconcile_conditional_expired_before_holdings_evaluation(isolated_db) -> None:
@@ -551,7 +556,8 @@ def test_reconcile_legacy_holding_reduce_expires_while_exit_control_evaluates(
     session.commit()
     session.close()
 
-    updated = reconcile(as_of, {})
+    # 可信非空快照不含 600001 → 清仓票消失 → executed
+    updated = reconcile(as_of, {"000001": 100})
     assert {plan.symbol: plan.execution_status for plan in updated} == {
         "002311": "expired",
         "600001": "executed",
@@ -596,7 +602,7 @@ def test_migration_adds_trade_plan_timing_columns_idempotently(tmp_path) -> None
                     text("PRAGMA table_info(trade_plans)")
                 ).fetchall()
             }
-        assert {"execution_mode", "fill_price", "executed_at"} <= columns
+        assert {"execution_mode", "fill_price", "executed_at", "base_quantity"} <= columns
 
         # 幂等：再次执行迁移不报错、不破坏存量行
         db._migrate_trade_plan_timing_columns()
@@ -609,13 +615,14 @@ def test_migration_adds_trade_plan_timing_columns_idempotently(tmp_path) -> None
             }
             legacy_row = session.execute(
                 text(
-                    "SELECT symbol, execution_mode FROM trade_plans "
+                    "SELECT symbol, execution_mode, base_quantity FROM trade_plans "
                     "WHERE plan_date = '2026-10-20'"
                 )
             ).one()
         assert columns_again == columns
         assert legacy_row.symbol == "600519"
         assert legacy_row.execution_mode is None
+        assert legacy_row.base_quantity is None
     finally:
         DatabaseManager.reset_instance()
         Config.reset_instance()
@@ -623,3 +630,168 @@ def test_migration_adds_trade_plan_timing_columns_idempotently(tmp_path) -> None
             os.environ.pop("DATABASE_PATH", None)
         else:
             os.environ["DATABASE_PATH"] = old_database_path
+
+
+def _seed_base_sell_plan(
+    isolated_db,
+    *,
+    base_quantity: float = 4700.0,
+    target_quantity: float = 2300.0,
+    plan_date: date = date(2026, 10, 26),
+    valid_until: date = date(2026, 10, 29),
+    created_at: datetime = datetime(2026, 10, 26, 9, 0),
+    execution_mode: str = "conditional",
+    lane: str = "holding_reduce",
+) -> None:
+    session = isolated_db.get_session()
+    session.add(
+        TradePlanRecord(
+            plan_date=plan_date,
+            symbol="600001",
+            name="测试减仓",
+            lane=lane,
+            action="sell",
+            target_quantity=target_quantity,
+            target_value=23000.0,
+            base_quantity=base_quantity,
+            execution_status="pending",
+            execution_mode=execution_mode,
+            valid_until=valid_until,
+            created_at=created_at,
+        )
+    )
+    session.commit()
+    session.close()
+
+
+@pytest.mark.parametrize(
+    "actual_qty, expected_status",
+    [
+        (2400, "executed"),   # 4700 → 2400，reduced=2300 == target=2300
+        (3500, "partial"),    # 4700 → 3500，reduced=1200 < target=2300
+    ],
+)
+def test_reconcile_base_sell_delta_marks_executed_or_partial(
+    isolated_db, actual_qty, expected_status
+) -> None:
+    """截图差值对账：按 base_quantity - actual_qty 判 executed/partial。"""
+    _seed_base_sell_plan(isolated_db)
+    as_of = date(2026, 10, 27)
+
+    updated = reconcile(as_of, {"600001": actual_qty})
+
+    assert len(updated) == 1
+    assert updated[0].execution_status == expected_status
+    with isolated_db.get_session() as check:
+        assert check.query(TradePlanRecord).one().execution_status == expected_status
+
+
+def test_reconcile_base_sell_unchanged_cancelled_without_snapshot_timestamp(
+    isolated_db,
+) -> None:
+    """4700→4700 未变且无快照时间戳：快照可信即直接 cancelled（未变即 cancelled）。"""
+    _seed_base_sell_plan(isolated_db)
+    as_of = date(2026, 10, 27)
+
+    updated = reconcile(as_of, {"600001": 4700})
+
+    assert len(updated) == 1
+    assert updated[0].execution_status == "cancelled"
+    with isolated_db.get_session() as check:
+        assert check.query(TradePlanRecord).one().execution_status == "cancelled"
+
+
+@pytest.mark.parametrize(
+    "snapshot",
+    [
+        None,
+        {},
+        {"600001": None},
+        {"__snapshot_updated_at__": "2026-10-27T09:00:00"},
+    ],
+)
+def test_reconcile_missing_or_untrusted_snapshot_does_not_falsely_clear(
+    isolated_db, snapshot
+) -> None:
+    """快照缺失/为空/不可信：不得把标的缺失当成已清仓，保持 pending。"""
+    _seed_base_sell_plan(isolated_db)
+    as_of = date(2026, 10, 27)
+
+    updated = reconcile(as_of, snapshot)
+
+    assert updated == []
+    with isolated_db.get_session() as check:
+        assert check.query(TradePlanRecord).one().execution_status == "pending"
+
+
+def test_reconcile_untrusted_snapshot_still_expires_after_valid_until(
+    isolated_db,
+) -> None:
+    """快照不可信但已超过 valid_until：仍按过期结案。"""
+    _seed_base_sell_plan(isolated_db, valid_until=date(2026, 10, 25))
+    as_of = date(2026, 10, 27)
+
+    updated = reconcile(as_of, {})
+
+    assert len(updated) == 1
+    assert updated[0].execution_status == "expired"
+
+
+def test_assemble_commit_failure_does_not_report_written(
+    isolated_db, monkeypatch
+) -> None:
+    """自建 session commit 失败：rollback 且返回空列表，不得误报 written。"""
+    session = isolated_db.get_session()
+    original_rollback = session.rollback
+    rollback_calls = {"count": 0}
+
+    def _fail_commit():
+        raise RuntimeError("commit failed")
+
+    def _tracking_rollback():
+        rollback_calls["count"] += 1
+        return original_rollback()
+
+    monkeypatch.setattr(session, "commit", _fail_commit)
+    monkeypatch.setattr(session, "rollback", _tracking_rollback)
+    original_get_session = isolated_db.get_session
+    monkeypatch.setattr(isolated_db, "get_session", lambda: session)
+
+    written = assemble(
+        _decision([_allocation()]), SimpleNamespace(), date(2026, 10, 27)
+    )
+
+    monkeypatch.setattr(isolated_db, "get_session", original_get_session)
+    assert written == []
+    assert rollback_calls["count"] == 1
+    with original_get_session() as check:
+        assert check.query(TradePlanRecord).count() == 0
+
+
+def test_assemble_external_session_defers_commit_to_caller(
+    isolated_db, monkeypatch
+) -> None:
+    """外部传入 session：assemble 不代替调用方 commit，仅 flush 校验并返回记录。"""
+    session = isolated_db.get_session()
+    commit_calls = []
+    original_commit = session.commit
+
+    def _spy_commit():
+        commit_calls.append(1)
+        return original_commit()
+
+    monkeypatch.setattr(session, "commit", _spy_commit)
+    written = assemble(
+        _decision([_allocation()]),
+        SimpleNamespace(),
+        date(2026, 10, 27),
+        session=session,
+    )
+
+    assert len(written) == 1
+    assert written[0].execution_status == "pending"
+    assert commit_calls == []
+    session.commit()
+    session.close()
+    with isolated_db.get_session() as check:
+        assert check.query(TradePlanRecord).count() == 1
