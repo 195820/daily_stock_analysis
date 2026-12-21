@@ -1991,8 +1991,16 @@ class NewsAnalysisNode:
 
         high_events = [e for e in events if e.impact_level == "high"]
         if high_events:
-            titles = "、".join(e.title for e in high_events[:3])
-            parts.append(f"高影响事件: {titles}。")
+            seen_titles: list[str] = []
+            for e in high_events:
+                title = (e.title or "").strip()
+                if title and title not in seen_titles:
+                    seen_titles.append(title)
+                if len(seen_titles) >= 3:
+                    break
+            if seen_titles:
+                titles = "、".join(seen_titles)
+                parts.append(f"高影响事件: {titles}。")
 
         positive = [e for e in events if e.sentiment == "positive"]
         negative = [e for e in events if e.sentiment == "negative"]

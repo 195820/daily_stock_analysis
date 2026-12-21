@@ -413,11 +413,12 @@ def assemble(
                 ).first()
                 
                 if existing:
-                    # 同日重跑：更新字段（UPSERT 语义）；新决策重新置 pending，
-                    # 避免当日先对账 cancelled 后新计划沿用旧状态而失效。
+                    # 同日重跑：更新字段（UPSERT 语义）；仅对未成交状态（如 cancelled/expired）
+                    # 重新置 pending，避免覆盖已对账的 executed/partial 记录。
                     existing.name = alloc.name
                     existing.lane = lane
-                    existing.execution_status = 'pending'
+                    if existing.execution_status not in ('executed', 'partial'):
+                        existing.execution_status = 'pending'
                     existing.target_quantity = float(plan_target_quantity)
                     existing.target_value = float(plan_target_value)
                     existing.trigger_price = trigger_price

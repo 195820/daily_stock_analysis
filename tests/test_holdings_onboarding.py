@@ -478,6 +478,7 @@ def test_manual_override_highest_priority_no_llm_and_never_overwritten(
         session.close()
     override_row = rows["002009"]
     assert override_row.primary_board_code == "880703"
+    assert override_row.sector_name == "人形机器人"
     assert override_row.manual_override == "880703"
     assert override_row.attribution_source == "manual_override"
     assert override_row.last_onboarding_attempt_date == AS_OF

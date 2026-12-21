@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### 本地工作（GOT 及仓库自维护，非上游发布内容）
 
+- [修复] **同日重跑计划状态保护、持仓板块名同步与消息面标题去重（2026-12-21）**：`decision_plan.assemble()` 同日 UPSERT 仅在现有计划非 `executed`/`partial` 时复位为 `pending`，避免覆盖已对账成交/部分成交记录；`holdings_onboarding` 人工覆写更新 `primary_board_code` 时同步刷新 `sector_name`，防止 watch_alerts 与报告残留旧板块名；`NewsAnalysisNode._fallback_reasoning()` 拼接高影响事件标题前按去空白标题保序去重。
+
 - [修复] **Node 4 批扫输出预算与截断恢复（2026-12-21）**：全量标题批扫 prompt 将 `macro_policy` / `supply_shock` / `earnings_breakthrough` / `negative_risk` 改为单批硬性上限（4/6/4/4，合计 18 条）并明确禁止超限与解释文本；`GOT_NODE4_BUCKET_MAX_TOKENS` 与 `GOT_NODE4_NEGATIVE_MAX_TOKENS` 缺省值/上限均提至 8000（`.env.example` 同步），避免 13:30 全量电报（11 批 × 2400 tokens）全部 `finish_reason=length` 导致 Node 4 `parse_failures=11`、0 事件与 `unmapped_rate=1.0`。单批截断时新增最多 2 层二分重试（`split_retries` 留痕），仅最终仍失败才计 `parse_failures`/`truncated` 并降级负面风险。
 
 - [修复] **同日重跑交易计划状态复位与 Node 6 语义核验分批（2026-12-21）**：`decision_plan.assemble()` 同日 UPSERT 现有计划时重置 `execution_status='pending'`，修复“先 reconcile 因持仓未变判 cancelled → 同日重跑装配沿用 cancelled 导致新卖单失效”；Node 6 `_apply_verify` 按 `VERIFY_BATCH_SIZE=30` 分批调用语义核验并合并 `verdicts`/`counters`（`verify.batches` 留痕），`aggregator` 单次核验输出预算由 4096 提至 8000，避免 132 板块 verdicts 触发 `finish_reason=length` 后 Fail-Closed 清空全部 actionable。

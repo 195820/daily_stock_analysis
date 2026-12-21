@@ -933,6 +933,10 @@ def onboard_holdings(
                         existing.secondary_driver_codes = json.dumps(
                             list(secondary), ensure_ascii=False
                         )
+                        if attribution_source == ATTR_MANUAL_OVERRIDE and primary:
+                            override_board_name = _opt_text(board_names_map.get(primary))
+                            if override_board_name:
+                                existing.sector_name = override_board_name
                         if summary is not None:
                             existing.entry_thesis_summary = summary
                         existing.attribution_source = attribution_source

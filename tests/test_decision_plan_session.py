@@ -563,6 +563,77 @@ def test_assemble_same_day_rerun_resets_cancelled_plan_to_pending(
         assert row.base_quantity == pytest.approx(2400.0)
 
 
+def test_assemble_same_day_rerun_preserves_executed_and_partial_status(
+    isolated_db,
+) -> None:
+    """同日重跑不得把已对账的 executed / partial 计划覆盖回 pending。"""
+    today = date(2026, 10, 27)
+    session = isolated_db.get_session()
+    session.add_all([
+        TradePlanRecord(
+            plan_date=today,
+            symbol="002311",
+            name="海大集团",
+            lane="holding_reduce",
+            action="sell",
+            target_quantity=200.0,
+            target_value=2000.0,
+            base_quantity=2400.0,
+            execution_status="executed",
+            execution_mode="conditional",
+            valid_until=today + timedelta(days=3),
+        ),
+        TradePlanRecord(
+            plan_date=today,
+            symbol="000858",
+            name="五粮液",
+            lane="holding_reduce",
+            action="sell",
+            target_quantity=100.0,
+            target_value=1500.0,
+            base_quantity=1000.0,
+            execution_status="partial",
+            execution_mode="conditional",
+            valid_until=today + timedelta(days=3),
+        ),
+    ])
+    session.commit()
+    session.close()
+
+    allocs = [
+        _allocation(
+            symbol="002311",
+            name="海大集团",
+            action="sell",
+            current_quantity=2200,
+            target_quantity=2000,
+            quantity_delta=-200,
+            target_value=3410.0,
+            price_range=(17.05, 17.4),
+        ),
+        _allocation(
+            symbol="000858",
+            name="五粮液",
+            action="sell",
+            current_quantity=950,
+            target_quantity=900,
+            quantity_delta=-50,
+            target_value=750.0,
+            price_range=(15.0, 15.5),
+        ),
+    ]
+    written = assemble(_decision(allocs), SimpleNamespace(), today)
+    by_symbol = {r.symbol: r.execution_status for r in written}
+    assert by_symbol == {"002311": "executed", "000858": "partial"}
+
+    with isolated_db.get_session() as check:
+        rows = {
+            r.symbol: r.execution_status
+            for r in check.query(TradePlanRecord).filter_by(plan_date=today).all()
+        }
+        assert rows == {"002311": "executed", "000858": "partial"}
+
+
 def test_reconcile_legacy_holding_reduce_expires_while_exit_control_evaluates(
     isolated_db,
 ) -> None:
