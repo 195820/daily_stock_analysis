@@ -537,6 +537,64 @@ class Node4LedgerTest(unittest.TestCase):
 
     # ── 查询形状 ──
 
+    def test_query_excludes_negated_announcement_rows_but_keeps_followup_plan(self):
+        day1 = self.day - timedelta(days=1)
+        day2 = self.day
+        exempted_title = (
+            "开普检测:关于公司部分大股东、董事减持计划期限届满未减持公司股份的公告"
+        )
+        followup_title = "关于股东减持计划期限届满未减持及后续拟减持的公告"
+        self._insert_row(
+            "ann:4939",
+            exempted_title,
+            "880520",
+            day1,
+            event_kind="announcement",
+            direction="negative",
+        )
+        self._insert_row(
+            "ann:keep",
+            followup_title,
+            "880520",
+            day2,
+            event_kind="announcement",
+            direction="negative",
+        )
+        self._insert_row(
+            "ann:bad1",
+            "关于控股股东取消减持计划的公告",
+            "880520",
+            day1,
+            event_kind="announcement",
+            direction="negative",
+        )
+        self._insert_row(
+            "ann:bad2",
+            "关于股东提前终止减持计划的公告",
+            "880520",
+            day2,
+            event_kind="announcement",
+            direction="negative",
+        )
+
+        queried = ledger.query_board_ledger("880520", 14, day2)
+        self.assertEqual(
+            [item["title"] for item in queried["items"]], [followup_title],
+        )
+        self.assertEqual(queried["count"], 1)
+        self.assertFalse(queried["fermenting_cluster"])
+
+        pulled = ledger.pull_ledger_for_boards(["880520"], day2, lookback_days=14)
+        self.assertEqual(
+            [item["title"] for item in pulled["880520"]["items"]],
+            [followup_title],
+        )
+        self.assertEqual(
+            ledger.fermenting_clusters(day2, lookback_days=14, min_mentions=3),
+            [],
+        )
+        self.assertEqual(ledger.ledger_total_items(day2, days=30), 1)
+
     def test_query_result_shape(self):
         self._mount(
             [

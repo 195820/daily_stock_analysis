@@ -485,12 +485,20 @@ class TestComputeSectorIntervalReturn(unittest.TestCase):
         self.assertEqual(first["start_date"], "2026-08-03")
         self.assertEqual(first["end_date"], "2026-08-05")
         self.assertEqual(second, first)
-        # 缓存命中：不重复拉取板块/基准 K 线
-        fetcher.get_daily_data.assert_called_once_with("000300.SH", days=14)
+        # 缓存命中：不重复拉取板块/基准 K 线（基准统一按最大窗口 60 天拉取）
+        fetcher.get_daily_data.assert_called_once_with("000300.SH", days=60)
 
-    def test_benchmark_unavailable_still_returns_sector(self):
+    def test_benchmark_tuple_return_unpacked(self):
+        """DataFetcherManager.get_daily_data 返回 (DataFrame, source) 元组时正确解包。"""
         fetcher = MagicMock()
-        fetcher.get_daily_data.side_effect = RuntimeError("benchmark down")
+        fetcher.get_daily_data.return_value = (
+            _make_kline_df([
+                ("2026-08-03", 100, 101),
+                ("2026-08-04", 101, 101),
+                ("2026-08-05", 101, 102),
+            ]),
+            "eastmoney",
+        )
         with patch.object(
             self.tracker, "_get_board_code", return_value=("880001", "exact"),
         ), patch.object(
@@ -503,8 +511,112 @@ class TestComputeSectorIntervalReturn(unittest.TestCase):
 
         self.assertIsNotNone(result)
         self.assertAlmostEqual(result["sector_return_pct"], 10.0, places=6)
+        self.assertAlmostEqual(result["benchmark_return_pct"], 2.0, places=6)
+        self.assertAlmostEqual(result["excess_return_pct"], 8.0, places=6)
+
+    def test_benchmark_empty_df_warns_and_fail_open(self):
+        """空 DataFrame 基准结果记录 warning，仍返回板块收益且基准/超额为 None。"""
+        fetcher = MagicMock()
+        fetcher.get_daily_data.return_value = pd.DataFrame(
+            columns=["date", "open", "close"]
+        )
+        with patch.object(
+            self.tracker, "_get_board_code", return_value=("880001", "exact"),
+        ), patch.object(
+            self.tracker, "_fetch_board_kline", return_value=self._sector_df(),
+        ), self.assertLogs(
+            "src.got.catalyst_realization", level="WARNING"
+        ) as logs:
+            result = self.tracker.compute_sector_interval_return(
+                "半导体", date(2026, 8, 3), date(2026, 8, 5),
+                fetcher=fetcher,
+            )
+
+        self.assertIsNotNone(result)
+        self.assertAlmostEqual(result["sector_return_pct"], 10.0, places=6)
         self.assertIsNone(result["benchmark_return_pct"])
         self.assertIsNone(result["excess_return_pct"])
+        self.assertTrue(
+            any("基准 000300.SH" in line for line in logs.output)
+        )
+
+    def test_benchmark_non_dataframe_warns_and_fail_open(self):
+        """非 DataFrame 基准结果（如 None）记录 warning 且 fail-open。"""
+        fetcher = MagicMock()
+        fetcher.get_daily_data.return_value = None
+        with patch.object(
+            self.tracker, "_get_board_code", return_value=("880001", "exact"),
+        ), patch.object(
+            self.tracker, "_fetch_board_kline", return_value=self._sector_df(),
+        ), self.assertLogs(
+            "src.got.catalyst_realization", level="WARNING"
+        ):
+            result = self.tracker.compute_sector_interval_return(
+                "半导体", date(2026, 8, 3), date(2026, 8, 5),
+                fetcher=fetcher,
+            )
+
+        self.assertIsNotNone(result)
+        self.assertAlmostEqual(result["sector_return_pct"], 10.0, places=6)
+        self.assertIsNone(result["benchmark_return_pct"])
+        self.assertIsNone(result["excess_return_pct"])
+
+    def test_benchmark_unavailable_still_returns_sector(self):
+        fetcher = MagicMock()
+        fetcher.get_daily_data.side_effect = RuntimeError("benchmark down")
+        with patch.object(
+            self.tracker, "_get_board_code", return_value=("880001", "exact"),
+        ), patch.object(
+            self.tracker, "_fetch_board_kline", return_value=self._sector_df(),
+        ), self.assertLogs(
+            "src.got.catalyst_realization", level="WARNING"
+        ):
+            result = self.tracker.compute_sector_interval_return(
+                "半导体", date(2026, 8, 3), date(2026, 8, 5),
+                fetcher=fetcher,
+            )
+
+        self.assertIsNotNone(result)
+        self.assertAlmostEqual(result["sector_return_pct"], 10.0, places=6)
+        self.assertIsNone(result["benchmark_return_pct"])
+        self.assertIsNone(result["excess_return_pct"])
+
+    def test_benchmark_requested_once_across_sectors_and_ranges(self):
+        """多个板块/多个日期范围共享实例级基准缓存，只请求基准 1 次。"""
+        fetcher = MagicMock()
+        fetcher.get_daily_data.return_value = (
+            _make_kline_df([
+                ("2026-08-03", 100, 101),
+                ("2026-08-04", 101, 101),
+                ("2026-08-05", 101, 102),
+                ("2026-08-06", 102, 104),
+            ]),
+            "eastmoney",
+        )
+        with patch.object(
+            self.tracker, "_get_board_code", return_value=("880001", "exact"),
+        ), patch.object(
+            self.tracker, "_fetch_board_kline", return_value=self._sector_df(),
+        ):
+            r1 = self.tracker.compute_sector_interval_return(
+                "半导体", date(2026, 8, 3), date(2026, 8, 5),
+                fetcher=fetcher,
+            )
+            r2 = self.tracker.compute_sector_interval_return(
+                "半导体", date(2026, 8, 3), date(2026, 8, 6),
+                fetcher=fetcher,
+            )
+            r3 = self.tracker.compute_sector_interval_return(
+                "消费电子", date(2026, 8, 3), date(2026, 8, 5),
+                fetcher=fetcher,
+            )
+
+        self.assertIsNotNone(r1)
+        self.assertIsNotNone(r2)
+        self.assertIsNotNone(r3)
+        self.assertAlmostEqual(r2["benchmark_return_pct"], 4.0, places=6)
+        self.assertEqual(fetcher.get_daily_data.call_count, 1)
+        fetcher.get_daily_data.assert_called_once_with("000300.SH", days=60)
 
     def test_accepts_board_code_directly(self):
         fetcher = MagicMock()

@@ -416,6 +416,7 @@ def _write_reasoning_md(
         # 「低于 0.7 只进日历展示、标参考、退出评分」，此前这里硬筛 0.7 + 10-22 起低置信
         # 事件重新入历（narrative conf 0.50~0.60），导致标题写着 N 个事件、正文一条不渲染。
         from src.got.catalyst_config import CATALYST_CONFIDENCE_GATE
+        from collections import defaultdict
 
         render_events = list(cal.events)
 
@@ -423,6 +424,17 @@ def _write_reasoning_md(
             return " ·参考" if e.confidence < CATALYST_CONFIDENCE_GATE else ""
 
         three_star = [e for e in cal.events if e.impact_level == 3]
+        arrow_map = {"positive": "📈", "negative": "📉", "binary": "⚖️", "drift": "🌀"}
+
+        def _fmt_event(e, *, date_prefix: str = "") -> str:
+            stars = "★" * e.impact_level
+            arrow = arrow_map.get(e.direction, "•")
+            tag = f" `{e.category_tag}`" if e.category_tag else ""
+            prefix = f"{date_prefix} " if date_prefix else ""
+            return (
+                f"- {prefix}{arrow} {stars} **{e.sector}**: {e.title}{tag} "
+                f"(置信{e.confidence:.0%}{_ref_tag(e)})"
+            )
 
         lines.append(f"## 📅 催化剂日历（{len(cal.events)} 事件，{len(three_star)} 个 ★★★）— {cal.refresh_mode}")
         lines.append("")
@@ -432,38 +444,30 @@ def _write_reasoning_md(
         # 延续至生效，非今日发生）」——与日期无关：10-20 新闻 → 10-21 次日反应的
         # SK 海力士事件 event_date=今天、就是今日催化，却被标成「历史事件传导」。
         # 日历已按 event_date >= today 过滤（_load_active_events），事件日=今天即今日事件。
+        # 2026-12 施工包 2.4：取消 [:8] 硬截断，标题计数与明细条数保持一致。
         today_events = [e for e in render_events if e.event_date == today]
         if today_events:
-            arrow_map = {"positive": "📈", "negative": "📉", "binary": "⚖️", "drift": "🌀"}
-
-            def _fmt_event(e) -> str:
-                stars = "★" * e.impact_level
-                arrow = arrow_map.get(e.direction, "•")
-                tag = f" `{e.category_tag}`" if e.category_tag else ""
-                return f"- {arrow} {stars} **{e.sector}**: {e.title}{tag} (置信{e.confidence:.0%}{_ref_tag(e)})"
-
             lines.append(f"**今日（{today}）{len(today_events)} 个事件:**")
-            for e in sorted(today_events, key=lambda x: (-x.impact_level, -x.confidence))[:8]:
+            for e in sorted(today_events, key=lambda x: (-x.impact_level, -x.confidence)):
                 lines.append(_fmt_event(e))
             lines.append("")
 
-        # ── 未来 2 周按日期展示（每日 Top 事件）──
+        # ── 未来 2 周按日期展示（列出每日全部事件）──
+        # 2026-12 施工包 2.4：取消 [:7] 天截断与每日仅 Top1 展示，
+        # 使「未来 N 个事件」标题计数 = 实际明细条数。
         future_events = [e for e in render_events if e.event_date > today]
         if future_events:
-            # 按日期分组，每日取 impact_level 最高的 2 个
-            from collections import defaultdict
             by_date = defaultdict(list)
             for e in future_events:
                 by_date[e.event_date].append(e)
 
-            lines.append(f"**未来 {len(future_events)} 个事件（按日期）:**")
-            for d in sorted(by_date.keys())[:7]:  # 最多展示 7 天
+            lines.append(
+                f"**未来 {len(future_events)} 个事件（按日期，共 {len(by_date)} 天）:**"
+            )
+            for d in sorted(by_date.keys()):
                 day_events = sorted(by_date[d], key=lambda x: (-x.impact_level, -x.confidence))
-                top = day_events[0]
-                stars = "★" * top.impact_level
-                arrow = {"positive": "📈", "negative": "📉", "binary": "⚖️", "drift": "🌀"}.get(top.direction, "•")
-                extra = f" +{len(day_events)-1}个" if len(day_events) > 1 else ""
-                lines.append(f"- {d} {arrow} {stars} **{top.sector}**: {top.title}{extra} (置信{top.confidence:.0%}{_ref_tag(top)})")
+                for e in day_events:
+                    lines.append(_fmt_event(e, date_prefix=str(d)))
             lines.append("")
 
         # ── 按板块聚合：哪些板块有 upcoming catalyst ──
@@ -471,10 +475,10 @@ def _write_reasoning_md(
             sector_events = defaultdict(list)
             for e in future_events:
                 sector_events[e.sector].append(e)
-            # 按事件数排序，展示有最多催化剂的板块
-            top_sectors = sorted(sector_events.items(), key=lambda x: -len(x[1]))[:8]
+            # 按事件数排序，展示有最多催化剂的板块（2026-12 施工包 2.4：取消 [:8]）
+            top_sectors = sorted(sector_events.items(), key=lambda x: -len(x[1]))
             if top_sectors:
-                lines.append("**板块催化密度（未来 2 周）:**")
+                lines.append(f"**板块催化密度（未来 2 周，共 {len(top_sectors)} 个板块）:**")
                 for sector, evts in top_sectors:
                     dates = sorted(set(e.event_date for e in evts))
                     max_impact = max(e.impact_level for e in evts)

@@ -24,7 +24,9 @@ from src.got.catalyst_config import (
     GOT_NODE4_PULL_LOOKBACK_DAYS,
     GOT_NODE4_PULL_MAX_BOARDS,
 )
+from src.got.node4.announcements import is_negative_announcement_title
 from src.got.node4.lexicon import is_macro_digest_title
+from src.got.news_retrieval import normalize_title
 
 logger = logging.getLogger(__name__)
 
@@ -251,13 +253,89 @@ def _clean_board_codes(board_codes: Any, limit: int) -> list[str]:
     return boards[:limit]
 
 
+def _canonical_token(row: dict) -> str:
+    """复用 Node 6 的 canonical token 归一化（延迟导入避免模块级耦合）。"""
+    try:
+        from src.got.node6.v5_defensive import _canonical_event_token
+    except Exception:  # noqa: BLE001 — 极端导入失败时退回原始标识
+        token = str(
+            row.get("cluster_id")
+            or row.get("item_id")
+            or row.get("event_id")
+            or ""
+        )
+        return token.strip()
+    return str(_canonical_event_token(row) or "").strip()
+
+
 def _row_key(row: dict, board_code: str) -> tuple[str, str, str]:
-    """去重键：``(board_code, cluster_id, title)``。"""
-    return (
-        str(row.get("board_code") or board_code),
-        str(row.get("cluster_id") or ""),
-        str(row.get("title") or ""),
+    """去重键：``(board_code, direction, normalize_title)``。
+
+    同标题但 ``news:llm_extracted:*`` / ``evt:ev:*`` 双 cluster_id 的台账行
+    会折叠到同一键；方向不同不合并。标题缺失时退化用 canonical token。
+    """
+    code = str(row.get("board_code") or board_code)
+    direction = str(row.get("direction") or "neutral").strip().lower()
+    norm_title = normalize_title(str(row.get("title") or ""))
+    if not norm_title:
+        norm_title = _canonical_token(row)
+    return (code, direction or "neutral", norm_title)
+
+
+def _row_completeness(row: dict) -> int:
+    """字段非空计数：用于同标题折叠时保留信息更完整的一行。"""
+    count = 0
+    for value in row.values():
+        if value is None:
+            continue
+        if isinstance(value, str):
+            if value.strip():
+                count += 1
+        elif isinstance(value, (list, tuple, dict, set)):
+            if value:
+                count += 1
+        else:
+            count += 1
+    return count
+
+
+def _cluster_id_of(row: dict) -> str:
+    return str(
+        row.get("cluster_id")
+        or row.get("item_id")
+        or row.get("event_id")
+        or ""
     )
+
+
+def _cluster_preference(row: dict) -> int:
+    """并列完整性时的来源偏好：``evt:ev:*`` > 其他 > ``news:llm_extracted:*``。"""
+    cluster_id = _cluster_id_of(row)
+    if cluster_id.startswith("evt:ev:"):
+        return 2
+    if cluster_id.startswith("news:llm_extracted:"):
+        return 0
+    return 1
+
+
+def _should_replace_evidence(new_row: dict, old_row: dict) -> bool:
+    """新行是否应替换已保留的同键行（字段更完整；并列时优先 evt:ev:*）。"""
+    new_score = _row_completeness(new_row)
+    old_score = _row_completeness(old_row)
+    if new_score != old_score:
+        return new_score > old_score
+    return _cluster_preference(new_row) > _cluster_preference(old_row)
+
+
+def _is_exempted_announcement_item(item: dict) -> bool:
+    """读端防御：公告负面旧误标行且标题已被否定句式豁免时跳过。"""
+    kind = str(item.get("event_kind") or "").strip().lower()
+    if kind not in ("announcement", "announcements", "ann"):
+        return False
+    direction = str(item.get("direction") or "").strip().lower()
+    if direction != "negative":
+        return False
+    return not is_negative_announcement_title(str(item.get("title") or ""))
 
 
 def _merge_ledger_evidence(
@@ -270,27 +348,21 @@ def _merge_ledger_evidence(
 ) -> tuple[int, int, int]:
     """把台账行转换为证据行并合并进 ``board_ledger_evidence``（不覆盖其他板块）。
 
-    合并后按 ``(board_code, cluster_id, title)`` 去重（含已有行与本次拉取行），
-    避免重复回拉灌入重复簇；宏观/大盘综述等 ``macro_digest`` 行只计不合并
-    （归档事实不动，消费侧屏蔽）。Returns ``(新增行数, 去重丢弃行数, 噪声过滤行数)``。
+    合并后按 ``(board_code, direction, normalize_title)`` 折叠同标题双行
+    （含已有行与本次拉取行），保留字段更完整的一行，并列时优先 ``evt:ev:*``；
+    避免 ``news:llm_extracted:*`` / ``evt:ev:*`` 双 cluster_id 重复灌入。
+    宏观/大盘综述等 ``macro_digest`` 行只计不合并（归档事实不动，消费侧屏蔽）。
+    Returns ``(新增行数, 去重丢弃行数, 噪声过滤行数)``。
 
     ``return_provider(board_code, start_date, end_date)`` 可注入以替代默认兑现
     追踪器（仅在台账行带有效首见日期时懒加载/调用），结果按板块+首见日缓存。
     """
     existing = getattr(news_ctx, "board_ledger_evidence", None)
-    merged: dict[str, list[dict]] = (
+    merged: dict[str, list[Any]] = (
         {code: list(rows or []) for code, rows in existing.items()}
         if isinstance(existing, dict)
         else {}
     )
-    seen: dict[str, set[tuple[str, str, str]]] = {
-        code: {
-            _row_key(row, code)
-            for row in rows
-            if isinstance(row, dict)
-        }
-        for code, rows in merged.items()
-    }
     as_of_day = _parse_date_value(as_of)
     provider = return_provider
     provider_resolved = provider is not None
@@ -337,9 +409,26 @@ def _merge_ledger_evidence(
     for code in boards:
         bucket = ledger.get(code) or {}
         items = bucket.get("items") or []
-        board_seen = seen.setdefault(code, set())
+        board_rows: list[Any] = list(merged.get(code) or [])
+        board_index: dict[tuple[str, str, str], int] = {}
+        compacted: list[Any] = []
+        for row in board_rows:
+            if not isinstance(row, dict):
+                compacted.append(row)
+                continue
+            key = _row_key(row, code)
+            existing_idx = board_index.get(key)
+            if existing_idx is not None:
+                if _should_replace_evidence(row, compacted[existing_idx]):
+                    compacted[existing_idx] = row
+                continue
+            board_index[key] = len(compacted)
+            compacted.append(row)
+        board_rows = compacted
         for item in items:
             if not isinstance(item, dict):
+                continue
+            if _is_exempted_announcement_item(item):
                 continue
             if (
                 item.get("content_tag") == "macro_digest"
@@ -363,12 +452,17 @@ def _merge_ledger_evidence(
                 continue
             row["board_code"] = code
             key = _row_key(row, code)
-            if key in board_seen:
+            existing_idx = board_index.get(key)
+            if existing_idx is not None:
                 deduped += 1
+                if _should_replace_evidence(row, board_rows[existing_idx]):
+                    board_rows[existing_idx] = row
                 continue
-            board_seen.add(key)
-            merged.setdefault(code, []).append(row)
+            board_index[key] = len(board_rows)
+            board_rows.append(row)
             total += 1
+        if board_rows or code in merged:
+            merged[code] = board_rows
     news_ctx.board_ledger_evidence = merged
     return total, deduped, macro_digest_filtered
 

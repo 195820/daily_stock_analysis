@@ -120,6 +120,7 @@ def _run(
     extract_capture=None,
     patch_extract=True,
     ann_feed=None,
+    com_feed=None,
 ):
     vocab = vocab or _vocab()
     monkeypatch.setattr(pipeline, "TRACE_DIR", tmp_path / "got_daily")
@@ -146,11 +147,16 @@ def _run(
             "build_announcement_feed",
             lambda as_of, v, *, enabled=True: (list(ann), ann_status),
         )
-    monkeypatch.setattr(
-        pipeline,
-        "build_commodity_events",
-        lambda as_of, v, *, enabled=True, threshold_pct=3.0: (list(com), com_status),
-    )
+    if com_feed is not None:
+        monkeypatch.setattr(pipeline, "build_commodity_events", com_feed)
+    else:
+        monkeypatch.setattr(
+            pipeline,
+            "build_commodity_events",
+            lambda as_of, v, *, enabled=True, threshold_pct=3.0: (
+                list(com), com_status
+            ),
+        )
 
     def _extract(
         raw, v, llm_call, *, cap=60, max_tokens=1600,
@@ -790,3 +796,124 @@ def test_switch_off_keeps_legacy_path(monkeypatch):
 
     assert result.status == "failed"
     assert result.reasoning == "新闻采集全部失败，无法分析"
+
+
+def test_pipeline_writes_commodity_feed_detail_to_meta_and_trace(
+    monkeypatch, tmp_path
+):
+    node = _fake_node([{"title": "raw"}], [{"title": "raw"}])
+    detail_payload = {
+        "raw_rows": 2,
+        "valid_rows": 0,
+        "null_count": 2,
+        "exact_coverage": 0.0,
+        "root_coverage": 1.0,
+        "reason": "payload_null",
+        "history_gap_days": 4,
+    }
+
+    def fake_commodity(
+        as_of, v, *, enabled=True, threshold_pct=3.0, detail_sink=None
+    ):
+        if detail_sink is not None:
+            detail_sink.update(detail_payload)
+        return [], "degraded"
+
+    result, _ = _run(monkeypatch, tmp_path, node, com_feed=fake_commodity)
+
+    assert result.node4_v2_meta["feed_status"] == {
+        "announcements": "ok",
+        "commodity": "degraded",
+    }
+    assert result.node4_v2_meta["feed_detail"]["commodity"] == detail_payload
+    trace = json.loads(
+        (tmp_path / "got_daily" / "20261208" / "node4_v2_trace.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert trace["inputs"]["feeds_detail"]["commodity"] == detail_payload
+    assert trace["inputs"]["feeds"]["commodity"] == 0
+
+
+def test_pipeline_commodity_feed_old_signature_fallback(monkeypatch, tmp_path):
+    node = _fake_node([{"title": "raw"}], [{"title": "raw"}])
+
+    def old_commodity_feed(as_of, v, *, enabled=True, threshold_pct=3.0):
+        return [], "ok"
+
+    result, _ = _run(
+        monkeypatch, tmp_path, node, com_feed=old_commodity_feed
+    )
+
+    assert result.status == "normal"
+    detail = result.node4_v2_meta["feed_detail"]["commodity"]
+    assert detail["raw_rows"] == 0 and detail["reason"] is None
+
+
+def test_bucket_llm_ok_empty_output_marks_truncated_and_degrades(
+    monkeypatch, tmp_path
+):
+    raw_news = [{
+        "id": "news:1",
+        "title": "大股东拟减持不超3%股份",
+        "source": "cls",
+        "url": "https://example.com/neg",
+    }]
+    node = _fake_node(raw_news, raw_news)
+    step_calls: list[str] = []
+
+    def fake_step(
+        prompt, *, temperature, max_tokens, max_retries=3, task_id="node4.llm"
+    ):
+        step_calls.append(task_id)
+        return SimpleNamespace(
+            status="ok",
+            finish_reason=None,
+            output="",
+            error=None,
+        )
+
+    node._call_llm_step = fake_step
+    result, _ = _run(monkeypatch, tmp_path, node, patch_extract=False)
+
+    assert step_calls == ["node4.bucket.negative_risk"]
+    assert result.status == "degraded"
+    trace = json.loads(
+        (tmp_path / "got_daily" / "20261208" / "node4_v2_trace.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    neg_stats = next(
+        row for row in trace["bucket_stats"] if row["bucket"] == "negative_risk"
+    )
+    assert neg_stats["parse_ok"] is False
+    assert neg_stats["truncated"] is True
+    assert neg_stats["finish_reason"] == "empty_output"
+    assert "empty_output" in neg_stats["llm_error"]
+
+
+def test_bucket_llm_fallback_empty_string_marks_truncated_and_degrades(
+    monkeypatch, tmp_path
+):
+    raw_news = [{
+        "id": "news:1",
+        "title": "大股东拟减持不超3%股份",
+        "source": "cls",
+    }]
+    node = _fake_node(raw_news, raw_news)
+    node._call_llm_step = None
+    node._call_llm = lambda *args, **kwargs: "   "
+    result, _ = _run(monkeypatch, tmp_path, node, patch_extract=False)
+
+    assert result.status == "degraded"
+    trace = json.loads(
+        (tmp_path / "got_daily" / "20261208" / "node4_v2_trace.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    neg_stats = next(
+        row for row in trace["bucket_stats"] if row["bucket"] == "negative_risk"
+    )
+    assert neg_stats["truncated"] is True
+    assert neg_stats["finish_reason"] == "empty_output"
+    assert "empty_output" in neg_stats["llm_error"]

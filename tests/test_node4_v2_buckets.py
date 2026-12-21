@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from src.got.node4.buckets import (
     BUCKET_META,
     BucketLLMError,
+    _looks_truncated,
     extract_buckets,
     merge_bucket_events,
     route_news_to_buckets,
@@ -409,6 +410,41 @@ class LlmJsonTest(unittest.TestCase):
     def test_invalid_text_returns_none(self) -> None:
         self.assertIsNone(extract_json(""))
         self.assertIsNone(extract_json("not json at all"))
+
+
+class EmptyOutputDefenseTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.vocab = load_board_vocabulary(as_of=AS_OF)
+
+    def test_looks_truncated_treats_empty_and_whitespace_as_truncated(self) -> None:
+        self.assertTrue(_looks_truncated(""))
+        self.assertTrue(_looks_truncated("   \n\t "))
+        self.assertTrue(_looks_truncated("```json\n```"))
+        self.assertTrue(_looks_truncated('{"events": ['))
+        self.assertFalse(_looks_truncated('{"events": []}'))
+        self.assertFalse(_looks_truncated("```json\n{\"events\": []}\n```"))
+
+    def test_extract_buckets_empty_output_marks_truncated_and_parse_failed(self) -> None:
+        def llm(prompt: str, task_id: str, max_tokens: int) -> str:
+            if task_id.endswith("macro_policy"):
+                return ""
+            return json.dumps({"events": []})
+
+        items = [{
+            "id": "news:1",
+            "title": "央行宣布降准0.5个百分点",
+            "source": "cls",
+        }]
+        results = extract_buckets(items, self.vocab, llm, as_of=AS_OF)
+        stats = next(r.stats for r in results if r.bucket == "macro_policy")
+        self.assertTrue(stats["truncated"])
+        self.assertTrue(stats["llm_error"])
+        self.assertFalse(stats["parse_ok"])
+        self.assertEqual(stats["output_items"], 0)
+        self.assertEqual(
+            next(r.events for r in results if r.bucket == "macro_policy"), []
+        )
 
 
 if __name__ == "__main__":

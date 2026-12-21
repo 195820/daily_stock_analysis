@@ -23,8 +23,9 @@ import os
 from datetime import date, datetime, timedelta
 from typing import Any, Mapping, Optional, Sequence
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, select
 
+from src.got.node4.announcements import is_negative_announcement_title
 from src.got.node4.lexicon import (
     BUCKET_KEYS,
     classify_event_bucket,
@@ -755,8 +756,19 @@ def mount_events(
 # 查询
 # =============================================================================
 
-def _row_to_item(row: Node4BoardLedgerRecord) -> dict[str, Any]:
-    return {
+def _is_exempted_announcement_row(
+    event_kind: Any, direction: Any, title: Any
+) -> bool:
+    """旧误标公告负面行：标题已被否定句式豁免（期限届满未减持等）。"""
+    return (
+        _canonical_kind(event_kind) == EVENT_KIND_ANNOUNCEMENT
+        and _as_str(direction).strip().lower() == "negative"
+        and not is_negative_announcement_title(_as_str(title))
+    )
+
+
+def _row_to_item(row: Node4BoardLedgerRecord) -> Optional[dict[str, Any]]:
+    item = {
         "item_id": _as_str(row.item_id),
         "event_kind": _as_str(row.event_kind),
         "title": _as_str(row.title),
@@ -774,6 +786,11 @@ def _row_to_item(row: Node4BoardLedgerRecord) -> dict[str, Any]:
         "last_seen": _iso_date(row.last_seen_date),
         "content_tag": _as_str(row.content_tag, 32) or None,
     }
+    if _is_exempted_announcement_row(
+        item.get("event_kind"), item.get("direction"), item.get("title")
+    ):
+        return None
+    return item
 
 
 def _run_board_query(
@@ -796,7 +813,12 @@ def _run_board_query(
         .limit(QUERY_LIMIT)
     )
     rows = session.execute(stmt).scalars().all()
-    items = [_row_to_item(row) for row in rows]
+    items = []
+    for row in rows:
+        item = _row_to_item(row)
+        if item is None:
+            continue
+        items.append(item)
     item_ids = {item["item_id"] for item in items if item["item_id"]}
     dates = {item["last_seen"] for item in items if item["last_seen"]}
     firsts = [item["first_seen"] for item in items if item["first_seen"]]
@@ -876,6 +898,7 @@ def fermenting_clusters(
                 Node4BoardLedgerRecord.board_code,
                 Node4BoardLedgerRecord.board_name,
                 Node4BoardLedgerRecord.item_id,
+                Node4BoardLedgerRecord.event_kind,
                 Node4BoardLedgerRecord.title,
                 Node4BoardLedgerRecord.signal_bucket,
                 Node4BoardLedgerRecord.direction,
@@ -905,9 +928,16 @@ def fermenting_clusters(
             except Exception:
                 pass
 
-    total_rows = len(rows)
+    filtered_rows = [
+        row
+        for row in rows
+        if not _is_exempted_announcement_row(
+            row.event_kind, row.direction, row.title,
+        )
+    ]
+    total_rows = len(filtered_rows)
     groups: dict[str, dict[str, Any]] = {}
-    for row in rows:
+    for row in filtered_rows:
         code = _as_str(row.board_code)
         if not code:
             continue
@@ -1040,12 +1070,26 @@ def ledger_total_items(as_of: Any = None, days: int = 30) -> int:
     session = None
     try:
         session = DatabaseManager.get_instance().get_session()
-        total = session.execute(
-            select(func.count(func.distinct(Node4BoardLedgerRecord.item_id))).where(
-                Node4BoardLedgerRecord.last_seen_date >= cutoff
+        stmt = (
+            select(
+                Node4BoardLedgerRecord.item_id,
+                Node4BoardLedgerRecord.event_kind,
+                Node4BoardLedgerRecord.direction,
+                Node4BoardLedgerRecord.title,
             )
-        ).scalar()
-        return int(total or 0)
+            .where(Node4BoardLedgerRecord.last_seen_date >= cutoff)
+            .distinct()
+        )
+        rows = session.execute(stmt).all()
+        item_ids = {
+            _as_str(row.item_id)
+            for row in rows
+            if _as_str(row.item_id)
+            and not _is_exempted_announcement_row(
+                row.event_kind, row.direction, row.title,
+            )
+        }
+        return len(item_ids)
     except Exception as exc:  # noqa: BLE001 - fail-open
         logger.warning("[Node4/ledger] 台账总量统计失败（fail-open）: %s", exc)
         return 0

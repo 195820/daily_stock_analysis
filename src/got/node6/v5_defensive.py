@@ -1103,32 +1103,58 @@ def _event_timeline(
     sector_code: str,
     identity: Optional[IdentityIndex],
 ) -> list[str]:
-    """唤醒触发 + 推送事件 + AI 负面 + 台账历史 → 紧凑时间线（最多 8 行）。"""
+    """唤醒触发 + 推送事件 + AI 负面 + 台账历史 → 紧凑时间线（最多 8 行）。
+
+    跨 cal/ferment/push/ai-/ledger 按规范化事件 token 与 `normalize_title`
+    去重（与 `_wake_dedup_keys` 同口径），保持既有行格式与最多 8 行上限。
+    """
     lines: list[str] = []
+    seen: set[str] = set()
+
+    def _append(row: Mapping[str, Any], raw_title: str, label: str) -> None:
+        title = _short(raw_title or "")
+        if not title:
+            return
+        keys = _wake_dedup_keys(row, raw_title or title)
+        if any(key in seen for key in keys):
+            return
+        seen.update(keys)
+        lines.append(f"{label}{title}")
+
     for row in _calendar_rows_for(news, sector_code, identity):
-        title = _short(row.get("title") or "")
-        if title:
-            lines.append(f"cal:{row.get('direction') or 'neutral'}:{title}")
+        _append(
+            row,
+            str(row.get("title") or ""),
+            f"cal:{row.get('direction') or 'neutral'}:",
+        )
     for row in _fermenting_rows_for(news, sector_code, identity):
-        title = _short(row.get("title") or "")
-        if title:
-            lines.append(f"ferment:{row.get('direction') or 'neutral'}:{title}")
+        _append(
+            row,
+            str(row.get("title") or ""),
+            f"ferment:{row.get('direction') or 'neutral'}:",
+        )
     for row in _rows_for_board(_get(news, "board_events") or {}, sector_code, identity):
         direction = str(row.get("direction") or "neutral").lower()
-        title = _short(row.get("title") or row.get("summary") or "")
-        if title:
-            lines.append(f"push:{direction}:{title}")
+        _append(
+            row,
+            str(row.get("title") or row.get("summary") or ""),
+            f"push:{direction}:",
+        )
     for row in _ai_rows_for(news, sector_code, identity):
         if str(row.get("direction") or "").lower() != "negative":
             continue
-        title = _short(row.get("title") or row.get("summary") or "")
-        if title:
-            lines.append(f"ai-:{title}")
+        _append(
+            row,
+            str(row.get("title") or row.get("summary") or ""),
+            "ai-:",
+        )
     for row in _rows_for_board(_get(news, "board_ledger_evidence") or {}, sector_code, identity):
         direction = str(row.get("direction") or "neutral").lower()
-        title = _short(row.get("title") or row.get("summary") or "")
-        if title:
-            lines.append(f"ledger:{direction}:{title}")
+        _append(
+            row,
+            str(row.get("title") or row.get("summary") or ""),
+            f"ledger:{direction}:",
+        )
     return lines[:8]
 
 

@@ -1525,6 +1525,98 @@ def test_board_evidence_index_includes_calendar_event_title():
     assert timeline and timeline[0].startswith("cal:positive:")
 
 
+def test_event_timeline_dedupes_across_cal_push_ai_and_ledger():
+    title = "政策落地"
+    event = _calendar_event(
+        "B1", direction="positive", confidence=0.85, title=title,
+    )
+    event.event_id = "evt:ev:dup1"
+    news = _news(
+        [event],
+        board_evidence={
+            "B1": [{
+                "event_id": "evt:dup1",
+                "title": "政策 落地！",
+                "direction": "negative",
+                "confidence": 0.85,
+            }],
+        },
+        board_events={
+            "B1": [{
+                "event_id": "dup1",
+                "title": title,
+                "direction": "positive",
+                "confidence": 0.85,
+            }],
+        },
+    )
+    news.board_ledger_evidence = {
+        "B1": [
+            {
+                "cluster_id": "news:llm_extracted:abc",
+                "title": title,
+                "direction": "positive",
+                "confidence": 0.6,
+            },
+            {
+                "cluster_id": "evt:ev:abc",
+                "title": title,
+                "direction": "positive",
+                "confidence": 0.6,
+            },
+        ],
+    }
+    identity = v5.IdentityIndex([{"code": "B1", "name": "B1"}])
+
+    timeline = v5._event_timeline(news, "B1", identity)
+
+    assert timeline == ["cal:positive:政策落地"]
+
+
+def test_event_timeline_dedupes_ledger_double_cluster_ids():
+    news = _news()
+    news.board_ledger_evidence = {
+        "B1": [
+            {
+                "cluster_id": "news:llm_extracted:abc",
+                "title": "同一事件",
+                "direction": "positive",
+                "confidence": 0.6,
+            },
+            {
+                "cluster_id": "evt:ev:xyz",
+                "title": "同一事件",
+                "direction": "positive",
+                "confidence": 0.6,
+            },
+        ],
+    }
+
+    assert v5._event_timeline(news, "B1", None) == [
+        "ledger:positive:同一事件",
+    ]
+
+
+def test_event_timeline_keeps_eight_line_cap():
+    news = _news()
+    news.board_ledger_evidence = {
+        "B1": [
+            {
+                "cluster_id": f"evt:ev:{idx}",
+                "title": f"事件{idx}",
+                "direction": "positive",
+                "confidence": 0.6,
+            }
+            for idx in range(10)
+        ],
+    }
+
+    timeline = v5._event_timeline(news, "B1", None)
+
+    assert len(timeline) == 8
+    assert timeline[0] == "ledger:positive:事件0"
+
+
 def test_calendar_evidence_ids_are_board_specific():
     event = _calendar_event(
         "B1", direction="positive", confidence=0.80, title="扇出事件",

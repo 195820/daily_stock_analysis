@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+from datetime import date
 from types import SimpleNamespace
 
 import pytest
@@ -387,6 +388,17 @@ def commodity_vocab():
     return commodity_name, FakeVocab(entries=[entry])
 
 
+class _FakeResponse:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return self._payload
+
+
 def test_build_commodity_events_threshold_and_mapping(tmp_path, monkeypatch, commodity_vocab):
     name, vocab = commodity_vocab
     monkeypatch.setattr(
@@ -511,16 +523,16 @@ def test_build_commodity_events_degraded_on_low_coverage_keeps_history(
     name, vocab = commodity_vocab
     path = tmp_path / "commodity_history.json"
     original = {
-        "2026-12-07": {"C0": 1.0, "C1": 1.0, "C2": 1.0, "C3": 1.0, "C4": 1.0},
+        "2026-12-07": {"A0": 1.0, "B0": 1.0, "C0": 1.0, "D0": 1.0, "E0": 1.0},
     }
     path.write_text(json.dumps(original), encoding="utf-8")
     monkeypatch.setattr(
         commodity,
         "fetch_commodity_quotes",
         lambda *args, **kwargs: [
-            {"name": name, "code": "C0", "change_pct": 5.0, "order": 1},
-            {"name": name, "code": "C1", "change_pct": 5.0, "order": 2},
-            {"name": name, "code": "C2", "change_pct": 5.0, "order": 3},
+            {"name": name, "code": "A0", "change_pct": 5.0, "order": 1},
+            {"name": name, "code": "B0", "change_pct": 5.0, "order": 2},
+            {"name": name, "code": "C0", "change_pct": 5.0, "order": 3},
         ],
     )
     events, status = build_commodity_events(
@@ -536,16 +548,16 @@ def test_build_commodity_events_coverage_boundary_passes(
     name, vocab = commodity_vocab
     path = tmp_path / "commodity_history.json"
     path.write_text(json.dumps({
-        "2026-12-07": {"C0": 1.0, "C1": 1.0, "C2": 1.0, "C3": 1.0, "C4": 1.0},
+        "2026-12-07": {"A0": 1.0, "B0": 1.0, "C0": 1.0, "D0": 1.0, "E0": 1.0},
     }), encoding="utf-8")
     monkeypatch.setattr(
         commodity,
         "fetch_commodity_quotes",
         lambda *args, **kwargs: [
-            {"name": name, "code": "C0", "change_pct": 1.0, "order": 1},
-            {"name": name, "code": "C1", "change_pct": 1.0, "order": 2},
-            {"name": name, "code": "C2", "change_pct": 1.0, "order": 3},
-            {"name": name, "code": "C3", "change_pct": 1.0, "order": 4},
+            {"name": name, "code": "A0", "change_pct": 1.0, "order": 1},
+            {"name": name, "code": "B0", "change_pct": 1.0, "order": 2},
+            {"name": name, "code": "C0", "change_pct": 1.0, "order": 3},
+            {"name": name, "code": "D0", "change_pct": 1.0, "order": 4},
         ],
     )
     events, status = build_commodity_events(
@@ -555,7 +567,7 @@ def test_build_commodity_events_coverage_boundary_passes(
     assert events == [] and status == "empty"
     history = json.loads(path.read_text(encoding="utf-8"))
     assert history["2026-12-08"] == {
-        "C0": 1.0, "C1": 1.0, "C2": 1.0, "C3": 1.0,
+        "A0": 1.0, "B0": 1.0, "C0": 1.0, "D0": 1.0,
     }
 
 
@@ -582,3 +594,182 @@ def test_build_commodity_events_sparse_history_no_cross_gap_event(
     # 缺 12-07，仅 1d 有效且 0.5% 未达阈值；不得用跨缺口累计触发
     assert status == "empty"
     assert events == []
+
+
+def test_parse_futures_payload_exposes_null_and_empty_diagnostics():
+    diag: dict = {}
+    payload = {
+        "data": {
+            "futures_list": [
+                {"name": "原油", "code": "SC0", "rise_and_fall": None},
+                {"name": "螺纹钢", "code": "RB0", "rise_and_fall": "--"},
+            ]
+        }
+    }
+    assert parse_futures_payload(payload, detail_sink=diag) == []
+    assert diag["raw_rows"] == 2
+    assert diag["valid_rows"] == 0
+    assert diag["null_count"] == 2
+    assert diag["reason"] == "payload_null"
+
+    empty_diag: dict = {}
+    assert parse_futures_payload(
+        {"data": {"futures_list": []}}, detail_sink=empty_diag
+    ) == []
+    assert empty_diag["raw_rows"] == 0
+    assert empty_diag["reason"] == "payload_empty"
+
+
+def test_build_commodity_events_all_null_retries_then_recovers_ok(
+    tmp_path, monkeypatch, commodity_vocab, caplog
+):
+    name, vocab = commodity_vocab
+    path = tmp_path / "commodity_history.json"
+    null_payload = {
+        "status_code": 0,
+        "data": {
+            "futures_list": [
+                {"name": name, "code": "C0", "rise_and_fall": None, "order": 1},
+                {"name": name, "code": "C1", "rise_and_fall": "--", "order": 2},
+            ]
+        },
+    }
+    ok_payload = {
+        "status_code": 0,
+        "data": {
+            "futures_list": [
+                {"name": name, "code": "C0", "rise_and_fall": 5.0, "order": 1},
+            ]
+        },
+    }
+    responses = iter([null_payload, ok_payload])
+    calls: list[str] = []
+
+    def fake_get(url, **kwargs):
+        calls.append(url)
+        return _FakeResponse(next(responses))
+
+    monkeypatch.setattr(commodity.requests, "get", fake_get)
+    detail: dict = {}
+    events, status = build_commodity_events(
+        "2026-12-08",
+        vocab,
+        threshold_pct=3.0,
+        history_path=path,
+        detail_sink=detail,
+    )
+    assert len(calls) == 2
+    assert "全为空" in caplog.text
+    assert status == "ok" and len(events) == 1
+    assert detail["raw_rows"] == 1
+    assert detail["valid_rows"] == 1
+    assert detail["null_count"] == 0
+    assert detail["reason"] is None
+
+
+def test_build_commodity_events_all_null_twice_degrades_payload_null(
+    tmp_path, monkeypatch, commodity_vocab, caplog
+):
+    name, vocab = commodity_vocab
+    path = tmp_path / "commodity_history.json"
+    null_payload = {
+        "status_code": 0,
+        "data": {
+            "futures_list": [
+                {"name": name, "code": "C0", "rise_and_fall": None, "order": 1},
+                {"name": name, "code": "C1", "rise_and_fall": None, "order": 2},
+            ]
+        },
+    }
+    calls: list[str] = []
+
+    def fake_get(url, **kwargs):
+        calls.append(url)
+        return _FakeResponse(null_payload)
+
+    monkeypatch.setattr(commodity.requests, "get", fake_get)
+    detail: dict = {}
+    events, status = build_commodity_events(
+        "2026-12-08",
+        vocab,
+        threshold_pct=3.0,
+        history_path=path,
+        detail_sink=detail,
+    )
+    assert len(calls) == 2
+    assert events == [] and status == "degraded"
+    assert detail["raw_rows"] == 2
+    assert detail["valid_rows"] == 0
+    assert detail["null_count"] == 2
+    assert detail["reason"] == "payload_null"
+    assert "全为空" in caplog.text
+    assert not path.exists()
+
+
+def test_build_commodity_events_network_error_failed_detail_reason(
+    tmp_path, monkeypatch, commodity_vocab
+):
+    _name, vocab = commodity_vocab
+    path = tmp_path / "commodity_history.json"
+
+    def _boom(*args, **kwargs):
+        raise ConnectionError("network down")
+
+    monkeypatch.setattr(commodity.requests, "get", _boom)
+    detail: dict = {}
+    events, status = build_commodity_events(
+        "2026-12-08",
+        vocab,
+        threshold_pct=3.0,
+        history_path=path,
+        detail_sink=detail,
+    )
+    assert events == [] and status == "failed"
+    assert detail["reason"] == "request_error"
+    assert detail["raw_rows"] == 0 and detail["valid_rows"] == 0
+    assert not path.exists()
+
+
+def test_build_commodity_events_rollover_root_coverage_passes_and_gap(
+    tmp_path, monkeypatch, commodity_vocab
+):
+    name, vocab = commodity_vocab
+    path = tmp_path / "commodity_history.json"
+    path.write_text(json.dumps({
+        "2026-12-11": {"RB2410": 1.0, "CU2410": 1.0},
+    }), encoding="utf-8")
+    monkeypatch.setattr(
+        commodity,
+        "fetch_commodity_quotes",
+        lambda *args, **kwargs: [
+            {"name": name, "code": "rb2501", "change_pct": 0.5, "order": 1},
+            {"name": name, "code": "cu2501", "change_pct": 0.5, "order": 2},
+        ],
+    )
+    monkeypatch.setattr(
+        commodity, "_history_gap_checker", lambda: _weekday_open
+    )
+    detail: dict = {}
+    events, status = build_commodity_events(
+        "2026-12-18",
+        vocab,
+        threshold_pct=3.0,
+        history_path=path,
+        detail_sink=detail,
+    )
+    assert events == [] and status == "empty"
+    assert detail["exact_coverage"] == pytest.approx(0.0)
+    assert detail["root_coverage"] == pytest.approx(1.0)
+    # 12-11 周五 → 12-18 周五，中间缺失 12-14~12-17 共 4 个交易日
+    assert detail["history_gap_days"] == 4
+    history = json.loads(path.read_text(encoding="utf-8"))
+    assert history["2026-12-18"] == {"rb2501": 0.5, "cu2501": 0.5}
+
+
+def test_build_commodity_events_history_gap_falls_back_to_natural_days(
+    monkeypatch,
+):
+    monkeypatch.setattr(commodity, "_history_gap_checker", lambda: None)
+    assert commodity._history_gap_days(
+        date(2026, 12, 11), date(2026, 12, 18)
+    ) == 6

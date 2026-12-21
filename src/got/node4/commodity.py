@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Mapping, Optional
@@ -112,49 +113,187 @@ def _to_int(value: Any) -> int:
         return 0
 
 
+def _empty_feed_detail() -> dict[str, Any]:
+    """结构化 feed_detail 缺省骨架（与 trace/meta 契约一致）。"""
+    return {
+        "raw_rows": 0,
+        "valid_rows": 0,
+        "null_count": 0,
+        "exact_coverage": None,
+        "root_coverage": None,
+        "reason": None,
+        "history_gap_days": None,
+    }
+
+
+def _write_detail(sink: Optional[dict], detail: Mapping[str, Any]) -> None:
+    """原地填充调用方传入的 detail_sink（不传时保持旧调用行为）。"""
+    if sink is None:
+        return
+    try:
+        sink.clear()
+        sink.update(detail)
+    except Exception as exc:  # noqa: BLE001 — 诊断写入失败不阻断主流程
+        logger.debug("[Node4/commodity] feed_detail 写入失败（已忽略）: %s", exc)
+
+
+def _root_code(code: Any) -> str:
+    """根品种代码：剥离尾部月份/连续合约数字（RB2410 -> RB，大小写不敏感）。"""
+    text = str(code or "").strip().upper()
+    root = re.sub(r"\d+$", "", text)
+    return root or text
+
+
+def _is_payload_null(detail: Mapping[str, Any]) -> bool:
+    return (
+        int(detail.get("raw_rows") or 0) > 0
+        and int(detail.get("valid_rows") or 0) == 0
+        and int(detail.get("null_count") or 0) > 0
+    )
+
+
+def _history_gap_checker() -> Any:
+    """返回交易日判定器；交易日历不可用时返回 None（调用方回退自然日）。"""
+    try:
+        from src.core import trading_calendar
+    except Exception:  # noqa: BLE001 — 日历不可用
+        return None
+    if not getattr(trading_calendar, "_XCALS_AVAILABLE", False):
+        return None
+    is_open = getattr(trading_calendar, "is_market_open", None)
+    if not callable(is_open):
+        return None
+
+    def _check(day: date) -> bool:
+        if day.weekday() >= 5:
+            return False
+        return bool(is_open("cn", day))
+
+    return _check
+
+
+def _history_gap_days(
+    prev_day: date, current_day: date, checker: Any = None
+) -> int:
+    """最近历史日到当前日之间的缺口（交易日口径；日历不可用回退自然日）。
+
+    只统计两端之间缺失的交易日（连续交易日缺口为 0）；回退自然日时同样只统计
+    两端之间缺失的自然日。
+    """
+    if current_day <= prev_day:
+        return 0
+    natural_gap = max((current_day - prev_day).days - 1, 0)
+    if checker is None:
+        checker = _history_gap_checker()
+    if checker is None:
+        return natural_gap
+    gap = 0
+    cursor = prev_day + timedelta(days=1)
+    while cursor < current_day:
+        try:
+            if checker(cursor):
+                gap += 1
+        except Exception as exc:  # noqa: BLE001 — 日历异常回退自然日
+            logger.debug("[Node4/commodity] 缺口交易日计算异常，回退自然日: %s", exc)
+            return natural_gap
+        cursor += timedelta(days=1)
+    return gap
+
+
 # --------------------------------------------------------------------------- #
 # 采集 / 解析
 # --------------------------------------------------------------------------- #
-def fetch_commodity_quotes(timeout: int = 10) -> list[dict]:
-    """拉取同花顺期货热榜；失败返回空列表。"""
+def fetch_commodity_quotes(
+    timeout: int = 10,
+    detail_sink: Optional[dict] = None,
+    *,
+    diag: Optional[dict] = None,
+) -> list[dict]:
+    """拉取同花顺期货热榜；失败返回空列表，可选写入抓取诊断。"""
+    sink = detail_sink if detail_sink is not None else diag
+    if sink is not None:
+        sink.update({
+            "raw_rows": 0,
+            "valid_rows": 0,
+            "null_count": 0,
+            "reason": None,
+        })
     try:
         response = requests.get(_FUTURES_URL, headers=_HEADERS, timeout=timeout)
         response.raise_for_status()
         payload = response.json()
     except Exception as exc:  # noqa: BLE001 — 期货源失败不阻断 GOT
-        logger.warning("[Node4/commodity] 期货行情拉取失败: %s", exc)
+        logger.warning("[Node4/commodity] 期货行情拉取失败: %s", exc, exc_info=True)
+        if sink is not None:
+            sink["reason"] = "request_error"
         return []
     if isinstance(payload, Mapping) and payload.get("status_code") not in (0, None):
-        logger.warning("[Node4/commodity] 接口错误: %s", payload.get("status_msg", "unknown"))
+        logger.warning(
+            "[Node4/commodity] 接口错误: %s", payload.get("status_msg", "unknown")
+        )
+        if sink is not None:
+            sink["reason"] = "api_error"
         return []
-    return parse_futures_payload(payload)
+    return parse_futures_payload(payload, detail_sink=sink)
 
 
-def parse_futures_payload(payload: Any) -> list[dict]:
-    """``data.futures_list`` -> ``{name, code, change_pct, order}``。"""
-    if not isinstance(payload, Mapping):
-        return []
-    data = payload.get("data")
-    if not isinstance(data, Mapping):
-        return []
-    items = data.get("futures_list")
-    if not isinstance(items, list):
-        return []
+def parse_futures_payload(
+    payload: Any,
+    detail_sink: Optional[dict] = None,
+    *,
+    diag: Optional[dict] = None,
+) -> list[dict]:
+    """``data.futures_list`` -> ``{name, code, change_pct, order}``。
+
+    可选 ``detail_sink`` / ``diag`` 原地写入字段诊断：
+    ``raw_rows / valid_rows / null_count / reason``（``payload_null`` 表示原始
+    行存在但 ``rise_and_fall`` 全缺失/无效；``payload_empty`` 表示无原始行）。
+    """
+    sink = detail_sink if detail_sink is not None else diag
+    raw_rows = 0
+    valid_rows = 0
+    null_count = 0
     quotes: list[dict] = []
-    for item in items:
-        if not isinstance(item, Mapping):
-            continue
-        name = str(item.get("name") or "").strip()
-        code = str(item.get("code") or "").strip()
-        change = _finite(item.get("rise_and_fall"))
-        if not name or not code or change is None:
-            continue
-        quotes.append({
-            "name": name,
-            "code": code,
-            "change_pct": change,
-            "order": _to_int(item.get("order")),
-        })
+    items: Optional[list] = None
+    if isinstance(payload, Mapping):
+        data = payload.get("data")
+        if isinstance(data, Mapping):
+            maybe_items = data.get("futures_list")
+            if isinstance(maybe_items, list):
+                items = maybe_items
+    if items is not None:
+        for item in items:
+            raw_rows += 1
+            if not isinstance(item, Mapping):
+                null_count += 1
+                continue
+            change = _finite(item.get("rise_and_fall"))
+            if change is None:
+                null_count += 1
+                continue
+            name = str(item.get("name") or "").strip()
+            code = str(item.get("code") or "").strip()
+            if not name or not code:
+                continue
+            quotes.append({
+                "name": name,
+                "code": code,
+                "change_pct": change,
+                "order": _to_int(item.get("order")),
+            })
+            valid_rows += 1
+    reason: Optional[str] = None
+    if raw_rows == 0:
+        reason = "payload_empty"
+    elif valid_rows == 0 and null_count > 0:
+        reason = "payload_null"
+    elif valid_rows == 0:
+        reason = "payload_invalid"
+    if sink is not None:
+        sink["raw_rows"] = raw_rows
+        sink["valid_rows"] = valid_rows
+        sink["null_count"] = null_count
+        sink["reason"] = reason
     return quotes
 
 
@@ -389,53 +528,156 @@ def build_commodity_events(
     threshold_pct: float = 3.0,
     history_path: str | Path | None = None,
     min_coverage: float = 0.8,
+    detail_sink: Optional[dict] = None,
 ) -> tuple[list[dict], str]:
     """期货异动 → ``supply_shock`` 事件。
 
-    覆盖度门禁：若存在早于 ``as_of`` 的历史日期，比较最近历史日与当日品种代码集合，
-    ``coverage = |交集| / |前日代码数|``（前日空集按 1.0）。低于 ``min_coverage``
-    时返回 ``degraded`` 且不改写历史（防止稀疏快照污染序列）。
+    覆盖度门禁：按**根品种代码**（剥离尾部月份数字，大小写不敏感）比较最近历史日
+    与当日品种代码集合，``root_coverage = |根交集| / |前日根数|``（前日空集按 1.0）；
+    同时保留精确合约覆盖率 ``exact_coverage`` 留痕。低于 ``min_coverage`` 时返回
+    ``degraded`` 且不改写历史（防止稀疏快照污染序列）。
+
+    全 null 处理：原始行 > 0 但 ``rise_and_fall`` 全缺失/无效时打独立 warning、
+    自动重试 1 次；仍全 null 返回 ``degraded`` 且 detail ``reason="payload_null"``。
 
     事件窗口：1d/3d/5d 中仅取数据连续且 ``abs(change) >= threshold`` 的窗口，
     选 ``abs(change)`` 最大者；平绝对值按短窗口优先（1d → 3d → 5d）。
 
+    ``detail_sink``：可选 dict，原地填充结构化 ``feed_detail``
+    （``raw_rows / valid_rows / null_count / exact_coverage / root_coverage /
+    reason / history_gap_days``）；不传时行为与旧版兼容。
+
     Returns:
         ``(events, status)``，status ∈ ``ok / empty / disabled / failed / degraded``。
     """
-    if not enabled:
-        return [], "disabled"
-    threshold = _finite(threshold_pct)
-    if threshold is None:
-        threshold = 3.0
-    min_cov = _finite(min_coverage)
-    if min_cov is None:
-        min_cov = 0.8
-    day = _as_date(as_of).isoformat()
-    path = Path(
-        history_path
-        or os.environ.get("GOT_NODE4_COMMODITY_HISTORY_PATH")
-        or _DEFAULT_HISTORY_PATH
-    )
+    detail = _empty_feed_detail()
     try:
-        quotes = fetch_commodity_quotes()
+        if not enabled:
+            detail["reason"] = "disabled"
+            return [], "disabled"
+        threshold = _finite(threshold_pct)
+        if threshold is None:
+            threshold = 3.0
+        min_cov = _finite(min_coverage)
+        if min_cov is None:
+            min_cov = 0.8
+        as_of_date = _as_date(as_of)
+        day = as_of_date.isoformat()
+        path = Path(
+            history_path
+            or os.environ.get("GOT_NODE4_COMMODITY_HISTORY_PATH")
+            or _DEFAULT_HISTORY_PATH
+        )
+
+        def _fetch_once() -> tuple[list[dict], dict[str, Any]]:
+            fetch_diag: dict[str, Any] = {
+                "raw_rows": 0,
+                "valid_rows": 0,
+                "null_count": 0,
+                "reason": None,
+            }
+            try:
+                try:
+                    quotes_raw = fetch_commodity_quotes(detail_sink=fetch_diag)
+                except TypeError as exc:
+                    if "detail_sink" not in str(exc):
+                        raise
+                    quotes_raw = fetch_commodity_quotes()
+            except Exception as exc:  # noqa: BLE001 — 期货源失败不阻断 GOT
+                logger.warning(
+                    "[Node4/commodity] 期货行情拉取失败（reason=request_error）: %s",
+                    exc,
+                    exc_info=True,
+                )
+                fetch_diag["reason"] = "request_error"
+                return [], fetch_diag
+            fetched = list(quotes_raw or [])
+            if fetched:
+                if not fetch_diag.get("raw_rows"):
+                    fetch_diag["raw_rows"] = len(fetched)
+                if not fetch_diag.get("valid_rows"):
+                    fetch_diag["valid_rows"] = len(fetched)
+                fetch_diag["null_count"] = int(fetch_diag.get("null_count") or 0)
+                fetch_diag["reason"] = None
+            elif fetch_diag.get("reason") is None:
+                if int(fetch_diag.get("raw_rows") or 0) == 0:
+                    fetch_diag["reason"] = "payload_empty"
+                elif _is_payload_null(fetch_diag):
+                    fetch_diag["reason"] = "payload_null"
+                else:
+                    fetch_diag["reason"] = "payload_invalid"
+            return fetched, fetch_diag
+
+        def _sync_fetch_detail(fetch_diag: Mapping[str, Any]) -> None:
+            detail["raw_rows"] = int(fetch_diag.get("raw_rows") or 0)
+            detail["valid_rows"] = int(fetch_diag.get("valid_rows") or 0)
+            detail["null_count"] = int(fetch_diag.get("null_count") or 0)
+            detail["reason"] = fetch_diag.get("reason")
+
+        quotes, fetch_diag = _fetch_once()
+        _sync_fetch_detail(fetch_diag)
         if not quotes:
-            return [], "failed"
+            if _is_payload_null(fetch_diag):
+                logger.warning(
+                    "[Node4/commodity] 期货接口 rise_and_fall 全为空（raw_rows=%d, "
+                    "valid_rows=%d, null_count=%d），自动重试 1 次",
+                    detail["raw_rows"],
+                    detail["valid_rows"],
+                    detail["null_count"],
+                )
+                quotes, fetch_diag = _fetch_once()
+                _sync_fetch_detail(fetch_diag)
+                if not quotes:
+                    if _is_payload_null(fetch_diag):
+                        logger.warning(
+                            "[Node4/commodity] 期货接口重试后 rise_and_fall 仍全为空"
+                            "（raw_rows=%d, null_count=%d），返回 degraded(payload_null)",
+                            detail["raw_rows"],
+                            detail["null_count"],
+                        )
+                        detail["reason"] = "payload_null"
+                        return [], "degraded"
+                    detail["reason"] = str(fetch_diag.get("reason") or "payload_empty")
+                    return [], "failed"
+            else:
+                detail["reason"] = str(fetch_diag.get("reason") or "payload_empty")
+                return [], "failed"
+
         history = _load_history(path)
-        coverage = 1.0
-        prior_dates = [str(key) for key in history if str(key) < day]
+        exact_coverage = 1.0
+        root_coverage = 1.0
+        history_gap_days: Optional[int] = None
+        prior_dates = sorted(str(key) for key in history if str(key) < day)
         if prior_dates:
-            prev_row = history[max(prior_dates)]
+            prev_key = prior_dates[-1]
+            prev_row = history.get(prev_key)
             prev_codes = set(prev_row.keys()) if isinstance(prev_row, Mapping) else set()
             if prev_codes:
                 current_codes = {quote["code"] for quote in quotes}
-                coverage = len(prev_codes & current_codes) / len(prev_codes)
-        if coverage < min_cov:
+                exact_coverage = len(prev_codes & current_codes) / len(prev_codes)
+                prev_roots = {_root_code(code) for code in prev_codes}
+                current_roots = {_root_code(code) for code in current_codes}
+                root_coverage = (
+                    len(prev_roots & current_roots) / len(prev_roots)
+                    if prev_roots
+                    else 1.0
+                )
+            prev_day = _parse_iso_date(prev_key)
+            if prev_day is not None:
+                history_gap_days = _history_gap_days(prev_day, as_of_date)
+        detail["exact_coverage"] = exact_coverage
+        detail["root_coverage"] = root_coverage
+        detail["history_gap_days"] = history_gap_days
+        if root_coverage < min_cov:
             logger.warning(
-                "[Node4/commodity] 快照覆盖度不足 %.2f < %.2f（%s），跳过当日写入",
-                coverage,
+                "[Node4/commodity] 根品种覆盖度不足 %.2f < %.2f"
+                "（exact_coverage=%.2f, %s），跳过当日写入",
+                root_coverage,
                 min_cov,
+                exact_coverage,
                 day,
             )
+            detail["reason"] = "low_coverage"
             return [], "degraded"
         history[day] = {quote["code"]: quote["change_pct"] for quote in quotes}
         history = dict(sorted(history.items())[-_HISTORY_MAX_DATES:])
@@ -488,7 +730,9 @@ def build_commodity_events(
                 "change_pct": change,
                 "window_changes": window_changes,
                 "continuous_days": windows.get("continuous_days", 0),
-                "coverage": coverage,
+                "coverage": exact_coverage,
+                "exact_coverage": exact_coverage,
+                "root_coverage": root_coverage,
                 "as_of": day,
             })
         _write_history(path, history)
@@ -499,7 +743,11 @@ def build_commodity_events(
             threshold,
             len(history),
         )
+        detail["reason"] = None
         return events, ("ok" if events else "empty")
     except Exception as exc:  # noqa: BLE001 — fail-open
-        logger.warning("[Node4/commodity] 事件构建失败: %s", exc)
+        logger.warning("[Node4/commodity] 事件构建失败: %s", exc, exc_info=True)
+        detail["reason"] = str(detail.get("reason") or "exception")
         return [], "failed"
+    finally:
+        _write_detail(detail_sink, detail)

@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "fetch_announcements",
+    "is_negative_announcement_title",
     "parse_announcement_payload",
     "map_announcements_to_boards",
     "build_announcement_feed",
@@ -131,6 +132,15 @@ def _match_negative_type(text: str) -> str:
         if any(keyword and keyword in text for keyword in keywords or ()):
             return event_type
     return ""
+
+
+def is_negative_announcement_title(title: str) -> bool:
+    """公告标题是否仍构成负面事件（复用 `_match_negative_type` 否定豁免语义）。
+
+    期限届满未减持 / 提前终止减持 / 取消减持计划等否定句式不算负面；
+    「期限届满未减持及后续拟减持」残余仍含实质减持词，仍判负面。
+    """
+    return bool(_match_negative_type(str(title or "")))
 
 
 #: 问询函程序性回复/中介意见标题标记：不构成新增监管风险，解析阶段跳过。

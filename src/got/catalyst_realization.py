@@ -17,6 +17,7 @@ import logging
 from datetime import date, datetime, timedelta
 from typing import Dict, List, Optional, Tuple
 
+import pandas as pd
 from sqlalchemy import func
 
 from src.got.schemas import CatalystEvent
@@ -100,12 +101,17 @@ class CatalystRealizationTracker:
         stats = tracker.get_realization_stats()
     """
 
+    # 基准 K 线单次拉取窗口上限（与板块 trading_days 上限一致）
+    _BENCHMARK_MAX_DAYS = 60
+
     def __init__(self):
         self.db = DatabaseManager()
         # 区间收益缓存：key = (sector, start_iso, end_iso)
         self._interval_return_cache: Dict[
             Tuple[str, str, str], Optional[dict]
         ] = {}
+        # 基准 K 线缓存：key = benchmark_symbol，整轮只拉取一次（失败/空结果亦缓存）
+        self._benchmark_kline_cache: Dict[str, Optional[pd.DataFrame]] = {}
 
     # =================================================================
     # 核心：兑现检测与记录
@@ -611,23 +617,12 @@ class CatalystRealizationTracker:
             return None
 
         benchmark_return = None
-        try:
-            bench_fetcher = fetcher
-            if bench_fetcher is None:
-                from data_provider.base import DataFetcherManager
-                bench_fetcher = DataFetcherManager()
-            if bench_fetcher is not None and benchmark_symbol:
-                bench_df = bench_fetcher.get_daily_data(
-                    benchmark_symbol, days=trading_days
-                )
+        if benchmark_symbol:
+            bench_df = self._get_benchmark_kline(benchmark_symbol, fetcher=fetcher)
+            if bench_df is not None:
                 benchmark_return = compute_interval_return(
                     bench_df, start_day, end_day
                 )
-        except Exception as exc:
-            logger.debug(
-                f"[P6兑现] 获取基准 {benchmark_symbol} 收益失败（fail-open）: {exc}"
-            )
-            benchmark_return = None
 
         excess_return = (
             sector_return - benchmark_return
@@ -641,6 +636,46 @@ class CatalystRealizationTracker:
             "start_date": start_day.isoformat(),
             "end_date": end_day.isoformat(),
         }
+
+    def _get_benchmark_kline(
+        self, benchmark_symbol: str, *, fetcher=None
+    ) -> Optional[pd.DataFrame]:
+        """获取基准 K 线（实例级缓存，整轮只请求一次）。
+
+        ``DataFetcherManager.get_daily_data()`` 返回 ``(DataFrame, source)``
+        元组，这里统一解包；空结果/非 DataFrame/异常均记录 warning 并
+        fail-open 返回 None。失败结果同样写入缓存，避免重复请求拖慢 13:30。
+        """
+        if not benchmark_symbol:
+            return None
+        if benchmark_symbol in self._benchmark_kline_cache:
+            return self._benchmark_kline_cache[benchmark_symbol]
+
+        bench_df = None
+        try:
+            bench_fetcher = fetcher
+            if bench_fetcher is None:
+                from data_provider.base import DataFetcherManager
+                bench_fetcher = DataFetcherManager()
+            if bench_fetcher is not None:
+                res = bench_fetcher.get_daily_data(
+                    benchmark_symbol, days=self._BENCHMARK_MAX_DAYS
+                )
+                bench_df = res[0] if isinstance(res, tuple) else res
+                if not isinstance(bench_df, pd.DataFrame) or bench_df.empty:
+                    logger.warning(
+                        f"[P6兑现] 基准 {benchmark_symbol} K线为空或非 DataFrame"
+                        f"（fail-open）"
+                    )
+                    bench_df = None
+        except Exception as exc:
+            logger.warning(
+                f"[P6兑现] 获取基准 {benchmark_symbol} 收益失败（fail-open）: {exc}"
+            )
+            bench_df = None
+
+        self._benchmark_kline_cache[benchmark_symbol] = bench_df
+        return bench_df
 
     def _compute_multi_window_returns(
         self, sector: str, event_date: date,

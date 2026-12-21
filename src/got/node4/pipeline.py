@@ -546,12 +546,29 @@ async def run_v2(
     # ── c. 公告 / 商品事实源（并行，各自 fail-open） ──
     async def _safe_feed(factory: Callable[..., Any], *args: Any, **kwargs: Any) -> tuple[list[dict[str, Any]], str]:
         try:
-            events, status = await asyncio.to_thread(factory, *args, **kwargs)
+            try:
+                events, status = await asyncio.to_thread(factory, *args, **kwargs)
+            except TypeError as exc:
+                # 兼容不接收 detail_sink 的旧 monkeypatch / 旧签名
+                if "detail_sink" in kwargs and "detail_sink" in str(exc):
+                    fallback_kwargs = {
+                        key: value
+                        for key, value in kwargs.items()
+                        if key != "detail_sink"
+                    }
+                    events, status = await asyncio.to_thread(
+                        factory, *args, **fallback_kwargs
+                    )
+                else:
+                    raise
             return list(events or []), str(status or "failed")
         except Exception as exc:  # noqa: BLE001 — 单源失败只降级
-            logger.warning("[Node 4 v2] 事实源失败（降级 failed）: %s", exc)
+            logger.warning(
+                "[Node 4 v2] 事实源失败（降级 failed）: %s", exc, exc_info=True
+            )
             return [], "failed"
 
+    commodity_detail: dict[str, Any] = {}
     (ann_events, ann_status), (com_events, com_status) = await asyncio.gather(
         _safe_feed(
             build_announcement_feed,
@@ -565,6 +582,7 @@ async def run_v2(
             vocab,
             enabled=GOT_NODE4_COMMODITY_ENABLED,
             threshold_pct=GOT_NODE4_COMMODITY_THRESHOLD_PCT,
+            detail_sink=commodity_detail,
         ),
     )
     ann_events = list(ann_events or [])
@@ -593,27 +611,48 @@ async def run_v2(
             )
             status = getattr(step, "status", None)
             finish_reason = getattr(step, "finish_reason", None)
-            if status != "ok" or str(finish_reason or "").lower() == "length":
+            finish_text = str(finish_reason or "").strip()
+            if status != "ok" or finish_text.lower() == "length":
                 error_text = str(getattr(step, "error", None) or "")
                 if not error_text:
                     error_text = (
                         f"finish_reason=length (truncated; no retry)"
-                        if finish_reason == "length"
+                        if finish_text.lower() == "length"
                         else f"llm_not_ok:status={status},finish_reason={finish_reason}"
                     )
-                truncated = finish_reason == "length" or "truncated" in error_text.lower()
+                truncated = (
+                    finish_text.lower() == "length"
+                    or "truncated" in error_text.lower()
+                )
                 raise BucketLLMError(
                     error_text,
                     truncated=truncated,
                     finish_reason=finish_reason,
                 )
-            return str(getattr(step, "output", None) or "")
-        return node._call_llm(
+            output = str(getattr(step, "output", None) or "")
+            if not output.strip():
+                # status=ok 但 finish_reason 缺失/空串且输出为空：视为截断失败
+                reason = finish_text or "empty_output"
+                raise BucketLLMError(
+                    f"finish_reason={reason} (truncated; empty output)",
+                    truncated=True,
+                    finish_reason=reason,
+                )
+            return output
+        fallback_output = node._call_llm(
             prompt,
             temperature=0.2,
             max_tokens=max_tokens,
             task_id=task_id,
         )
+        text = "" if fallback_output is None else str(fallback_output)
+        if not text.strip():
+            raise BucketLLMError(
+                "finish_reason=empty_output (truncated; empty output)",
+                truncated=True,
+                finish_reason="empty_output",
+            )
+        return text
 
     bucket_extract_failed = False
     try:
@@ -846,6 +885,17 @@ async def run_v2(
     # ── k. 质量字段 ──
     bucket_counts, metrics = _bucket_metrics(bucket_results)
     feed_status = {"announcements": ann_status, "commodity": com_status}
+    commodity_feed_detail: dict[str, Any] = {
+        "raw_rows": 0,
+        "valid_rows": 0,
+        "null_count": 0,
+        "exact_coverage": None,
+        "root_coverage": None,
+        "reason": None,
+        "history_gap_days": None,
+    }
+    commodity_feed_detail.update(commodity_detail or {})
+    feed_detail = {"commodity": commodity_feed_detail}
     if isinstance(data_quality, DataQuality):
         data_quality.bucket_counts = bucket_counts
         data_quality.llm_truncation_rate = float(metrics["llm_truncation_rate"])
@@ -890,6 +940,7 @@ async def run_v2(
         "version": VERSION,
         "bucket_counts": bucket_counts,
         "feed_status": feed_status,
+        "feed_detail": feed_detail,
         "alert_counts": dict(counts),
         "hk_routine_filtered": int(hk_routine_filtered),
         "ledger": {"total_items": int(ledger_total), "clusters": len(clusters)},
@@ -917,6 +968,7 @@ async def run_v2(
                     "announcements": len(ann_events),
                     "commodity": len(com_events),
                 },
+                "feeds_detail": feed_detail,
             },
             "vocab": {
                 "status": getattr(vocab, "status", None),

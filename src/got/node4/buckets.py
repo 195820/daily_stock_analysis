@@ -413,11 +413,11 @@ def _normalize_event(
 
 
 def _looks_truncated(text: str) -> bool:
-    """粗判 LLM 输出是否被 max_tokens 截断（清洗后末尾不是右花括号）。"""
-    if not text:
-        return False
-    cleaned = re.sub(r"```(?:json)?\s*", "", text).strip().rstrip("`").strip()
-    return bool(cleaned) and not cleaned.endswith("}")
+    """粗判 LLM 输出是否被 max_tokens 截断（空/纯空白输出视为截断）。"""
+    cleaned = re.sub(r"```(?:json)?\s*", "", str(text or "")).strip().rstrip("`").strip()
+    if not cleaned:
+        return True
+    return not cleaned.endswith("}")
 
 
 def extract_buckets(
