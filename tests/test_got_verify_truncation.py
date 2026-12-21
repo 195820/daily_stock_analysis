@@ -61,7 +61,7 @@ def test_call_llm_async_propagates_truncation_only_when_requested(monkeypatch):
 
     with pytest.raises(RuntimeError, match="finish_reason=length"):
         asyncio.run(node._call_llm_async(
-            "p", temperature=0.0, max_tokens=4096, call_type="node6.v5_semantic_verify",
+            "p", temperature=0.0, max_tokens=8000, call_type="node6.v5_semantic_verify",
             raise_on_truncation=True,
         ))
 
@@ -77,12 +77,12 @@ def test_call_llm_async_empty_response_stays_empty(monkeypatch):
     monkeypatch.setattr(node, "_ensure_runtime", lambda: runtime)
 
     assert asyncio.run(node._call_llm_async(
-        "p", temperature=0.0, max_tokens=4096, call_type="node6.v5_semantic_verify",
+        "p", temperature=0.0, max_tokens=8000, call_type="node6.v5_semantic_verify",
         raise_on_truncation=True,
     )) == ""
 
 
-def test_build_v5_result_verify_uses_4096_and_raise_on_truncation(monkeypatch):
+def test_build_v5_result_verify_uses_8000_and_raise_on_truncation(monkeypatch):
     captured: dict = {}
 
     def _fake_build(**kwargs):
@@ -124,7 +124,7 @@ def test_build_v5_result_verify_uses_4096_and_raise_on_truncation(monkeypatch):
     )
 
     asyncio.run(captured["verify_fn"]("prompt"))
-    assert called["max_tokens"] == 4096
+    assert called["max_tokens"] == 8000
     assert called["raise_on_truncation"] is True
 
 
@@ -282,7 +282,7 @@ def test_verify_truncation_reason_differs_from_empty_response(monkeypatch):
 
     async def _verify_truncated(prompt: str) -> str:
         return await node._call_llm_async(
-            prompt, temperature=0.0, max_tokens=4096, max_retries=1,
+            prompt, temperature=0.0, max_tokens=8000, max_retries=1,
             call_type="node6.v5_semantic_verify", timeout=90.0,
             raise_on_truncation=True,
         )
@@ -296,7 +296,7 @@ def test_verify_truncation_reason_differs_from_empty_response(monkeypatch):
 
     async def _verify_empty(prompt: str) -> str:
         return await node._call_llm_async(
-            prompt, temperature=0.0, max_tokens=4096, max_retries=1,
+            prompt, temperature=0.0, max_tokens=8000, max_retries=1,
             call_type="node6.v5_semantic_verify", timeout=90.0,
             raise_on_truncation=True,
         )

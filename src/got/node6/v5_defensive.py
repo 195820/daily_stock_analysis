@@ -94,6 +94,8 @@ CAPITAL_PHASE_ZH = {
 
 VERIFY_RESONANCE = "resonance_confirm"
 VERIFY_INSUFFICIENT = "insufficient_evidence_watch"
+#: 单次语义核验最多提交的板块数（防止 100+ verdicts 超 max_tokens 截断）
+VERIFY_BATCH_SIZE = 30
 
 
 @dataclass
@@ -3323,70 +3325,94 @@ def _apply_verify(
         if "dormant_woken" in intel.reasoning
     }
     intel_by_code = {intel.sector_code: intel for intel in result.intels}
-    events: list[dict] = []
-    for card in cards:
-        code = card["board_code"]
-        intel = intel_by_code.get(code)
-        lead_lag_tag = ""
-        if intel is not None and isinstance(intel.lead_lag, Mapping):
-            lead_lag_tag = str(intel.lead_lag.get("tag") or "").strip()
-        ma60_position = (
-            _ma60_position_from_card(intel.tech_supply_card)
-            if intel is not None
-            else None
-        )
-        board_index = _board_evidence_index(
-            news, code, identity, states.get(code), as_of,
-            woken=code in woken_codes,
-            lead_lag=lead_lag_tag or None,
-            ma60_position=ma60_position,
-        )
-        for evidence_id, meta in board_index.items():
-            if evidence_id not in allowed_evidence_ids:
-                allowed_evidence_ids.append(evidence_id)
-            evidence_index.setdefault(evidence_id, meta)
-        for line in _event_timeline(news, code, identity, as_of=as_of):
-            events.append({"board_code": code, "fact": line})
-
-    capital_summary = _capital_summary(capital, allowed_codes)
     migration_summary = _get(capital, "migration_summary")
+    batches = [
+        cards[index:index + VERIFY_BATCH_SIZE]
+        for index in range(0, len(cards), VERIFY_BATCH_SIZE)
+    ] or [[]]
+    verdicts: list[dict] = []
+    counters: dict[str, Any] = {}
+    batch_count = 0
+    for batch_cards in batches:
+        batch_codes = [card["board_code"] for card in batch_cards]
+        batch_evidence_index: dict[str, dict[str, str]] = {}
+        events: list[dict] = []
+        for card in batch_cards:
+            code = card["board_code"]
+            intel = intel_by_code.get(code)
+            lead_lag_tag = ""
+            if intel is not None and isinstance(intel.lead_lag, Mapping):
+                lead_lag_tag = str(intel.lead_lag.get("tag") or "").strip()
+            ma60_position = (
+                _ma60_position_from_card(intel.tech_supply_card)
+                if intel is not None
+                else None
+            )
+            board_index = _board_evidence_index(
+                news, code, identity, states.get(code), as_of,
+                woken=code in woken_codes,
+                lead_lag=lead_lag_tag or None,
+                ma60_position=ma60_position,
+            )
+            for evidence_id, meta in board_index.items():
+                if evidence_id not in allowed_evidence_ids:
+                    allowed_evidence_ids.append(evidence_id)
+                evidence_index.setdefault(evidence_id, meta)
+                batch_evidence_index.setdefault(evidence_id, meta)
+            for line in _event_timeline(news, code, identity, as_of=as_of):
+                events.append({"board_code": code, "fact": line})
 
-    try:
-        prompt = _verify_prompt(
-            module, cards, events, capital_summary,
-            migration_summary, evidence_index,
-        )
-    except Exception as exc:  # noqa: BLE001 — 提示词构造失败不得放行
-        _fail_closed(result, actionable, f"prompt_builder_failed:{exc}")
-        return
-    if prompt is None:
-        _fail_closed(result, actionable, "prompt_builder_missing")
-        return
+        capital_summary = _capital_summary(capital, batch_codes)
+        try:
+            prompt = _verify_prompt(
+                module, batch_cards, events, capital_summary,
+                migration_summary, batch_evidence_index,
+            )
+        except Exception as exc:  # noqa: BLE001 — 提示词构造失败不得放行
+            _fail_closed(result, actionable, f"prompt_builder_failed:{exc}")
+            return
+        if prompt is None:
+            _fail_closed(result, actionable, "prompt_builder_missing")
+            return
 
-    try:
-        raw = _run_awaitable(verify_fn(prompt))
-    except Exception as exc:  # noqa: BLE001 — 核验异常强制 0 新开仓
-        _fail_closed(result, actionable, f"verify_call_failed:{exc}")
-        return
-    if isinstance(raw, (bytes, bytearray)):
-        raw = raw.decode("utf-8", "replace")
-    if raw is None or not str(raw).strip():
-        _fail_closed(result, actionable, "empty_response")
-        return
+        try:
+            raw = _run_awaitable(verify_fn(prompt))
+        except Exception as exc:  # noqa: BLE001 — 核验异常强制 0 新开仓
+            _fail_closed(result, actionable, f"verify_call_failed:{exc}")
+            return
+        if isinstance(raw, (bytes, bytearray)):
+            raw = raw.decode("utf-8", "replace")
+        if raw is None or not str(raw).strip():
+            _fail_closed(result, actionable, "empty_response")
+            return
 
-    try:
-        verdicts, counters, error = _parse_verify(
-            module, raw, allowed_codes, evidence_index,
-        )
-    except Exception as exc:  # noqa: BLE001
-        _fail_closed(result, actionable, f"parse_failed:{exc}")
-        return
-    if error or verdicts is None:
-        _fail_closed(result, actionable, error or "parse_failed", counters=counters)
-        return
-    if not verdicts:
-        _fail_closed(result, actionable, "no_verdicts", counters=counters)
-        return
+        try:
+            batch_verdicts, batch_counters, error = _parse_verify(
+                module, raw, batch_codes, batch_evidence_index,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _fail_closed(result, actionable, f"parse_failed:{exc}")
+            return
+        if error or batch_verdicts is None:
+            _fail_closed(
+                result, actionable, error or "parse_failed",
+                counters=batch_counters,
+            )
+            return
+        if not batch_verdicts:
+            _fail_closed(
+                result, actionable, "no_verdicts", counters=batch_counters,
+            )
+            return
+        verdicts.extend(batch_verdicts)
+        for key, value in (batch_counters or {}).items():
+            if isinstance(value, bool):
+                counters[key] = value
+            elif isinstance(value, (int, float)):
+                counters[key] = counters.get(key, 0) + value
+            else:
+                counters[key] = value
+        batch_count += 1
 
     label_by_code: dict[str, str] = {}
     for verdict in verdicts:
@@ -3444,6 +3470,7 @@ def _apply_verify(
         "status": "ok",
         "llm_status": "ok",
         "mapping_source": "module" if summary is not None else "local_strict",
+        "batches": batch_count,
         "labels": label_by_code,
         "demoted": demoted,
         "actionable": sum(

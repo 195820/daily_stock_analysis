@@ -257,7 +257,7 @@ class AggregatorNode:
                 return await self._call_llm_async(
                     prompt,
                     temperature=0.0,
-                    max_tokens=4096,
+                    max_tokens=8000,
                     max_retries=1,
                     call_type="node6.v5_semantic_verify",
                     timeout=90.0,

@@ -518,6 +518,51 @@ def test_assemble_sell_expires_older_pending_sell_plans(isolated_db) -> None:
         assert current_rows[0].execution_status == "pending"
 
 
+def test_assemble_same_day_rerun_resets_cancelled_plan_to_pending(
+    isolated_db,
+) -> None:
+    today = date(2026, 10, 27)
+    session = isolated_db.get_session()
+    session.add(
+        TradePlanRecord(
+            plan_date=today,
+            symbol="002311",
+            name="海大集团",
+            lane="holding_reduce",
+            action="sell",
+            target_quantity=200.0,
+            target_value=2000.0,
+            base_quantity=2400.0,
+            execution_status="cancelled",
+            execution_mode="conditional",
+            valid_until=today + timedelta(days=3),
+        )
+    )
+    session.commit()
+    session.close()
+
+    alloc = _allocation(
+        symbol="002311",
+        name="海大集团",
+        action="sell",
+        current_quantity=2400,
+        target_quantity=2200,
+        quantity_delta=-200,
+        target_value=3410.0,
+        price_range=(17.05, 17.4),
+    )
+    written = assemble(_decision([alloc]), SimpleNamespace(), today)
+    assert len(written) == 1
+    assert written[0].execution_status == "pending"
+    assert "pending" in assemble_log_lines(written)[1]
+    with isolated_db.get_session() as check:
+        row = check.query(TradePlanRecord).filter_by(
+            symbol="002311", plan_date=today
+        ).one()
+        assert row.execution_status == "pending"
+        assert row.base_quantity == pytest.approx(2400.0)
+
+
 def test_reconcile_legacy_holding_reduce_expires_while_exit_control_evaluates(
     isolated_db,
 ) -> None:

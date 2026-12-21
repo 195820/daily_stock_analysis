@@ -829,6 +829,37 @@ def test_pool_ledger_pull_orders_step5_before_caution(monkeypatch):
     assert by_code["B3"].classification == "caution"
 
 
+def test_verify_batches_large_actionable_pool(monkeypatch):
+    codes = [f"B{i:02d}" for i in range(1, 32)]
+    features = [_feature(code, f"甲{code}") for code in codes]
+    sectors = [_sector(code, f"甲{code}") for code in codes]
+    supply = _supply([_stock("S1", "持仓甲", [codes[0]], veto_red=True)], sectors)
+    news = _news(ledger_codes=codes)
+    holdings = [{"symbol": "S1", "name": "持仓甲", "board_codes": [codes[0]]}]
+    capital = _capital({code: _state(code, "confirming") for code in codes})
+    calls: list[int] = []
+
+    def _verify(prompt: str) -> str:
+        calls.append(len([code for code in _prompt_codes(prompt) if code != "..."]))
+        return _verify_resonance(prompt)
+
+    result = v5.build_v5_defensive(
+        supply=supply, features=features, holdings=holdings, news=news,
+        capital=capital, as_of=D0, verify_fn=_verify, enforce_verify=True,
+    )
+
+    actionable = {
+        intel.sector_code for intel in result.intels
+        if intel.classification == "actionable"
+    }
+    assert calls == [v5.VERIFY_BATCH_SIZE, 1]
+    assert all(size <= v5.VERIFY_BATCH_SIZE for size in calls)
+    assert result.meta["verify"]["status"] == "ok"
+    assert result.meta["verify"]["llm_status"] == "ok"
+    assert result.meta["verify"]["batches"] == 2
+    assert set(codes) <= actionable
+
+
 def test_resonance_is_actionable_and_cards_are_filled(monkeypatch):
     supply, features, news, holdings, capital = _basic_actionable_supply()
 
