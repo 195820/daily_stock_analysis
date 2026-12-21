@@ -1504,6 +1504,45 @@ def _capital_alert_matches(
     return False
 
 
+def _capital_alert_targets_board(
+    alert: Mapping[str, Any],
+    board_code: str,
+    board_name: str,
+    symbol: str,
+) -> bool:
+    """资金告警归属到单个持仓板块：显式 board 码/名优先，纯 symbol 告警归属全板。"""
+    target_codes: list[str] = []
+    alert_code = str(alert.get("board_code") or "").strip()
+    if alert_code:
+        target_codes.append(alert_code)
+    raw_codes = alert.get("board_codes")
+    if isinstance(raw_codes, str):
+        raw_codes = [raw_codes]
+    if isinstance(raw_codes, Iterable) and not isinstance(
+        raw_codes, (str, bytes, Mapping)
+    ):
+        for item in raw_codes:
+            text = str(item or "").strip()
+            if text and text not in target_codes:
+                target_codes.append(text)
+    if target_codes:
+        return board_code in target_codes
+
+    alert_name = str(alert.get("board_name") or "").strip()
+    if alert_name:
+        for name in (board_name, board_code):
+            if not name:
+                continue
+            if alert_name == name:
+                return True
+            if len(alert_name) >= 3 and (alert_name in name or name in alert_name):
+                return True
+        return False
+
+    alert_symbol = str(alert.get("symbol") or "").strip()
+    return bool(alert_symbol and alert_symbol == symbol)
+
+
 def _build_watch_alerts(
     holding_specs: list[_Holding],
     supply: Any,
@@ -1513,7 +1552,11 @@ def _build_watch_alerts(
     capital: Any,
     policy: Node6V5Policy,
 ) -> list[dict]:
-    """持仓/自选防雷旁路：每只持仓一条告警，穿透 dormant / veto_shell。"""
+    """持仓/自选防雷旁路：每只持仓一条告警，穿透 dormant / veto_shell。
+
+    顶层保留归档/通知兼容字段；`board_facts` 按板块逐条输出结构化事实，
+    彻底取消 15 板平权 OR 与 `board_codes[0]`/`sector_names[0]` 占位。
+    """
     stocks = _get(supply, "stocks") or {}
     if not isinstance(stocks, Mapping):
         stocks = {}
@@ -1526,29 +1569,14 @@ def _build_watch_alerts(
     alerts: list[dict] = []
     for spec in holding_specs:
         stock = stocks.get(spec.symbol)
-        board_codes = list(spec.board_codes)
-        if not board_codes and stock is not None:
-            board_codes = _board_codes_of(stock)
-
-        sector_rows: list[Any] = []
-        seen_sectors: set[str] = set()
-        for code in board_codes:
-            sector = sectors_by_code.get(code)
-            if sector is None and identity is not None and spec.sector_name:
-                match = identity.match(spec.sector_name)
-                if match and match.code in sectors_by_code:
-                    sector = sectors_by_code[match.code]
-            if sector is None:
-                continue
-            key = _sector_code(sector) or str(code)
-            if key in seen_sectors:
-                continue
-            seen_sectors.add(key)
-            sector_rows.append(sector)
-
-        sector_names = [_sector_name(sector) for sector in sector_rows if _sector_name(sector)]
-        if spec.sector_name:
-            sector_names.append(spec.sector_name)
+        raw_board_codes = list(spec.board_codes)
+        if not raw_board_codes and stock is not None:
+            raw_board_codes = _board_codes_of(stock)
+        board_codes: list[str] = []
+        for raw_code in raw_board_codes:
+            code_text = str(raw_code or "").strip()
+            if code_text and code_text not in board_codes:
+                board_codes.append(code_text)
 
         reasons: list[str] = []
 
@@ -1557,50 +1585,103 @@ def _build_watch_alerts(
                 reasons.append(reason)
 
         alert_flag = False
-        reduce_flag = False
         sector_dist_alert = False
         capital_flag = False
         news_flag = False
+        stock_veto = bool(stock is not None and _get(stock, "veto_red", False))
 
         if stock is None:
             _add("supply_missing")
-        elif bool(_get(stock, "veto_red", False)):
+        elif stock_veto:
             alert_flag = True
             _add("stock_veto_red")
             veto_score = _num(_get(stock, "veto_score"))
             if veto_score is not None:
                 _add(f"veto_score={veto_score:.2f}")
 
-        for sector in sector_rows:
-            code = _sector_code(sector)
-            tier = str(_get(sector, "tier") or "").lower()
-            if tier == "veto_shell":
-                alert_flag = True
-                _add("sector_veto_shell")
-            negative = _negative_reasons(news, code, identity, policy)
-            if negative:
-                alert_flag = True
-                _add("sector_negative_catalyst")
-                for reason in negative:
-                    _add(reason)
+        board_facts: list[dict] = []
+        seen_board_codes: set[str] = set()
+        sector_names: list[str] = []
+        for raw_code in board_codes:
+            sector = sectors_by_code.get(raw_code)
+            if sector is None and identity is not None and spec.sector_name:
+                match = identity.match(spec.sector_name)
+                if match and match.code in sectors_by_code:
+                    sector = sectors_by_code[match.code]
+            board_code = (
+                _sector_code(sector) if sector is not None else ""
+            ) or raw_code
+            if board_code in seen_board_codes:
+                continue
+            seen_board_codes.add(board_code)
+
+            board_name = _sector_name(sector) if sector is not None else ""
+            if board_name and board_name not in sector_names:
+                sector_names.append(board_name)
+
+            state = states.get(board_code)
+            if state is None and raw_code != board_code:
+                state = states.get(raw_code)
+            phase = _capital_phase(state)
+            fading = phase == "fading"
             risk = _sector_risk(sector)
+            crowded = _crowded_divergence(sector, state, policy) is True
+            tier = str(_get(sector, "tier") or "").strip().lower()
+            sector_veto_shell = tier == "veto_shell"
+            negative = _negative_reasons(news, board_code, identity, policy)
+            sector_negative = bool(negative)
+            layer3 = _get(state, "layer3_netflow") or {}
+            capital_distributing = (
+                str(_get(layer3, "divergence_tag") or "").strip().lower()
+                == "distributing"
+            )
+
+            board_reasons: list[str] = []
+
+            def _add_board(reason: str) -> None:
+                if reason and reason not in board_reasons:
+                    board_reasons.append(reason)
+
+            if sector_veto_shell:
+                alert_flag = True
+                _add_board("sector_veto_shell")
+            if sector_negative:
+                alert_flag = True
+                _add_board("sector_negative_catalyst")
+                for reason in negative:
+                    _add_board(reason)
             if risk is not None and risk >= float(policy.distribution_risk_limit):
                 sector_dist_alert = True
-                reduce_flag = True
-                _add("distribution_risk")
-                _add(f"distribution_risk={risk:.0%}")
-            state = states.get(code)
-            if _crowded_divergence(sector, state, policy) is True:
+                _add_board("distribution_risk")
+                _add_board(f"distribution_risk={risk:.0%}")
+            if crowded:
                 sector_dist_alert = True
-                reduce_flag = True
-                _add("crowded_divergence")
-            if _capital_phase(state) == "fading":
-                reduce_flag = True
-                _add("capital_phase_fading")
-            layer3 = _get(state, "layer3_netflow") or {}
-            if str(_get(layer3, "divergence_tag") or "").lower() == "distributing":
-                reduce_flag = True
-                _add("capital_distributing")
+                _add_board("crowded_divergence")
+            if fading:
+                _add_board("capital_phase_fading")
+            if capital_distributing:
+                _add_board("capital_distributing")
+
+            for reason in board_reasons:
+                _add(reason)
+
+            board_facts.append({
+                "board_code": board_code,
+                "board_name": board_name,
+                "capital_phase": phase,
+                "fading": bool(fading),
+                "crowded_divergence": bool(crowded),
+                "distribution_risk": risk,
+                "sector_negative": bool(sector_negative),
+                "sector_veto_shell": bool(sector_veto_shell),
+                "capital_distributing": bool(capital_distributing),
+                "capital_alert": False,
+                "capital_alert_high": False,
+                "reasons": board_reasons,
+            })
+
+        if spec.sector_name and spec.sector_name not in sector_names:
+            sector_names.append(spec.sector_name)
 
         for alert in capital_alerts:
             if not isinstance(alert, Mapping):
@@ -1608,12 +1689,23 @@ def _build_watch_alerts(
             if not _capital_alert_matches(alert, spec.symbol, board_codes, sector_names):
                 continue
             capital_flag = True
-            reduce_flag = True
-            severity = str(alert.get("severity") or "").lower()
-            if severity in {"high", "critical"}:
+            severity = str(alert.get("severity") or "").strip().lower()
+            high = severity in {"high", "critical"}
+            if high:
                 alert_flag = True
             trigger = str(alert.get("trigger") or "capital_alert")
-            _add(f"capital_alert:{trigger}:{severity or 'unknown'}")
+            reason = f"capital_alert:{trigger}:{severity or 'unknown'}"
+            _add(reason)
+            for fact in board_facts:
+                if not _capital_alert_targets_board(
+                    alert, fact["board_code"], fact["board_name"], spec.symbol,
+                ):
+                    continue
+                fact["capital_alert"] = True
+                if high:
+                    fact["capital_alert_high"] = True
+                if reason not in fact["reasons"]:
+                    fact["reasons"].append(reason)
 
         for alert in news_alerts:
             if not isinstance(alert, Mapping):
@@ -1631,24 +1723,19 @@ def _build_watch_alerts(
         if not reasons:
             _add("no_alert")
 
-        if alert_flag:
-            level = "alert"
-        elif reduce_flag:
-            level = "reduce"
-        else:
-            level = "hold"
-
-        sector_name = sector_names[0] if sector_names else (spec.sector_name or None)
+        level = "alert" if alert_flag else "hold"
+        sector_name = spec.sector_name or None
         alerts.append({
             "code": spec.symbol,
             "name": spec.name,
             "level": level,
-            "stock_veto_alert": bool(stock is not None and _get(stock, "veto_red", False)),
-            "sector_dist_alert": sector_dist_alert,
-            "capital_alert": capital_flag,
-            "news_alert": news_flag,
+            "stock_veto_alert": bool(stock_veto),
+            "sector_dist_alert": bool(sector_dist_alert),
+            "capital_alert": bool(capital_flag),
+            "news_alert": bool(news_flag),
             "reasons": reasons,
             "sector_name": sector_name,
+            "board_facts": board_facts,
         })
     return alerts
 
@@ -1715,6 +1802,94 @@ def _previous_board_map(previous_memory: Any) -> dict[str, dict]:
     return out
 
 
+_SEEN_EVENT_HASH_LIMIT = 100
+
+
+def _board_event_content_hash(board_code: str, row: Any) -> str:
+    """去日期稳定内容身份：board_code + direction + normalize_title(title/summary)。
+
+    不包含 as_of / event_date / event_id 中任何日期，跨日同内容保持同一 hash。
+    """
+    code = str(board_code or "").strip()
+    direction = str(_get(row, "direction") or "").strip().lower()
+    title = str(_get(row, "title") or _get(row, "summary") or "").strip()
+    normalized = normalize_title(title)
+    payload = f"{code}|{direction}|{normalized}"
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:12]
+
+
+def _normalized_seen_hashes(raw: Any) -> list[str]:
+    if raw is None or isinstance(raw, (str, bytes, Mapping)):
+        if isinstance(raw, str):
+            raw = [raw]
+        else:
+            return []
+    if not isinstance(raw, Iterable):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        text = str(item or "").strip()
+        if text and text not in seen:
+            seen.add(text)
+            out.append(text)
+    return out
+
+
+def _previous_seen_event_hashes(prev_board: Any) -> list[str]:
+    if not isinstance(prev_board, Mapping):
+        return []
+    return _normalized_seen_hashes(prev_board.get("seen_event_hashes"))
+
+
+def _merge_seen_event_hashes(
+    prev_hashes: Iterable[str],
+    board_code: str,
+    rows: Iterable[Any],
+) -> list[str]:
+    """prev seen ∪ 当日 board_events 内容 hash：保序去重，截断保留最近上限。"""
+    merged = list(prev_hashes)
+    seen = set(merged)
+    for row in rows:
+        digest = _board_event_content_hash(board_code, row)
+        if digest and digest not in seen:
+            seen.add(digest)
+            merged.append(digest)
+    if len(merged) > _SEEN_EVENT_HASH_LIMIT:
+        merged = merged[-_SEEN_EVENT_HASH_LIMIT:]
+    return merged
+
+
+def _fresh_high_impact_board_push(
+    board_code: str,
+    rows: Iterable[Any],
+    prev_hashes: Iterable[str],
+) -> bool:
+    """当日首次高影响正向 Push：confidence >= 0.80 且 impact >= 3 且内容 hash 未见过。"""
+    prev_seen = set(prev_hashes)
+    for row in rows:
+        direction = str(_get(row, "direction") or "").strip().lower()
+        if direction != "positive":
+            continue
+        confidence = _num(_get(row, "confidence")) or 0.0
+        if confidence < 0.80:
+            continue
+        impact: Optional[float] = None
+        for key in ("impact", "impact_level"):
+            parsed = _num(_get(row, key))
+            if parsed is not None:
+                impact = parsed
+                break
+        if impact is None:
+            impact = 3.0 if confidence >= 0.80 else 2.0 if confidence >= 0.70 else 1.0
+        if impact < 3.0:
+            continue
+        digest = _board_event_content_hash(board_code, row)
+        if digest and digest not in prev_seen:
+            return True
+    return False
+
+
 def _previous_episode(prev_board: Any) -> dict:
     if not isinstance(prev_board, Mapping):
         return {}
@@ -1728,8 +1903,19 @@ def _update_wake_episode(
     woken: bool,
     phase: str,
     today: date,
+    fresh_high_impact_push: bool = False,
 ) -> dict:
-    """更新唤醒回合：news/confirming 开启或续期；无跟随 3 日自动到期。"""
+    """更新唤醒回合：news/confirming 开启或续期；无跟随 3 日自动到期。
+
+    `fresh_high_impact_push=True` 表示当日首次出现的 `board_events` 高影响正向
+    Push（confidence >= 0.80 且 impact >= 3），直接重置窗口不受旧窗口/phase 影响。
+    """
+    if fresh_high_impact_push:
+        return {
+            "active": True,
+            "start_date": today.isoformat(),
+            "no_followup_days": 1,
+        }
     prev = prev_episode if isinstance(prev_episode, Mapping) else {}
     prev_active = bool(prev.get("active"))
     prev_start = _iso_date_text(prev.get("start_date"))
@@ -1799,6 +1985,7 @@ def _board_memory_entry(
     phase: str,
     lead_lag_tag: Optional[str],
     episode: Any,
+    seen_event_hashes: Any = None,
 ) -> dict:
     return {
         "classification": str(classification or ""),
@@ -1806,6 +1993,7 @@ def _board_memory_entry(
         "capital_phase": str(phase or ""),
         "lead_lag_tag": str(lead_lag_tag) if lead_lag_tag else None,
         "wake_episode": _episode_payload(episode),
+        "seen_event_hashes": _normalized_seen_hashes(seen_event_hashes),
     }
 
 
@@ -2207,6 +2395,7 @@ def _build_core(
     episodes: dict[str, dict] = {}
     memory_phase: dict[str, str] = {}
     lead_lag_tags: dict[str, Optional[str]] = {}
+    seen_event_hashes: dict[str, list[str]] = {}
 
     for code in candidate_codes:
         if tier_map and code not in tier_map:
@@ -2250,9 +2439,24 @@ def _build_core(
                 woke = True
                 wake_reasons = [cluster]
 
-        prev_episode = _previous_episode(previous_boards.get(code))
+        prev_board = previous_boards.get(code)
+        prev_episode = _previous_episode(prev_board)
+        prev_seen = _previous_seen_event_hashes(prev_board)
+        board_event_rows = _rows_for_board(
+            _get(news, "board_events") or {}, code, identity,
+        )
+        fresh_push = _fresh_high_impact_board_push(
+            code, board_event_rows, prev_seen,
+        )
+        seen_event_hashes[code] = _merge_seen_event_hashes(
+            prev_seen, code, board_event_rows,
+        )
         episode = _update_wake_episode(
-            prev_episode, woken=woke, phase=phase, today=as_of_date,
+            prev_episode,
+            woken=woke,
+            phase=phase,
+            today=as_of_date,
+            fresh_high_impact_push=fresh_push,
         )
         episodes[code] = episode
         memory_phase[code] = phase
@@ -2464,13 +2668,25 @@ def _build_core(
         sector = sectors_by_code.get(row.code)
         state = states.get(row.code)
         if row.code not in episodes:
-            prev_episode = _previous_episode(previous_boards.get(row.code))
+            prev_board = previous_boards.get(row.code)
+            prev_episode = _previous_episode(prev_board)
+            prev_seen = _previous_seen_event_hashes(prev_board)
+            board_event_rows = _rows_for_board(
+                _get(news, "board_events") or {}, row.code, identity,
+            )
+            fresh_push = _fresh_high_impact_board_push(
+                row.code, board_event_rows, prev_seen,
+            )
+            seen_event_hashes[row.code] = _merge_seen_event_hashes(
+                prev_seen, row.code, board_event_rows,
+            )
             phase_for_hold = _capital_phase(state)
             episodes[row.code] = _update_wake_episode(
                 prev_episode,
                 woken=False,
                 phase=phase_for_hold,
                 today=as_of_date,
+                fresh_high_impact_push=fresh_push,
             )
             memory_phase[row.code] = phase_for_hold
         lead_lag = _lead_lag(
@@ -2540,6 +2756,7 @@ def _build_core(
             memory_phase.get(code, ""),
             lead_lag_tags.get(code),
             episode,
+            seen_event_hashes=seen_event_hashes.get(code),
         )
     board_memory = {"as_of": as_of_date.isoformat(), "boards": memory_boards}
     supply_meta = _get(supply, "meta") or {}

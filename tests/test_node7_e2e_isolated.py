@@ -62,6 +62,7 @@ def isolated_phase2_env(tmp_path, monkeypatch):
 
     os.environ["DATABASE_PATH"] = str(db_path)
     os.environ["GOT_HOLDINGS_LLM_REVIEW_SHADOW"] = "0"
+    monkeypatch.setenv("GOT_HOLDINGS_ONBOARDING_AGENT", "0")
     Config.reset_instance()
     DatabaseManager.reset_instance()
     db = DatabaseManager.get_instance()

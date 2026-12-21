@@ -33,6 +33,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "BoardAlertFact",
     "BoardSpec",
     "WatchAlert",
     "Phase2Inputs",
@@ -53,6 +54,24 @@ class BoardSpec:
 
 
 @dataclass(frozen=True)
+class BoardAlertFact:
+    """Node 6 按板输出的结构化告警事实（只读快照，供 Node 7 按 L1/L2/L3 裁决）。"""
+
+    code: str  # board_code
+    name: str = ""  # board_name
+    capital_phase: str = ""
+    fading: bool = False
+    crowded_divergence: bool = False
+    distribution_risk: bool = False
+    sector_negative: bool = False
+    sector_veto_shell: bool = False
+    capital_distributing: bool = False
+    capital_alert: bool = False
+    capital_alert_high: bool = False
+    reasons: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class WatchAlert:
     """持仓红灯（只保留 alert / reduce 两级）。"""
 
@@ -61,6 +80,7 @@ class WatchAlert:
     name: str = ""
     sector_name: str = ""
     reasons: tuple[str, ...] = ()
+    board_facts: tuple[BoardAlertFact, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -284,6 +304,92 @@ def _as_reasons(value: Any) -> tuple[str, ...]:
     return tuple(reasons)
 
 
+def _fact_flag(value: Any) -> bool:
+    """结构化事实布尔容错：支持 bool / 数值 / 数值字符串 / true 词表。"""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    if isinstance(value, (int, float)):
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return False
+        return math.isfinite(number) and number != 0.0
+    text = str(value).strip().lower()
+    if not text:
+        return False
+    if text in {"1", "true", "yes", "y", "on"}:
+        return True
+    if text in {"0", "false", "no", "n", "off", "none"}:
+        return False
+    try:
+        number = float(text)
+    except ValueError:
+        return False
+    return math.isfinite(number) and number != 0.0
+
+
+def _parse_board_alert_facts(value: Any) -> tuple[BoardAlertFact, ...]:
+    """解析 watch_alert.board_facts；缺失/非法降级为空 tuple，单行异常跳过。"""
+    if value is None or isinstance(value, (str, bytes, bytearray, Mapping)):
+        return ()
+    if not isinstance(value, Iterable):
+        return ()
+    try:
+        rows = list(value)
+    except Exception:
+        return ()
+    facts: list[BoardAlertFact] = []
+    for row in rows:
+        try:
+            code = _norm_board_code(
+                _get(row, "board_code", None) or _get(row, "code", None)
+            )
+            if not code:
+                continue
+            name = _opt_text(
+                _get(row, "board_name", None) or _get(row, "name", None)
+            )
+            facts.append(
+                BoardAlertFact(
+                    code=code,
+                    name=name,
+                    capital_phase=_opt_text(
+                        _get(row, "capital_phase", None)
+                    ).lower(),
+                    fading=_fact_flag(_get(row, "fading", False)),
+                    crowded_divergence=_fact_flag(
+                        _get(row, "crowded_divergence", False)
+                    ),
+                    distribution_risk=_fact_flag(
+                        _get(row, "distribution_risk", False)
+                    ),
+                    sector_negative=_fact_flag(
+                        _get(row, "sector_negative", False)
+                    ),
+                    sector_veto_shell=_fact_flag(
+                        _get(row, "sector_veto_shell", False)
+                    ),
+                    capital_distributing=_fact_flag(
+                        _get(row, "capital_distributing", False)
+                    ),
+                    capital_alert=_fact_flag(_get(row, "capital_alert", False)),
+                    capital_alert_high=_fact_flag(
+                        _get(row, "capital_alert_high", False)
+                    ),
+                    reasons=_as_reasons(_get(row, "reasons", None)),
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 — 单板事实不可读仅跳过
+            logger.warning(
+                "[Node7Adapter] watch_alerts.board_facts 单行不可读（已跳过）: %s",
+                exc,
+            )
+            continue
+    return tuple(facts)
+
+
 def _extract_watch_alerts(unified: Any) -> Mapping[str, WatchAlert]:
     """从 ``node6_v5_meta["watch_alerts"]`` 提取 alert/reduce，reduce 优先去重。"""
     meta = _get(unified, "node6_v5_meta", None)
@@ -316,6 +422,9 @@ def _extract_watch_alerts(unified: Any) -> Mapping[str, WatchAlert]:
                 name=name,
                 sector_name=sector_name,
                 reasons=_as_reasons(_get(item, "reasons", None)),
+                board_facts=_parse_board_alert_facts(
+                    _get(item, "board_facts", None)
+                ),
             )
         except Exception as exc:
             logger.warning("[Node7Adapter] watch_alerts 单行不可读（已跳过）: %s", exc)

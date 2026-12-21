@@ -775,6 +775,28 @@ def _shadow_display_name(name: str, symbol: str) -> str:
     return f"{text}（{symbol}）" if text and text != symbol else (symbol or text)
 
 
+def _board_column_label(column: Mapping) -> str:
+    """主驱动板展示标签：name(code/status)，缺失时显式占位。"""
+    code = str(column.get("primary_board_code") or "").strip()
+    name = str(column.get("primary_board_name") or "").strip()
+    status = str(column.get("primary_board_status") or "").strip()
+    if code:
+        if name and status:
+            return f"{name}({code}/{status})"
+        if name:
+            return f"{name}({code})"
+        return f"{code}/{status}" if status else code
+    return status or "—"
+
+
+def _board_three_column_text(column: Mapping) -> str:
+    """主驱动板三栏单行：主驱动板 ｜ L2 ｜ L3；缺失字段显示占位。"""
+    label = _board_column_label(column)
+    l2 = str(column.get("l2_text") or "").strip() or "—"
+    l3 = str(column.get("l3_text") or "").strip() or "—"
+    return f"主驱动板: {label} ｜ L2: {l2} ｜ L3: {l3}"
+
+
 def _render_shadow_theme_watch(unified: "dict | None", run_date: "date | None" = None) -> list[str]:
     """主题观察提醒（P2-b trace）：只展示段内板块与输出桶可见性，不参与任何判定。
 
@@ -827,13 +849,14 @@ def _render_shadow_holdings_llm_review(shadow: "dict | None") -> list[str]:
         symbol = item.get("symbol", "?")
         name = _shadow_display_name(item.get("name", ""), symbol)
         error = item.get("error")
+        columns = _board_three_column_text(item) if isinstance(item, Mapping) else "—"
         if error:
-            lines.append(f"- **{name}**：错误 `{error}`")
+            lines.append(f"- **{name}**：错误 `{error}`；{columns}")
         else:
             lines.append(
                 f"- **{name}**：确定性 `{item.get('deterministic_action')}` → "
                 f"影子 `{item.get('shadow_action')}`"
-                f"（{item.get('shadow_reason') or '—'}）"
+                f"（{item.get('shadow_reason') or '—'}）；{columns}"
             )
     lines.append("")
     return lines
@@ -994,6 +1017,18 @@ def _append_phase2_reasoning(reasoning_path: Path, decision) -> None:
         lines.append("")
         for w in decision.warnings:
             lines.append(f"- {w}")
+        lines.append("")
+    # Node 7 持仓主驱动板三栏（新字段缺省为空，旧归档/最小决策壳零变化）
+    _board_columns = getattr(decision, "holdings_board_columns", None) or []
+    if _board_columns:
+        lines.append("### 持仓主驱动板三栏")
+        lines.append("")
+        for item in _board_columns:
+            if not isinstance(item, Mapping):
+                continue
+            symbol = str(item.get("symbol", "") or "").strip()
+            name = _shadow_display_name(item.get("name", ""), symbol)
+            lines.append(f"- **{name}**：{_board_three_column_text(item)}")
         lines.append("")
     # P4：埋伏退出信号
     ambush_exits = getattr(decision, "ambush_exit_signals", [])
@@ -1187,12 +1222,25 @@ def archive_phase2(
 
         f.write(f"## 持仓分析\n\n")
         holdings = [s for s in decision.unified_scoring if s.is_holding]
+        _board_column_map = {
+            str(item.get("symbol") or "").strip(): item
+            for item in (getattr(decision, "holdings_board_columns", None) or [])
+            if isinstance(item, Mapping)
+        }
         if holdings:
             for i, score in enumerate(holdings, 1):
                 f.write(f"### {i}. {score.name} ({score.symbol})\n\n")
                 f.write(f"- **综合评分:** {score.composite_score:.1f}/100\n")
                 f.write(f"- **动作建议:** {score.action_recommendation}\n")
-                f.write(f"- **置信度:** {score.confidence:.0%}\n\n")
+                f.write(f"- **置信度:** {score.confidence:.0%}\n")
+                _column = _board_column_map.get(str(score.symbol or "").strip()) or {}
+                f.write(f"- **主驱动板:** {_board_column_label(_column)}\n")
+                f.write(
+                    f"- **L2:** {str(_column.get('l2_text') or '').strip() or '—'}\n"
+                )
+                f.write(
+                    f"- **L3:** {str(_column.get('l3_text') or '').strip() or '—'}\n\n"
+                )
                 f.write(f"**评分明细:**\n")
                 for dim, val in score.dimension_scores.items():
                     f.write(f"- {dim}: {val:.1f}\n")

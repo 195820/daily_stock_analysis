@@ -1846,10 +1846,18 @@ class PortfolioDecision(BaseModel):
     holdings_llm_review_shadow: Optional[dict] = Field(
         default=None,
         description="局部 LLM 持仓复核影子: {mode:'shadow', enabled, reviewed, skipped_reason, "
-                    "items:[{symbol, name, alert_level, deterministic_action, shadow_action, "
-                    "shadow_reason, error}], note}。只对 watch_alerts level!=hold 且未触发硬止损的"
-                    "持仓调用；GOT_HOLDINGS_LLM_REVIEW_SHADOW=0 或异常/超时/不可解析时不改变 allocation。"
-                    "【按 #5a 先例：不进 R-B8/幂等不变组，按设计 SKIP】",
+                    "items:[{symbol, name, alert_level, deterministic_action, primary_board_code, "
+                    "primary_board_name, primary_board_status, l2_text, l3_text, shadow_action, "
+                    "shadow_reason, error}], note}。items 含主驱动板三栏字段；只对 watch_alerts "
+                    "level!=hold 且未触发硬止损的持仓调用；GOT_HOLDINGS_LLM_REVIEW_SHADOW=0 或异常/"
+                    "超时/不可解析时不改变 allocation。【按 #5a 先例：不进 R-B8/幂等不变组，按设计 SKIP】",
+    )
+    # ── Node 7 v2.0：持仓主驱动板三栏（2026-12-21）──
+    holdings_board_columns: list[dict] = Field(
+        default_factory=list,
+        description="每只持仓主驱动板三栏展示: [{symbol, name, alert_level, action, reason_code, "
+                    "primary_board_code, primary_board_name, primary_board_status, l2_text, l3_text}]；"
+                    "由 decisions 原样映射，供归档/报告展示，不参与判定。",
     )
 
 

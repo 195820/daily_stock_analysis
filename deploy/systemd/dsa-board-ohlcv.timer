@@ -1,0 +1,12 @@
+[Unit]
+Description=DSA board OHLCV cache incremental timer (weekdays 13:05 CST)
+
+[Timer]
+# Before the 13:15 PIT snapshot and 13:30 GOT pipeline so Node 7 metrics stay fresh.
+# No Persistent: a missed incremental run must not backfill stale data later.
+OnCalendar=Mon..Fri 13:05
+AccuracySec=1s
+Unit=dsa-board-ohlcv.service
+
+[Install]
+WantedBy=timers.target

@@ -128,6 +128,7 @@ BOARD_MEMBERS = {
 def isolated_db(tmp_path, monkeypatch):
     monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "node7_shell.db"))
     monkeypatch.setenv("GOT_HOLDINGS_LLM_REVIEW_SHADOW", "0")
+    monkeypatch.setenv("GOT_HOLDINGS_ONBOARDING_AGENT", "0")
     Config.reset_instance()
     DatabaseManager.reset_instance()
     db = DatabaseManager.get_instance()

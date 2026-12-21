@@ -21,6 +21,7 @@ from types import SimpleNamespace
 import pytest
 
 from src.config import Config
+from src.got.node7.adapter import BoardAlertFact
 from src.got.node7.holdings_review import (
     HoldingDecision,
     apply_thesis_states,
@@ -52,8 +53,20 @@ def _position(
     )
 
 
-def _alert(level: str, reasons=("破位",), sector_name: str = "合成板块"):
-    return SimpleNamespace(level=level, reasons=reasons, sector_name=sector_name)
+def _alert(
+    level: str,
+    reasons=("破位",),
+    sector_name: str = "合成板块",
+    board_facts=(),
+    **extra,
+):
+    return SimpleNamespace(
+        level=level,
+        reasons=reasons,
+        sector_name=sector_name,
+        board_facts=board_facts,
+        **extra,
+    )
 
 
 def _name_resolver(symbol: str, raw_name) -> str:
@@ -1237,6 +1250,255 @@ def test_board_fields_set_on_stop_loss_branch(monkeypatch) -> None:
     assert decision.primary_board_code == "880001"
     assert decision.primary_board_name == "主驱动板"
     assert decision.primary_board_status == "warning"
+
+
+# ── 结构化按板告警（board_facts）与旧版兼容 ───────────────────────────────
+
+
+def test_structured_unknown_primary_single_fading_board_is_alert_not_reduce(
+    monkeypatch,
+) -> None:
+    monkeypatch.delenv("GOT_HOLDING_PRIMARY_BOARD_READ", raising=False)
+    thesis = SimpleNamespace(
+        entry_date=None,
+        drift_watch_since=None,
+        sector_name="人形机器人",
+    )
+    facts = (
+        BoardAlertFact(
+            code="880703",
+            name="人形机器人",
+            fading=True,
+            reasons=("capital_phase_fading",),
+        ),
+    )
+    decision = review_holdings(
+        [_position("002009", quantity=1000, avg_cost=10.0, last_price=10.2)],
+        {"002009": _alert("alert", board_facts=facts)},
+        -0.07,
+        theses={"002009": thesis},
+        name_resolver=_name_resolver,
+    )[0]
+
+    assert decision.action == "HOLD"
+    assert decision.reason_code == "watch_alert"
+    assert decision.alert_level == "alert"
+    assert decision.freeze_add is True
+    assert decision.thesis_state == "drift_watch"
+    assert decision.primary_board_code is None
+    assert decision.primary_board_status == "unknown_primary"
+    assert "仅告警不减仓" in decision.reason
+    assert decision.l3_text and "880703" in decision.l3_text
+
+
+def test_structured_unknown_primary_two_boards_resonance_triggers_reduce(
+    monkeypatch,
+) -> None:
+    monkeypatch.delenv("GOT_HOLDING_PRIMARY_BOARD_READ", raising=False)
+    thesis = SimpleNamespace(
+        entry_date=None,
+        drift_watch_since=None,
+        sector_name="人形机器人",
+    )
+    # 一板来自 board_facts，另一板来自 PIT/持仓窗口卡片，验证两源并集计数
+    facts = (
+        BoardAlertFact(
+            code="880703",
+            name="人形机器人",
+            fading=True,
+            reasons=("capital_phase_fading",),
+        ),
+    )
+    cards = {
+        "002009": {
+            "880447": _board_card(board_name="工程机械", crowded=True),
+        }
+    }
+    decision = review_holdings(
+        [_position("002009", quantity=1000, avg_cost=10.0, last_price=10.2)],
+        {"002009": _alert("alert", board_facts=facts)},
+        -0.07,
+        theses={"002009": thesis},
+        name_resolver=_name_resolver,
+        holding_board_cards=cards,
+    )[0]
+
+    assert decision.alert_level == "reduce"
+    assert decision.action == "REDUCE"
+    assert decision.reason_code == "watch_reduce"
+    assert decision.reduce_quantity == 500
+    assert decision.target_quantity == 500
+    assert decision.thesis_state == "thesis_broken"
+    assert "共振退潮" in decision.reason
+    assert "880703" in decision.reason and "880447" in decision.reason
+
+
+def test_structured_known_primary_l2_fact_alerts_and_never_inherits_legacy_reduce(
+    monkeypatch,
+) -> None:
+    monkeypatch.delenv("GOT_HOLDING_PRIMARY_BOARD_READ", raising=False)
+    thesis = SimpleNamespace(
+        entry_date=None,
+        drift_watch_since=None,
+        sector_name="人形机器人",
+        primary_board_code="880703",
+    )
+    facts = (
+        BoardAlertFact(
+            code="880703",
+            name="人形机器人",
+            fading=True,
+            crowded_divergence=True,
+            reasons=("capital_phase_fading",),
+        ),
+    )
+    decision = review_holdings(
+        [_position("002009", quantity=1000, avg_cost=10.0, last_price=10.2)],
+        {"002009": _alert("reduce", reasons=("旧OR",), board_facts=facts)},
+        -0.07,
+        theses={"002009": thesis},
+        name_resolver=_name_resolver,
+    )[0]
+
+    assert decision.action == "HOLD"
+    assert decision.reason_code == "watch_alert"
+    assert decision.alert_level == "alert"
+    assert decision.freeze_add is True
+    assert decision.primary_board_code == "880703"
+    assert decision.primary_board_name == "人形机器人"
+    assert decision.primary_board_status == "warning"
+    assert "L2主驱动板告警" in decision.reason
+    assert decision.reduce_quantity == 0
+    assert decision.l2_text and "880703" in decision.l2_text
+
+
+def test_structured_known_primary_l3_resonance_only_alerts(monkeypatch) -> None:
+    monkeypatch.delenv("GOT_HOLDING_PRIMARY_BOARD_READ", raising=False)
+    thesis = SimpleNamespace(
+        entry_date=None,
+        drift_watch_since=None,
+        sector_name="人形机器人",
+        primary_board_code="880703",
+        secondary_driver_codes=["880447", "880534"],
+    )
+    facts = (
+        BoardAlertFact(code="880703", name="人形机器人", capital_phase="confirming"),
+        BoardAlertFact(code="880447", name="工程机械", fading=True),
+        BoardAlertFact(code="880534", name="锂电池概念", crowded_divergence=True),
+    )
+    decision = review_holdings(
+        [_position("002009", quantity=1000, avg_cost=10.0, last_price=10.2)],
+        {"002009": _alert("alert", board_facts=facts)},
+        -0.07,
+        theses={"002009": thesis},
+        name_resolver=_name_resolver,
+    )[0]
+
+    assert decision.alert_level == "alert"
+    assert decision.action == "HOLD"
+    assert decision.reason_code == "watch_alert"
+    assert decision.reduce_quantity == 0
+    assert "共振退潮" in decision.reason
+    assert decision.l3_text and "880447" in decision.l3_text
+
+
+def test_legacy_alert_without_board_facts_keeps_reduce(monkeypatch) -> None:
+    monkeypatch.delenv("GOT_HOLDING_PRIMARY_BOARD_READ", raising=False)
+    decision = review_holdings(
+        [_position("600001", quantity=1000, avg_cost=10.0, last_price=10.2)],
+        {"600001": _alert("reduce", reasons=("旧15板OR",))},
+        -0.07,
+        name_resolver=_name_resolver,
+    )[0]
+
+    assert decision.alert_level == "reduce"
+    assert decision.action == "REDUCE"
+    assert decision.reason_code == "watch_reduce"
+    assert decision.reduce_quantity == 500
+
+
+def test_002009_known_primary_never_attributes_other_board_facts(monkeypatch) -> None:
+    monkeypatch.setenv("GOT_HOLDINGS_LLM_REVIEW_SHADOW", "1")
+    monkeypatch.delenv("GOT_HOLDING_PRIMARY_BOARD_READ", raising=False)
+    thesis = SimpleNamespace(
+        entry_date=None,
+        drift_watch_since=None,
+        sector_name="人形机器人",
+        primary_board_code="880703",
+    )
+    facts = (
+        BoardAlertFact(code="880703", name="人形机器人", capital_phase="confirming"),
+        BoardAlertFact(
+            code="880447", name="工程机械", fading=True, crowded_divergence=True
+        ),
+        BoardAlertFact(
+            code="880534", name="锂电池概念", fading=True, crowded_divergence=True
+        ),
+    )
+    decision = review_holdings(
+        [_position("002009", quantity=1000, avg_cost=10.0, last_price=10.2)],
+        {
+            "002009": _alert(
+                "alert",
+                reasons=("板级告警",),
+                sector_name="",
+                board_facts=facts,
+            )
+        },
+        -0.07,
+        theses={"002009": thesis},
+        name_resolver=_name_resolver,
+    )[0]
+
+    assert decision.sector_name == "人形机器人"
+    assert decision.primary_board_code == "880703"
+    assert decision.primary_board_name == "人形机器人"
+    assert "880447" not in decision.reason
+    assert "880534" not in decision.reason
+    assert "工程机械" not in decision.reason
+    assert "锂电池" not in decision.reason
+
+    prompts: list[str] = []
+    shadow = review_holdings_llm_shadow(
+        [decision],
+        "bull",
+        llm_call=lambda prompt: prompts.append(prompt)
+        or '{"action":"HOLD","reason":"维持"}',
+    )
+    item = shadow["items"][0]
+    assert item["primary_board_code"] == "880703"
+    assert item["primary_board_name"] == "人形机器人"
+    assert item["primary_board_status"] == "located"
+    assert item["l2_text"] == ""
+    assert item["l3_text"] == ""
+    assert "880447" not in prompts[0]
+    assert "880534" not in prompts[0]
+
+
+def test_llm_shadow_items_include_board_columns(monkeypatch) -> None:
+    monkeypatch.setenv("GOT_HOLDINGS_LLM_REVIEW_SHADOW", "1")
+    decision = _decision(
+        "600001",
+        action="HOLD",
+        alert_level="alert",
+        reason_code="watch_alert",
+        primary_board_code="880001",
+        primary_board_name="半导体",
+        primary_board_status="warning",
+        l2_text="L2主驱动板告警（880001: fading）",
+        l3_text="L3辅板提示：单一辅板走弱（880002）",
+    )
+    result = review_holdings_llm_shadow(
+        [decision],
+        "bull",
+        llm_call=lambda prompt: '{"action":"HOLD","reason":"维持"}',
+    )
+    item = result["items"][0]
+    assert item["primary_board_code"] == "880001"
+    assert item["primary_board_name"] == "半导体"
+    assert item["primary_board_status"] == "warning"
+    assert item["l2_text"] == "L2主驱动板告警（880001: fading）"
+    assert item["l3_text"] == "L3辅板提示：单一辅板走弱（880002）"
 
 
 # ── 主/辅板落库与 LLM 影子三列证据 ───────────────────────────────────────

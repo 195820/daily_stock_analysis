@@ -40,6 +40,7 @@ RUNTIME_FILES = {"main.py"}
 RUNTIME_SCRIPTS = {
     "scripts/collect_intraday_1330_snapshot.py",
     "scripts/archive_pit_tdx_snapshot.py",
+    "scripts/update_board_ohlcv_cache.py",
 }
 
 

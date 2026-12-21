@@ -31,6 +31,16 @@ SHADOW_ENV_KEY = "GOT_HOLDINGS_LLM_REVIEW_SHADOW"
 PRIMARY_BOARD_READ_ENV_KEY = "GOT_HOLDING_PRIMARY_BOARD_READ"
 _VALID_SHADOW_ACTIONS = {"HOLD", "REDUCE", "EXIT"}
 _PRIMARY_DECAY_FLAGS = frozenset({"fading", "crowded", "sector_negative"})
+# L2/L3 板级衰减判定：在既有三旗标基础上纳入 Node 6 结构化 board_facts 的硬衰减事实
+_BOARD_DECAY_FLAGS = _PRIMARY_DECAY_FLAGS | frozenset(
+    {
+        "distribution",
+        "sector_veto_shell",
+        "capital_distributing",
+        "capital_alert",
+        "capital_alert_high",
+    }
+)
 _DISTRIBUTION_RISK_LIMIT = 0.30
 _VALID_THESIS_STATES = {"intact", "drift_watch", "thesis_broken", "closed"}
 
@@ -64,6 +74,8 @@ class HoldingDecision:
     primary_board_name: str = ""
     primary_board_status: str = "unknown_primary"
     secondary_board_codes: tuple[str, ...] = ()
+    l2_text: str = ""
+    l3_text: str = ""
 
 
 # ── 通用小工具（刻意保持无框架，便于纯函数测试）──
@@ -343,8 +355,68 @@ def _card_flags(card: Optional[Mapping[str, Any]]) -> set[str]:
     risk = _to_optional_float(card.get("distribution_risk"))
     if risk is not None and risk >= _DISTRIBUTION_RISK_LIMIT:
         flags.add("distribution")
+    if _truthy(card.get("sector_veto_shell")):
+        flags.add("sector_veto_shell")
+    if _truthy(card.get("capital_distributing")):
+        flags.add("capital_distributing")
+    if _truthy(card.get("capital_alert")):
+        flags.add("capital_alert")
+    if _truthy(card.get("capital_alert_high")):
+        flags.add("capital_alert_high")
     if _truthy(card.get("soft_downgrade")):
         flags.add("soft")
+    return flags
+
+
+def _iter_board_facts(board_facts: Any) -> list[Any]:
+    """结构化按板告警事实归一为列表；非法输入返回 []。"""
+    if board_facts is None or isinstance(
+        board_facts, (str, bytes, bytearray, Mapping)
+    ):
+        return []
+    if not isinstance(board_facts, Iterable):
+        return []
+    try:
+        return list(board_facts)
+    except Exception:
+        return []
+
+
+def _fact_board_code(fact: Any) -> str:
+    return _norm_board_code(
+        _attr(fact, "code", None) or _attr(fact, "board_code", None)
+    )
+
+
+def _fact_board_name(fact: Any) -> str:
+    return str(
+        _attr(fact, "name", None) or _attr(fact, "board_name", None) or ""
+    ).strip()
+
+
+def _fact_phase(fact: Any) -> str:
+    return str(_attr(fact, "capital_phase", "") or "").strip().lower()
+
+
+def _fact_flags(fact: Any) -> set[str]:
+    """Node 6 BoardAlertFact → 与卡片同口径的衰减旗标集合。"""
+    flags: set[str] = set()
+    if _truthy(_attr(fact, "fading", False)) or _fact_phase(fact) == "fading":
+        flags.add("fading")
+    if _truthy(_attr(fact, "crowded_divergence", False)):
+        flags.add("crowded")
+    if _truthy(_attr(fact, "sector_negative", False)):
+        flags.add("sector_negative")
+    if _truthy(_attr(fact, "distribution_risk", False)):
+        flags.add("distribution")
+    if _truthy(_attr(fact, "sector_veto_shell", False)):
+        flags.add("sector_veto_shell")
+    if _truthy(_attr(fact, "capital_distributing", False)):
+        flags.add("capital_distributing")
+    if _truthy(_attr(fact, "capital_alert", False)):
+        flags.add("capital_alert")
+    if _truthy(_attr(fact, "capital_alert_high", False)):
+        flags.add("capital_alert_high")
     return flags
 
 
@@ -354,8 +426,14 @@ def _evaluate_holding_boards(
     holding_board_cards: Any,
     *,
     enabled: bool,
+    board_facts: Any = (),
 ) -> dict[str, Any]:
-    """L2 主驱动板 / L3 辅板确定性评估；未知主驱动板绝不从告警板块推断。"""
+    """L2 主驱动板 / L3 辅板确定性评估；未知主驱动板绝不从告警板块推断。
+
+    结构化 ``board_facts`` 按板合并进同 symbol 的持有板块卡片证据；未知主驱动板时，
+    仅在关联板中同时具备 ``fading`` 或 ``crowded_divergence`` 的 distinct 板数 >= 2
+    才允许触发 reduce（单板只告警）。
+    """
     primary_code: Optional[str] = None
     secondary_codes: list[str] = []
     if enabled and thesis is not None:
@@ -366,19 +444,58 @@ def _evaluate_holding_boards(
                 secondary_codes.append(code)
 
     cards = _cards_for_symbol(holding_board_cards, symbol)
-    primary_card = cards.get(primary_code) if primary_code else None
-    primary_name = (
-        str(primary_card.get("board_name", "") or "").strip()
-        if isinstance(primary_card, Mapping)
-        else ""
-    )
+    fact_map: dict[str, dict[str, Any]] = {}
+    for fact in _iter_board_facts(board_facts):
+        code = _fact_board_code(fact)
+        if not code:
+            continue
+        entry = fact_map.setdefault(
+            code, {"flags": set(), "name": "", "phase": ""}
+        )
+        entry["flags"] |= _fact_flags(fact)
+        if not entry["name"]:
+            entry["name"] = _fact_board_name(fact)
+        if not entry["phase"]:
+            entry["phase"] = _fact_phase(fact)
 
+    def _has_evidence(code: str) -> bool:
+        return code in cards or code in fact_map
+
+    def _effective_flags(code: str) -> set[str]:
+        flags: set[str] = set()
+        card = cards.get(code)
+        if isinstance(card, Mapping):
+            flags |= _card_flags(card)
+        fact_entry = fact_map.get(code)
+        if fact_entry:
+            flags |= fact_entry["flags"]
+        return flags
+
+    def _effective_phase(code: str) -> str:
+        card = cards.get(code)
+        phase = _card_phase(card) if isinstance(card, Mapping) else ""
+        if not phase:
+            phase = str((fact_map.get(code) or {}).get("phase", "") or "")
+        return phase
+
+    def _effective_name(code: str) -> str:
+        card = cards.get(code)
+        name = (
+            str(card.get("board_name", "") or "").strip()
+            if isinstance(card, Mapping)
+            else ""
+        )
+        if not name:
+            name = str((fact_map.get(code) or {}).get("name", "") or "")
+        return name
+
+    primary_name = _effective_name(primary_code) if primary_code else ""
     l2_escalate = False
     l2_text = ""
     if primary_code is None:
         primary_status = "unknown_primary"
-    elif isinstance(primary_card, Mapping):
-        hits = sorted(_card_flags(primary_card) & _PRIMARY_DECAY_FLAGS)
+    elif _has_evidence(primary_code):
+        hits = sorted(_effective_flags(primary_code) & _BOARD_DECAY_FLAGS)
         if hits:
             l2_escalate = True
             primary_status = "warning"
@@ -391,14 +508,16 @@ def _evaluate_holding_boards(
     decaying_secondaries: list[str] = []
     strong_secondaries: list[str] = []
     for code in secondary_codes:
-        card = cards.get(code)
-        if isinstance(card, Mapping):
-            if _card_flags(card) & _PRIMARY_DECAY_FLAGS:
-                decaying_secondaries.append(code)
-            if _card_phase(card) in {"confirming", "probing"}:
-                strong_secondaries.append(code)
+        if not _has_evidence(code):
+            continue
+        if _effective_flags(code) & _BOARD_DECAY_FLAGS:
+            decaying_secondaries.append(code)
+        if _effective_phase(code) in {"confirming", "probing"}:
+            strong_secondaries.append(code)
 
-    primary_fading = _card_phase(primary_card) == "fading" if primary_card else False
+    primary_fading = (
+        "fading" in _effective_flags(primary_code) if primary_code else False
+    )
     drift_flag = (
         _drift_flag(_attr(thesis, "primary_board_drift", None))
         if thesis is not None
@@ -424,6 +543,33 @@ def _evaluate_holding_boards(
             else "论点主驱动板漂移标记"
         )
         l3_parts.append(f"L3辅板提示：主驱动板切换风险（{detail}）")
+
+    # 未知主驱动板共振兜底：board_facts ∪ PIT/持仓板块卡片中同时含
+    # fading 或 crowded_divergence 的 distinct 板数；单板只 alert，>=2 才 reduce。
+    unknown_resonance_boards: tuple[str, ...] = ()
+    reduce_escalate = False
+    # 仅在结构化新告警（存在有效 board_facts）时启用 unknown_primary 共振兜底；
+    # 旧版无 board_facts 告警完全保留既有行为（不因 PIT 卡片单板漂移升级）。
+    if enabled and primary_code is None and fact_map:
+        candidates = sorted(set(cards) | set(fact_map))
+        boards = tuple(
+            code
+            for code in candidates
+            if {"fading", "crowded"} & _effective_flags(code)
+        )
+        unknown_resonance_boards = boards
+        if len(boards) >= 2:
+            reduce_escalate = True
+            l3_escalate = True
+            l3_parts.append(
+                f"L3辅板提示：未知主驱动板关联板共振退潮（{'、'.join(boards)}），触发减仓"
+            )
+        elif len(boards) == 1:
+            l3_escalate = True
+            l3_parts.append(
+                f"L3辅板提示：未知主驱动板单一关联板退潮（{boards[0]}），仅告警不减仓"
+            )
+
     l3_text = "；".join(l3_parts)
 
     escalation_text = "；".join(
@@ -438,6 +584,8 @@ def _evaluate_holding_boards(
         "l3_escalate": l3_escalate,
         "l2_text": l2_text,
         "l3_text": l3_text,
+        "unknown_resonance_boards": unknown_resonance_boards,
+        "reduce_escalate": reduce_escalate,
         "escalation_text": escalation_text,
     }
 
@@ -555,6 +703,8 @@ def _half_reduce_decision(
     primary_board_status: str = "unknown_primary",
     secondary_board_codes: tuple[str, ...] = (),
     board_note: str = "",
+    l2_text: str = "",
+    l3_text: str = "",
 ) -> HoldingDecision:
     """半仓减仓/不足 1 手清仓的统一构造（100 股整手向下取整）。"""
     reduce_qty = int(quantity * 0.5 / 100) * 100
@@ -579,6 +729,8 @@ def _half_reduce_decision(
             primary_board_name=primary_board_name,
             primary_board_status=primary_board_status,
             secondary_board_codes=secondary_board_codes,
+            l2_text=l2_text,
+            l3_text=l3_text,
         )
     reason_text = _append_note(base_reason, board_note)
     return HoldingDecision(
@@ -603,7 +755,35 @@ def _half_reduce_decision(
         primary_board_name=primary_board_name,
         primary_board_status=primary_board_status,
         secondary_board_codes=secondary_board_codes,
+        l2_text=l2_text,
+        l3_text=l3_text,
     )
+
+
+_HARD_ALERT_FACT_KEYS = (
+    "stock_veto_alert",
+    "news_alert",
+    "capital_alert",
+    "sector_dist_alert",
+)
+
+
+def _alert_board_facts(alert: Any) -> tuple[Any, ...]:
+    """读取 watch_alert.board_facts；缺失/非法视为旧版告警。"""
+    raw = _attr(alert, "board_facts", None)
+    if raw is None or isinstance(raw, (str, bytes, bytearray, Mapping)):
+        return ()
+    if not isinstance(raw, Iterable):
+        return ()
+    try:
+        return tuple(raw)
+    except Exception:
+        return ()
+
+
+def _hard_alert_fact(alert: Any) -> bool:
+    """顶层个股/消息/资金/板块硬事实（结构化告警只到 alert，不直接 reduce）。"""
+    return any(_truthy(_attr(alert, key, False)) for key in _HARD_ALERT_FACT_KEYS)
 
 
 def review_holdings(
@@ -667,6 +847,8 @@ def review_holdings(
         alert_level = str(_attr(alert, "level", "hold") or "hold").strip().lower()
         if alert_level not in {"alert", "reduce"}:
             alert_level = "hold"
+        alert_facts = _alert_board_facts(alert)
+        structured_alert = bool(alert_facts)
 
         thesis = thesis_map.get(symbol) if hasattr(thesis_map, "get") else None
         alert_sector = str(_attr(alert, "sector_name", "") or "").strip()
@@ -682,12 +864,15 @@ def review_holdings(
             thesis,
             holding_board_cards,
             enabled=primary_read_enabled,
+            board_facts=alert_facts,
         )
         board_kwargs = {
             "primary_board_code": evidence["primary_board_code"],
             "primary_board_name": evidence["primary_board_name"],
             "primary_board_status": evidence["primary_board_status"],
             "secondary_board_codes": evidence["secondary_board_codes"],
+            "l2_text": evidence["l2_text"],
+            "l3_text": evidence["l3_text"],
         }
         board_note_parts = []
         if evidence["l2_escalate"]:
@@ -698,8 +883,20 @@ def review_holdings(
         board_escalated = bool(
             evidence["l2_escalate"] or evidence["l3_escalate"]
         )
-        if alert_level == "hold" and board_escalated:
-            # 仅 hold -> alert 升级；已有 alert/reduce 与硬止损/时间止损绝不降级或覆盖
+        if structured_alert:
+            # 结构化新告警：基础 level 不继承旧 reduce；硬事实/板级事实可触发 alert；
+            # 仅 unknown_primary 关联板共振 >=2 触发 reduce；known primary 只到 alert。
+            base_level = "alert" if alert_level == "alert" else "hold"
+            if _hard_alert_fact(alert):
+                base_level = "alert"
+            if evidence["reduce_escalate"]:
+                alert_level = "reduce"
+            elif base_level == "alert" or board_escalated:
+                alert_level = "alert"
+            else:
+                alert_level = "hold"
+        elif alert_level == "hold" and board_escalated:
+            # 旧版告警兼容：仅 hold -> alert 升级；已有 alert/reduce 绝不降级或覆盖
             alert_level = "alert"
 
         # 1) 体制硬止损优先，压过一切告警
@@ -1402,6 +1599,8 @@ def _build_shadow_prompt(
         f"{heat_line}\n"
         f"{capital_line}\n"
         f"{secondary_line}\n"
+        f"L2: {str(_attr(decision, 'l2_text', '') or '').strip() or '无'}\n"
+        f"L3: {str(_attr(decision, 'l3_text', '') or '').strip() or '无'}\n"
         "请结合成本安全垫、告警证据与三列驱动板证据，判断应 HOLD / REDUCE / EXIT。\n"
         '输出格式: {"action":"HOLD|REDUCE|EXIT","reason":"不超过60字"}'
     )
@@ -1466,6 +1665,18 @@ def review_holdings_llm_shadow(
             "name": str(_attr(decision, "name", "") or ""),
             "alert_level": str(_attr(decision, "alert_level", "") or ""),
             "deterministic_action": str(_attr(decision, "action", "") or ""),
+            "primary_board_code": _norm_board_code(
+                _attr(decision, "primary_board_code", None)
+            ),
+            "primary_board_name": str(
+                _attr(decision, "primary_board_name", "") or ""
+            ).strip(),
+            "primary_board_status": str(
+                _attr(decision, "primary_board_status", "unknown_primary")
+                or "unknown_primary"
+            ).strip(),
+            "l2_text": str(_attr(decision, "l2_text", "") or "").strip(),
+            "l3_text": str(_attr(decision, "l3_text", "") or "").strip(),
             "shadow_action": None,
             "shadow_reason": "",
             "error": None,

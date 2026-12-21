@@ -44,6 +44,7 @@ AS_OF = date(2026, 12, 16)  # 周三，前后均为常规交易日
 def isolated_env(tmp_path, monkeypatch):
     monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "node7_wiring.db"))
     monkeypatch.setenv("GOT_HOLDINGS_LLM_REVIEW_SHADOW", "0")
+    monkeypatch.setenv("GOT_HOLDINGS_ONBOARDING_AGENT", "0")
     Config.reset_instance()
     DatabaseManager.reset_instance()
     db = DatabaseManager.get_instance()

@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional
 
 from src.got.node7.adapter import Phase2InputAdapter
 from src.got.node7.allocator import allocate
+from src.got.node7.holdings_onboarding import onboard_holdings
 from src.got.node7.holdings_review import (
     apply_thesis_states,
     close_orphan_theses,
@@ -493,6 +494,32 @@ class PortfolioDecisionNode:
                 _orphan_warnings.append(f"⚠️ 孤儿持仓论点清理异常：{_orphan_exc}")
                 logger.warning("[Phase 2] 孤儿持仓论点清理异常（已忽略）: %s", _orphan_exc)
 
+        # 持仓入库建档 Agent：为无 open thesis 或主驱动板缺失/失配的持仓补档。
+        # 必须在 load_open_theses / Phase2InputAdapter.from_contexts 之前，新建档的
+        # 主/辅驱动板才能立即进入 adapter 的 holding_board_cards 与 review_holdings；
+        # 建档失败仅 warning，绝不阻断 Phase 2。
+        try:
+            _onboarding_result = onboard_holdings(
+                portfolio,
+                as_of=_as_of,
+                unified_context=unified_context,
+                sector_context=sector_context,
+                capital_context=capital_context,
+                news_context=news_context,
+            )
+            _onboarding_errors = list(
+                (_onboarding_result or {}).get("errors") or []
+            )
+            if _onboarding_errors:
+                logger.warning(
+                    "[Phase 2] 持仓入库建档部分失败（已忽略）: %s",
+                    _onboarding_errors,
+                )
+        except Exception as _onboard_exc:  # noqa: BLE001 — 建档失败绝不阻断
+            logger.warning(
+                "[Phase 2] 持仓入库建档失败（已忽略）: %s", _onboard_exc
+            )
+
         # Step 1: 隔离输入（含持仓驱动板证据）+ 风险约束
         # thesis 先于 adapter 加载：主/辅驱动板证据需要 thesis 锚点
         theses = load_open_theses(
@@ -653,6 +680,28 @@ class PortfolioDecisionNode:
             )
             logger.warning("[Phase 2] thesis 四态写入失败：%s", thesis_errors)
 
+        holdings_board_columns = [
+            {
+                "symbol": str(getattr(item, "symbol", "") or ""),
+                "name": str(getattr(item, "name", "") or ""),
+                "alert_level": str(getattr(item, "alert_level", "") or ""),
+                "action": str(getattr(item, "action", "") or ""),
+                "reason_code": str(getattr(item, "reason_code", "") or ""),
+                "primary_board_code": str(
+                    getattr(item, "primary_board_code", "") or ""
+                ),
+                "primary_board_name": str(
+                    getattr(item, "primary_board_name", "") or ""
+                ),
+                "primary_board_status": str(
+                    getattr(item, "primary_board_status", "") or "unknown_primary"
+                ),
+                "l2_text": str(getattr(item, "l2_text", "") or ""),
+                "l3_text": str(getattr(item, "l3_text", "") or ""),
+            }
+            for item in decisions
+        ]
+
         decision = PortfolioDecision(
             status="partial" if thesis_errors else "normal",
             risk_assessment=risk.assessment,
@@ -674,6 +723,7 @@ class PortfolioDecisionNode:
             },
             data_quality=DataQuality(),
             holdings_llm_review_shadow=shadow,
+            holdings_board_columns=holdings_board_columns,
             frozen_buy_watchlist=frozen_watchlist,
         )
 

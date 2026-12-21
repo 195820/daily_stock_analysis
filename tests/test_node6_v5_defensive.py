@@ -1101,7 +1101,147 @@ def test_missing_supply_still_emits_watch_alerts():
     assert result.meta["status"] == "missing_supply"
     assert result.intels == []
     assert result.watch_alerts and result.watch_alerts[0]["reasons"] == ["supply_missing"]
+    alert = result.watch_alerts[0]
+    assert alert["sector_name"] is None
+    assert [fact["board_code"] for fact in alert["board_facts"]] == ["B1"]
+    assert alert["board_facts"][0]["reasons"] == []
     assert result.position_limit == pytest.approx(0.5)
+
+
+def test_watch_alert_board_facts_structured_and_no_first_board_sector_name():
+    sectors = [
+        _sector("B1", "甲", distribution_risk=0.45),
+        _sector("B2", "乙", tier="veto_shell"),
+    ]
+    supply = _supply([_stock("S1", "持仓甲", ["B1", "B2"])], sectors)
+    capital = _capital(
+        {
+            "B1": _state(
+                "B1", "fading",
+                layer3_netflow={"divergence_tag": "distributing", "zscore_20d": -1.0},
+            ),
+            "B2": _state("B2", "silent"),
+        },
+        alerts=[{
+            "symbol": "S1",
+            "board_code": "B1",
+            "board_name": "甲",
+            "trigger": "leverage",
+            "severity": "low",
+        }],
+    )
+    result = v5.build_v5_defensive(
+        supply=supply,
+        features=[_feature("B1", "甲"), _feature("B2", "乙")],
+        holdings=[{
+            "symbol": "S1",
+            "name": "持仓甲",
+            "board_codes": ["B1", "B2"],
+        }],
+        capital=capital,
+        as_of=D0,
+        enforce_verify=False,
+    )
+
+    alert = result.watch_alerts[0]
+    assert alert["sector_name"] is None
+    assert alert["level"] == "alert"
+    assert alert["sector_dist_alert"] is True
+    assert alert["capital_alert"] is True
+    assert alert["news_alert"] is False
+
+    expected_keys = {
+        "board_code", "board_name", "capital_phase", "fading",
+        "crowded_divergence", "distribution_risk", "sector_negative",
+        "sector_veto_shell", "capital_distributing", "capital_alert",
+        "capital_alert_high", "reasons",
+    }
+    facts = {fact["board_code"]: fact for fact in alert["board_facts"]}
+    assert set(facts) == {"B1", "B2"}
+    for fact in facts.values():
+        assert set(fact) == expected_keys
+        for key in (
+            "fading", "crowded_divergence", "sector_negative",
+            "sector_veto_shell", "capital_distributing", "capital_alert",
+            "capital_alert_high",
+        ):
+            assert isinstance(fact[key], bool)
+
+    b1 = facts["B1"]
+    assert b1["board_name"] == "甲"
+    assert b1["capital_phase"] == "fading"
+    assert b1["fading"] is True
+    assert b1["crowded_divergence"] is False
+    assert b1["distribution_risk"] == pytest.approx(0.45)
+    assert b1["sector_negative"] is False
+    assert b1["sector_veto_shell"] is False
+    assert b1["capital_distributing"] is True
+    assert b1["capital_alert"] is True
+    assert b1["capital_alert_high"] is False
+    assert "capital_alert:leverage:low" in b1["reasons"]
+    assert "capital_phase_fading" in b1["reasons"]
+    assert "capital_distributing" in b1["reasons"]
+    assert "distribution_risk" in b1["reasons"]
+
+    b2 = facts["B2"]
+    assert b2["board_name"] == "乙"
+    assert b2["sector_veto_shell"] is True
+    assert b2["fading"] is False
+    assert b2["capital_alert"] is False
+    assert b2["capital_alert_high"] is False
+    assert "sector_veto_shell" in b2["reasons"]
+    assert "sector_veto_shell" in alert["reasons"]
+
+
+def test_watch_alert_board_facts_missing_board_and_no_board_reduce():
+    sectors = [_sector("B1", "甲", distribution_risk=0.45)]
+    supply = _supply([_stock("S1", "持仓甲", ["B1", "B_MISSING"])], sectors)
+    capital = _capital({
+        "B1": _state(
+            "B1", "fading",
+            layer3_netflow={"divergence_tag": "distributing", "zscore_20d": -1.0},
+        ),
+    })
+    result = v5.build_v5_defensive(
+        supply=supply,
+        features=[_feature("B1", "甲")],
+        holdings=[{
+            "symbol": "S1",
+            "name": "持仓甲",
+            "board_codes": ["B1", "B_MISSING"],
+        }],
+        capital=capital,
+        as_of=D0,
+        enforce_verify=False,
+    )
+
+    alert = result.watch_alerts[0]
+    assert alert["level"] == "hold"
+    assert alert["sector_name"] is None
+    assert alert["sector_dist_alert"] is True
+    assert alert["capital_alert"] is False
+    facts = {fact["board_code"]: fact for fact in alert["board_facts"]}
+    assert set(facts) == {"B1", "B_MISSING"}
+
+    b1 = facts["B1"]
+    assert b1["fading"] is True
+    assert b1["capital_distributing"] is True
+    assert b1["distribution_risk"] == pytest.approx(0.45)
+    assert "capital_phase_fading" in b1["reasons"]
+    assert "capital_distributing" in b1["reasons"]
+    assert "distribution_risk" in b1["reasons"]
+
+    missing = facts["B_MISSING"]
+    assert missing["board_name"] == ""
+    assert missing["capital_phase"] == ""
+    assert missing["distribution_risk"] is None
+    assert missing["reasons"] == []
+    for key in (
+        "fading", "crowded_divergence", "sector_negative",
+        "sector_veto_shell", "capital_distributing", "capital_alert",
+        "capital_alert_high",
+    ):
+        assert missing[key] is False
 
 
 # ---------------------------------------------------------------------------
@@ -1810,6 +1950,7 @@ def _one_board_result(
     sector=None,
     previous_memory=None,
     tier: str = "active_core",
+    as_of: date = D0,
 ):
     supply = _supply([], [sector or _sector("B1", "甲", tier=tier)])
     return v5.build_v5_defensive(
@@ -1818,7 +1959,7 @@ def _one_board_result(
         capital=_capital({"B1": state}),
         news=news or _news(),
         sector_tiers={"B1": tier},
-        as_of=D0,
+        as_of=as_of,
         enforce_verify=False,
         previous_memory=previous_memory,
     )
@@ -1985,6 +2126,108 @@ def test_wake_episode_expires_after_three_no_followup_days_and_suppresses():
         "active": True,
         "start_date": "2026-12-01",
         "no_followup_days": 0,
+    }
+
+
+def test_wake_episode_fresh_high_impact_board_event_resets_and_dedupes_next_day():
+    news = _news(board_events={
+        "B1": [{
+            "event_id": "evt:2026-12-18:robot",
+            "title": "机器人标准发布",
+            "direction": "positive",
+            "confidence": 0.86,
+        }],
+    })
+    result = _one_board_result(
+        state=_state("B1", "silent"),
+        news=news,
+        previous_memory=_prev_memory(
+            "B1", active=True, start_date="2026-12-01", no_followup_days=2,
+        ),
+    )
+    assert "B1" in {i.sector_code for i in result.intels}
+    assert result.meta["excluded"].get("B1") != "wake_episode_expired"
+    entry = result.board_memory["boards"]["B1"]
+    assert entry["wake_episode"] == {
+        "active": True,
+        "start_date": D0.isoformat(),
+        "no_followup_days": 1,
+    }
+    seen = entry["seen_event_hashes"]
+    assert len(seen) == 1
+
+    # 次日同内容事件（仅 event_id/日期变化）仍在 prev seen → 不重复重置
+    next_news = _news(board_events={
+        "B1": [{
+            "event_id": "evt:2026-12-19:robot",
+            "title": "机器人 标准发布！",
+            "direction": "positive",
+            "confidence": 0.86,
+        }],
+    })
+    next_result = _one_board_result(
+        state=_state("B1", "silent"),
+        news=next_news,
+        previous_memory=result.board_memory,
+        as_of=date(2026, 12, 5),
+    )
+    next_entry = next_result.board_memory["boards"]["B1"]
+    assert next_entry["seen_event_hashes"] == seen
+    assert next_entry["wake_episode"] == {
+        "active": True,
+        "start_date": D0.isoformat(),
+        "no_followup_days": 2,
+    }
+
+
+def test_wake_episode_low_confidence_board_event_does_not_reset_and_expires():
+    news = _news(board_events={
+        "B1": [{
+            "title": "机器人标准发布",
+            "direction": "positive",
+            "confidence": 0.78,
+        }],
+    })
+    result = _one_board_result(
+        state=_state("B1", "silent"),
+        news=news,
+        previous_memory=_prev_memory(
+            "B1", active=True, start_date="2026-12-01", no_followup_days=2,
+        ),
+    )
+    assert "B1" not in {i.sector_code for i in result.intels}
+    assert result.meta["excluded"]["B1"] == "wake_episode_expired"
+    entry = result.board_memory["boards"]["B1"]
+    assert entry["wake_episode"] == {
+        "active": False,
+        "start_date": None,
+        "no_followup_days": 3,
+    }
+    assert len(entry["seen_event_hashes"]) == 1
+
+
+def test_wake_episode_high_confidence_low_impact_board_event_does_not_reset():
+    news = _news(board_events={
+        "B1": [{
+            "title": "小利好落地",
+            "direction": "positive",
+            "confidence": 0.88,
+            "impact": 2,
+        }],
+    })
+    result = _one_board_result(
+        state=_state("B1", "silent"),
+        news=news,
+        previous_memory=_prev_memory(
+            "B1", active=True, start_date="2026-12-01", no_followup_days=2,
+        ),
+    )
+    assert "B1" not in {i.sector_code for i in result.intels}
+    assert result.meta["excluded"]["B1"] == "wake_episode_expired"
+    assert result.board_memory["boards"]["B1"]["wake_episode"] == {
+        "active": False,
+        "start_date": None,
+        "no_followup_days": 3,
     }
 
 

@@ -1,0 +1,15 @@
+[Unit]
+Description=DSA daily board OHLCV cache incremental update
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=dsa
+Group=dsa
+WorkingDirectory=/opt/dsa/code
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/dsa/venv/bin/python scripts/update_board_ohlcv_cache.py
+SyslogIdentifier=dsa-board-ohlcv
+TimeoutStartSec=900
+MemoryMax=700M

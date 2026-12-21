@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.got.node7.adapter import Phase2InputAdapter
+from src.got.node7.adapter import BoardAlertFact, Phase2InputAdapter
 
 
 @pytest.fixture(autouse=True)
@@ -213,6 +213,76 @@ def test_watch_alerts_malformed_is_empty():
     for meta in (None, {"watch_alerts": {"code": "000001", "level": "reduce"}}):
         unified = SimpleNamespace(node6_v5_meta=meta)
         assert Phase2InputAdapter.from_contexts(unified, None).watch_alerts == {}
+
+
+def test_watch_alerts_parse_board_facts_tolerantly():
+    unified = SimpleNamespace(
+        node6_v5_meta={
+            "watch_alerts": [
+                {
+                    "code": "002009",
+                    "level": "alert",
+                    "name": "天奇股份",
+                    "sector_name": "人形机器人",
+                    "reasons": ["板级衰减"],
+                    "board_facts": [
+                        {
+                            "board_code": "880703",
+                            "board_name": "人形机器人",
+                            "capital_phase": "FADING",
+                            "fading": "true",
+                            "crowded_divergence": 0,
+                            "distribution_risk": 0.4,
+                            "sector_negative": "false",
+                            "sector_veto_shell": True,
+                            "capital_distributing": "1",
+                            "capital_alert": True,
+                            "capital_alert_high": 0,
+                            "reasons": ["capital_phase_fading", "", None],
+                        },
+                        {"board_code": "", "board_name": "坏行"},
+                        "not-a-fact",
+                        {
+                            "code": "880447",
+                            "name": "工程机械",
+                            "crowded_divergence": "true",
+                        },
+                    ],
+                },
+                {
+                    "code": "600001",
+                    "level": "alert",
+                    "name": "旧版告警",
+                    "board_facts": "not-a-list",
+                },
+                {"code": "600002", "level": "alert", "name": "无 facts"},
+            ]
+        }
+    )
+
+    alerts = Phase2InputAdapter.from_contexts(unified, None).watch_alerts
+
+    facts = alerts["002009"].board_facts
+    assert len(facts) == 2
+    assert isinstance(facts[0], BoardAlertFact)
+    assert facts[0].code == "880703"
+    assert facts[0].name == "人形机器人"
+    assert facts[0].capital_phase == "fading"
+    assert facts[0].fading is True
+    assert facts[0].crowded_divergence is False
+    assert facts[0].distribution_risk is True
+    assert facts[0].sector_negative is False
+    assert facts[0].sector_veto_shell is True
+    assert facts[0].capital_distributing is True
+    assert facts[0].capital_alert is True
+    assert facts[0].capital_alert_high is False
+    assert facts[0].reasons == ("capital_phase_fading",)
+    assert facts[1].code == "880447"
+    assert facts[1].name == "工程机械"
+    assert facts[1].crowded_divergence is True
+
+    assert alerts["600001"].board_facts == ()
+    assert alerts["600002"].board_facts == ()
 
 
 # ---------------------------------------------------------------------------

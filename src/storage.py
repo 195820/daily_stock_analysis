@@ -1413,6 +1413,12 @@ class HoldingThesisRecord(Base):
     # 主驱动板块归因（TDX 板块代码）与次级驱动板块代码（JSON 列表）
     primary_board_code = Column(String(16), nullable=True)
     secondary_driver_codes = Column(Text, nullable=True)
+    # 入库建档 Agent（施工包 3.2）：建档摘要 / 归因来源 / 人工覆写 / 最近尝试日 / 漂移
+    entry_thesis_summary = Column(Text, nullable=True)
+    attribution_source = Column(String(32), nullable=True)
+    manual_override = Column(String(16), nullable=True)
+    last_onboarding_attempt_date = Column(Date, nullable=True)
+    primary_board_drift = Column(String(32), nullable=True)
     drift_watch_since = Column(Date, nullable=True)  # Fix 3: 漂移观察起始日
     drift_family = Column(String(64), nullable=True)  # Fix 3: 观察时的家族名
     is_open = Column(Boolean, nullable=False, default=True, index=True)
@@ -2030,6 +2036,12 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             "catalyst_event_id": "VARCHAR(64)",
             "primary_board_code": "VARCHAR(16)",
             "secondary_driver_codes": "TEXT",
+            # 施工包 3.2 入库建档字段（旧库 NULL 兼容）
+            "entry_thesis_summary": "TEXT",
+            "attribution_source": "VARCHAR(32)",
+            "manual_override": "VARCHAR(16)",
+            "last_onboarding_attempt_date": "DATE",
+            "primary_board_drift": "VARCHAR(32)",
         }
         try:
             with self._SessionLocal() as session:
