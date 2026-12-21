@@ -986,6 +986,7 @@ def test_prefilter_single_mount_attribution_and_unmapped_rate(monkeypatch, tmp_p
         "Moderna宣布mRNA癌症疫苗II期临床达到主要终点",
         "美联储宣布降息25个基点",
     ]
+    assert captured["max_tokens"] == pipeline.GOT_NODE4_BUCKET_MAX_TOKENS
     assert captured["negative_max_tokens"] == pipeline.GOT_NODE4_NEGATIVE_MAX_TOKENS
     assert captured["negative_quota"] == pipeline.GOT_NODE4_NEGATIVE_QUOTA
 

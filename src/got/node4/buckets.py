@@ -107,6 +107,8 @@ MAX_BATCH_INPUT_CHARS = 16000
 MAX_BATCH_INPUT_TOKENS = 8000
 DEFAULT_MAX_TOKENS = 4096
 MAX_OUTPUT_TOKENS = 8000
+MAX_SPLIT_DEPTH = 2
+MIN_SPLIT_ITEMS = 20
 
 
 @dataclass
@@ -226,6 +228,17 @@ def _split_batches(
     return batches
 
 
+def _negative_batch_quota(negative_quota: Optional[int]) -> int:
+    """负面桶单批输出硬上限（全局配额仍跨批后置 trim）。"""
+    total = 8
+    if negative_quota is not None and not isinstance(negative_quota, bool):
+        try:
+            total = max(1, int(negative_quota))
+        except (TypeError, ValueError):
+            total = 8
+    return max(1, min(4, total))
+
+
 def _build_batch_prompt(
     pairs: list[tuple[str, dict]],
     vocab: BoardVocabulary,
@@ -234,13 +247,22 @@ def _build_batch_prompt(
 ) -> str:
     board_lines = vocab.prompt_lines() if vocab is not None else []
     whitelist = "\n".join(board_lines) if board_lines else "（词表不可用：禁止输出 board_code）"
+    batch_caps = {
+        key: (
+            _negative_batch_quota(negative_quota)
+            if key == "negative_risk"
+            else int(BUCKET_META[key].get("quota") or 0)
+        )
+        for key in BUCKET_KEYS
+    }
+    total_cap = sum(batch_caps.values())
     bucket_lines = "\n".join(
         "- {key}（{label}{quota}）：{desc}".format(
             key=key,
             label=BUCKET_META[key]["label"],
             quota=(
-                f"，参考上限 {BUCKET_META[key]['quota']} 条"
-                if BUCKET_META[key].get("quota")
+                f"，本批硬性上限 {batch_caps[key]} 条"
+                if batch_caps[key]
                 else ""
             ),
             desc=BUCKET_META[key]["description"],
@@ -248,9 +270,10 @@ def _build_batch_prompt(
         for key in BUCKET_KEYS
     )
     negative_instruction = (
-        f"negative_risk 全局最多保留 {int(negative_quota)} 条最高置信度的实质性利空；宁缺毋滥。"
+        f"negative_risk 全局最多保留 {int(negative_quota)} 条最高置信度的实质性利空；"
+        f"本批硬性上限 {batch_caps['negative_risk']} 条；宁缺毋滥。"
         if negative_quota is not None
-        else "negative_risk 只输出实质性利空；宁缺毋滥。"
+        else f"negative_risk 只输出实质性利空；本批硬性上限 {batch_caps['negative_risk']} 条；宁缺毋滥。"
     )
     return (
         "你是 A 股消息面事实抽取员。请对下列全量电报标题做一次批处理：\n"
@@ -277,7 +300,10 @@ def _build_batch_prompt(
         f"   - economic_driver ∈ {list(ECONOMIC_DRIVERS)}\n"
         f"   - driver_layer ∈ {list(DRIVER_LAYERS)}\n"
         f"   - pricing_horizon ∈ {list(PRICING_HORIZONS)}\n"
-        f"9. 严格输出 JSON（不要 markdown 代码块），输出 token 上限 {int(max_tokens)}：\n"
+        f"9. 本批 events 总数硬性上限 {total_cap} 条（macro_policy≤{batch_caps['macro_policy']}、"
+        f"supply_shock≤{batch_caps['supply_shock']}、earnings_breakthrough≤{batch_caps['earnings_breakthrough']}、"
+        f"negative_risk≤{batch_caps['negative_risk']}）；严禁超限输出、解释或备注。\n"
+        f"10. 严格输出 JSON（不要 markdown 代码块），输出 token 上限 {int(max_tokens)}：\n"
         '{"events":[{"title":"...","summary":"...","event_bucket":"macro_policy",'
         '"direction":"positive","confidence":0.0,"board_codes":["880xxx"],'
         '"novelty":"first_seen","lifecycle_state":"emerging","ferment_days":0,'
@@ -581,7 +607,9 @@ def extract_buckets(
     """全量标题批扫抽取；任一批失败只降级该批，整体永不上抛。
 
     对全量输入统一分配跨批唯一稳定 ID，按 ``batch_size``（缺省 ~150 条/批）与
-    显式输入字符/Token 预算自动切批；每批 prompt 只允许引用本批输入 ID。
+    显式输入字符/Token 预算自动切批；每批 prompt 只允许引用本批输入 ID，
+    并给出分桶硬上限以把输出 token 约束在 max_tokens 内。单批截断时自动二分重试
+    （最多 ``MAX_SPLIT_DEPTH`` 层），仍失败才降级该批。
     返回仍为 ``list[BucketExtractionResult]``（每个 ``BUCKET_KEYS`` 一个），
     聚合多批事件与 stats。
 
@@ -622,6 +650,7 @@ def extract_buckets(
             "finish_reason": None,
             "truncated": False,
             "truncated_batches": 0,
+            "split_retries": 0,
             "skipped_invalid_items": skipped_invalid,
             "as_of": str(as_of) if as_of else None,
         }
@@ -641,11 +670,15 @@ def extract_buckets(
             ):
                 mapped_ids.add(item_id)
 
-        for batch_index, batch_pairs in enumerate(batches, 1):
+        pending: list[tuple[list[tuple[str, dict]], str, int]] = [
+            (batch_pairs, f"node4.scan.batch.{batch_index}", 0)
+            for batch_index, batch_pairs in enumerate(batches, 1)
+        ]
+        while pending:
+            batch_pairs, task_id, split_depth = pending.pop(0)
             common["batches"] += 1
             allowed_ids = {item_id for item_id, _ in batch_pairs}
             id_to_item = {item_id: item for item_id, item in batch_pairs}
-            task_id = f"node4.scan.batch.{batch_index}"
             try:
                 prompt = _build_batch_prompt(
                     batch_pairs, vocab, negative_quota, output_budget
@@ -655,8 +688,8 @@ def extract_buckets(
                 common["llm_error_batches"] += 1
                 batch_errors.append(str(exc) or "prompt_build_failed")
                 logger.warning(
-                    "[Node 4 v2] 跨批扫描 prompt 构建失败（batch=%d，fail-open）: %s",
-                    batch_index, exc,
+                    "[Node 4 v2] 跨批扫描 prompt 构建失败（task=%s，fail-open）: %s",
+                    task_id, exc,
                 )
                 continue
 
@@ -667,6 +700,22 @@ def extract_buckets(
                 finish_reason = getattr(exc, "finish_reason", None) or (
                     "length" if truncated else None
                 )
+                if (
+                    truncated
+                    and split_depth < MAX_SPLIT_DEPTH
+                    and len(batch_pairs) >= MIN_SPLIT_ITEMS
+                ):
+                    mid = len(batch_pairs) // 2
+                    pending[0:0] = [
+                        (batch_pairs[:mid], f"{task_id}.s{split_depth + 1}a", split_depth + 1),
+                        (batch_pairs[mid:], f"{task_id}.s{split_depth + 1}b", split_depth + 1),
+                    ]
+                    common["split_retries"] += 1
+                    logger.warning(
+                        "[Node 4 v2] 批扫输出截断（task=%s，%d 条），二分重试: %s",
+                        task_id, len(batch_pairs), exc,
+                    )
+                    continue
                 common["parse_failures"] += 1
                 common["llm_error_batches"] += 1
                 batch_errors.append(str(exc) or "llm_error")
@@ -676,8 +725,8 @@ def extract_buckets(
                 if finish_reason:
                     common["finish_reason"] = finish_reason
                 logger.warning(
-                    "[Node 4 v2] 批扫 LLM 失败（batch=%d，fail-open）: %s",
-                    batch_index, exc,
+                    "[Node 4 v2] 批扫 LLM 失败（task=%s，fail-open）: %s",
+                    task_id, exc,
                 )
                 continue
             except Exception as exc:  # noqa: BLE001 — 单批 LLM 失败只降级
@@ -685,8 +734,8 @@ def extract_buckets(
                 common["llm_error_batches"] += 1
                 batch_errors.append(str(exc) or "llm_error")
                 logger.warning(
-                    "[Node 4 v2] 批扫 LLM 调用失败（batch=%d，fail-open）: %s",
-                    batch_index, exc,
+                    "[Node 4 v2] 批扫 LLM 调用失败（task=%s，fail-open）: %s",
+                    task_id, exc,
                 )
                 continue
 
@@ -698,7 +747,7 @@ def extract_buckets(
                 data = extract_json(text_str)
             except Exception as exc:  # noqa: BLE001 — JSON 解析旁路失败按解析失败处理
                 logger.warning(
-                    "[Node 4 v2] 批扫 JSON 解析异常（batch=%d）: %s", batch_index, exc
+                    "[Node 4 v2] 批扫 JSON 解析异常（task=%s）: %s", task_id, exc
                 )
                 data = None
             raw_events = data.get("events") if isinstance(data, dict) else None
@@ -706,8 +755,8 @@ def extract_buckets(
                 common["parse_failures"] += 1
                 batch_errors.append("json_parse_failed")
                 logger.warning(
-                    "[Node 4 v2] 批扫 JSON 解析失败/无 events（batch=%d，输出前120字: %s）",
-                    batch_index, text_str[:120],
+                    "[Node 4 v2] 批扫 JSON 解析失败/无 events（task=%s，输出前120字: %s）",
+                    task_id, text_str[:120],
                 )
                 continue
 
