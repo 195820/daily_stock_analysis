@@ -462,6 +462,76 @@ class RouteAndExtractTest(unittest.TestCase):
         self.assertEqual(len(normalized), 1)
         self.assertEqual(board_events[self.board_b.code][0]["title"], "公司签署重大合同")
 
+    def test_truncated_batch_splits_and_recovers(self) -> None:
+        calls: list[str] = []
+
+        def llm(prompt: str, task_id: str, max_tokens: int) -> str:
+            calls.append(task_id)
+            if task_id == "node4.scan.batch.1":
+                raise BucketLLMError(
+                    "finish_reason=length (truncated; no retry)",
+                    truncated=True,
+                    finish_reason="length",
+                )
+            evidence_id = _prompt_ids(prompt)[0]
+            return json.dumps({
+                "events": [
+                    {
+                        "title": f"公司中标项目-{task_id}",
+                        "event_bucket": "earnings_breakthrough",
+                        "board_code": self.board_a.code,
+                        "direction": "positive",
+                        "confidence": 0.8,
+                        "evidence_ids": [evidence_id],
+                    }
+                ]
+            })
+
+        items = [
+            {"id": f"news:{i}", "title": f"公司中标项目{i}", "source": "cls"}
+            for i in range(24)
+        ]
+        results = extract_buckets(items, self.vocab, llm, as_of=AS_OF, batch_size=24)
+        stats = next(r.stats for r in results if r.bucket == "earnings_breakthrough")
+        self.assertEqual(calls, [
+            "node4.scan.batch.1",
+            "node4.scan.batch.1.s1a",
+            "node4.scan.batch.1.s1b",
+        ])
+        self.assertEqual(stats["split_retries"], 1)
+        self.assertEqual(stats["batches"], 3)
+        self.assertEqual(stats["parse_failures"], 0)
+        self.assertFalse(stats["truncated"])
+        self.assertTrue(stats["parse_ok"])
+        self.assertIsNone(stats["llm_error"])
+        _, _, normalized = merge_bucket_events(results)
+        self.assertEqual(len(normalized), 2)
+
+    def test_batch_prompt_has_hard_caps_and_budget(self) -> None:
+        captured: dict[str, object] = {}
+
+        def llm(prompt: str, task_id: str, max_tokens: int) -> str:
+            captured["prompt"] = prompt
+            captured["max_tokens"] = max_tokens
+            return '{"events": []}'
+
+        items = [{"id": "news:1", "title": "公司中标10亿元储能项目", "source": "cls"}]
+        extract_buckets(
+            items,
+            self.vocab,
+            llm,
+            max_tokens=8000,
+            negative_max_tokens=8000,
+            negative_quota=8,
+            as_of=AS_OF,
+        )
+        prompt = str(captured["prompt"])
+        self.assertEqual(captured["max_tokens"], 8000)
+        self.assertIn("本批硬性上限", prompt)
+        self.assertIn("本批 events 总数硬性上限 18 条", prompt)
+        self.assertIn("negative_risk≤4", prompt)
+        self.assertIn("输出 token 上限 8000", prompt)
+
     def test_json_parse_failure_continues_other_batches(self) -> None:
         def llm(prompt: str, task_id: str, max_tokens: int) -> str:
             if task_id.endswith(".1"):
