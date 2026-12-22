@@ -86,3 +86,35 @@ def test_empty_report_not_appended(tmp_path) -> None:
     content = build_got_notify_content(_decision(), DAY, base_dir=tmp_path)
 
     assert FULL_REPORT_SEPARATOR not in content
+
+
+def test_summary_includes_frozen_buy_watchlist_when_no_buy_allocation() -> None:
+    dec = _decision()
+    dec.allocation = [
+        SimpleNamespace(
+            action="sell", name="润建股份", symbol="002929", price_range=[55.82, 56.96]
+        )
+    ]
+    dec.frozen_buy_watchlist = [
+        {
+            "symbol": "300001",
+            "name": "特锐德",
+            "board_code": "880948",
+            "board_name": "量子安全",
+            "board_rank": 1,
+            "avg_amt_20d": 15.2e8,
+            "rank_in_board": 1,
+            "ref_price": 24.5,
+            "theoretical_stop_loss": 23.28,
+            "executable": False,
+        }
+    ]
+    summary = build_got_notify_summary(dec, DAY)
+    assert "研究选股观察池 (1 只，买入冻结仅回测):" in summary
+    assert "[OBS] 特锐德(300001) [量子安全#1] 参考价 24.50 / 理论止损 23.28" in summary
+
+    # 有真实 BUY 时不重复展示观察池
+    dec_with_buy = _decision()
+    dec_with_buy.frozen_buy_watchlist = dec.frozen_buy_watchlist
+    summary_with_buy = build_got_notify_summary(dec_with_buy, DAY)
+    assert "研究选股观察池" not in summary_with_buy

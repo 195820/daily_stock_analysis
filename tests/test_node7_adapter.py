@@ -617,3 +617,33 @@ def test_holding_board_cards_empty_without_holdings():
         confirmed_sectors=[{"sector_code": "880001", "sector_name": "半导体"}]
     )
     assert Phase2InputAdapter.from_contexts(unified, None).holding_board_cards == {}
+
+
+def test_actionable_boards_respect_selection_rank_over_board_code():
+    unified = SimpleNamespace(
+        confirmed_sectors=[
+            {
+                "sector_code": "880340",
+                "sector_name": "低代码无排名",
+                "classification": "actionable",
+                "composite_score": 85.0,
+            },
+            {
+                "sector_code": "880948",
+                "sector_name": "高代码第一名",
+                "classification": "actionable",
+                "composite_score": 85.0,
+                "selection_rank": 1,
+            },
+            {
+                "sector_code": "880500",
+                "sector_name": "中代码第二名",
+                "classification": "actionable",
+                "composite_score": 85.0,
+                "selection_rank": 2,
+            },
+        ]
+    )
+    inputs = Phase2InputAdapter.from_contexts(unified, None)
+    assert [b.board_code for b in inputs.actionable_boards] == ["880948", "880500", "880340"]
+    assert [b.selection_rank for b in inputs.actionable_boards] == [1, 2, None]

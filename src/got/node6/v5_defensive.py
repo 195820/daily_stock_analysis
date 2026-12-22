@@ -3506,6 +3506,96 @@ def _sync_board_memory(result: V5Result) -> None:
                 entry["lead_lag_tag"] = tag
 
 
+def _catalyst_freshness_tier(timeline_entries: Optional[Sequence[Any]]) -> int:
+    """催化新鲜度确定性分层（零魔数权重）：
+    0 (Tier-A): 当日新鲜正面催化（push:positive / ferment:positive / cal:positive）
+    1 (Tier-B): 近期正面台账或中性新鲜事件（ledger:positive / push:neutral / ferment:neutral / cal:neutral）
+    2 (Tier-C): 无正面/新鲜事件（纯资金或仅负向）
+    """
+    tier = 2
+    for raw in timeline_entries or ():
+        entry = str(raw or "").strip()
+        if entry.startswith(("push:positive:", "ferment:positive:", "cal:positive:")):
+            return 0
+        if entry.startswith(
+            ("ledger:positive:", "push:neutral:", "ferment:neutral:", "cal:neutral:")
+        ):
+            tier = min(tier, 1)
+    return tier
+
+
+def _rank_and_cap_actionable(
+    result: V5Result,
+    policy: Optional[Node6V5Policy],
+) -> None:
+    """核验后对 actionable 做催化新鲜度分级排序并按 Top K 封顶。
+
+    排序键（确定性、零调参权重）：
+    1. `-composite_score`（confirming 85 > wake 80 > probing 70）
+    2. 催化新鲜度分层（Tier-A > Tier-B > Tier-C）
+    3. 核验前 `_admission_sort_key` 产出的 `selection_rank`（上涨宽度 → 3日资金占比变化 → 代码）
+    4. `sector_code` 升序兜底
+
+    超出 `policy.actionable_cap`（默认 8；0 表示不封顶）的板块落入 `watch`
+    并追加 `actionable_cap_trimmed`，同时在 `meta.actionable_pre_cap_codes`
+    保留截断前完整排名供 60 日新鲜窗口对照。
+    """
+    active_policy = policy or load_node6_v5_policy()
+    cap = max(0, int(getattr(active_policy, "actionable_cap", 8)))
+    timelines = result.meta.get("event_timeline")
+    timeline_map = timelines if isinstance(timelines, Mapping) else {}
+
+    verified_actionable = [
+        intel for intel in result.intels if intel.classification == "actionable"
+    ]
+    verified_actionable.sort(
+        key=lambda intel: (
+            -float(intel.composite_score or 0.0),
+            _catalyst_freshness_tier(timeline_map.get(intel.sector_code)),
+            intel.selection_rank if intel.selection_rank is not None else 10**9,
+            str(intel.sector_code or ""),
+        )
+    )
+
+    result.meta["actionable_cap"] = cap
+    result.meta["actionable_pre_cap_codes"] = [
+        intel.sector_code for intel in verified_actionable
+    ]
+
+    trimmed_codes: list[str] = []
+    if cap > 0 and len(verified_actionable) > cap:
+        kept = verified_actionable[:cap]
+        trimmed = verified_actionable[cap:]
+        for rank, intel in enumerate(kept, start=1):
+            intel.selection_rank = rank
+        for intel in trimmed:
+            intel.classification = "watch"
+            intel.selection_rank = None
+            intel.reasoning = (
+                f"{intel.reasoning} | actionable_cap_trimmed"
+                if intel.reasoning
+                else "actionable_cap_trimmed"
+            )
+            trimmed_codes.append(intel.sector_code)
+    else:
+        for rank, intel in enumerate(verified_actionable, start=1):
+            intel.selection_rank = rank
+
+    result.meta["actionable_cap_trimmed"] = len(trimmed_codes)
+    if trimmed_codes:
+        result.meta["actionable_cap_trimmed_codes"] = trimmed_codes
+
+    result.intels.sort(
+        key=lambda intel: (
+            0 if intel.classification == "actionable" else 1,
+            intel.selection_rank if intel.selection_rank is not None else 10**9,
+            -float(intel.composite_score or 0.0),
+            str(intel.sector_name or ""),
+        )
+    )
+    _recount(result)
+
+
 def build_v5_defensive(
     *,
     supply: Any,
@@ -3561,6 +3651,7 @@ def build_v5_defensive(
         verify_fn=verify_fn,
         enforce_verify=enforce_verify,
     )
+    _rank_and_cap_actionable(result, policy)
     _sync_board_memory(result)
     return result
 
@@ -3593,6 +3684,7 @@ def build_artifact_payload(result: V5Result, *, as_of: Any = None) -> dict:
         {
             "code": intel.sector_code,
             "name": intel.sector_name,
+            "selection_rank": intel.selection_rank,
             "composite_score": intel.composite_score,
             "confidence": intel.confidence,
             "reasoning": intel.reasoning,

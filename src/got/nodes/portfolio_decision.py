@@ -594,30 +594,51 @@ class PortfolioDecisionNode:
         candidates = select_candidates(
             inputs, held, buy_budget, cooldown_symbols=cooldown_symbols
         )
+        board_meta = {b.board_code: b for b in inputs.actionable_boards}
         frozen_candidates = (
             select_watchlist_candidates(
                 inputs,
                 held,
-                max_new_positions=3,
+                max_new_positions=5,
                 cooldown_symbols=cooldown_symbols,
             )
             if buy_budget <= 0
             else []
         )
-        frozen_watchlist = [
-            {
-                "symbol": candidate.symbol,
-                "name": candidate.name,
-                "board_code": candidate.board_code,
-                "board_name": candidate.board_name,
-                "avg_amt_20d": candidate.avg_amt_20d,
-                "rank_in_board": candidate.rank_in_board,
-            }
-            for candidate in frozen_candidates
-        ]
+        board_rank_map = {
+            b.board_code: (b.selection_rank if b.selection_rank is not None else idx)
+            for idx, b in enumerate(inputs.actionable_boards, start=1)
+        }
+        frozen_watchlist = []
+        for candidate in frozen_candidates:
+            ref_price: Optional[float] = None
+            try:
+                raw_price = self._get_realtime_price(candidate.symbol)
+                if raw_price is not None and float(raw_price) > 0:
+                    ref_price = round(float(raw_price), 2)
+            except Exception:  # noqa: BLE001 — 只读观察池价格获取失败不阻断
+                ref_price = None
+            theoretical_stop_loss = (
+                round(ref_price * (1.0 + float(risk.stop_loss_threshold)), 2)
+                if ref_price is not None and ref_price > 0
+                else None
+            )
+            frozen_watchlist.append(
+                {
+                    "symbol": candidate.symbol,
+                    "name": candidate.name,
+                    "board_code": candidate.board_code,
+                    "board_name": candidate.board_name,
+                    "board_rank": board_rank_map.get(candidate.board_code),
+                    "avg_amt_20d": candidate.avg_amt_20d,
+                    "rank_in_board": candidate.rank_in_board,
+                    "ref_price": ref_price,
+                    "theoretical_stop_loss": theoretical_stop_loss,
+                    "executable": False,
+                }
+            )
 
         # Step 4: 等权配仓
-        board_meta = {b.board_code: b for b in inputs.actionable_boards}
         result = allocate(
             risk,
             decisions,

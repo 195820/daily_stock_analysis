@@ -60,6 +60,30 @@ def build_got_notify_summary(decision, run_date: date) -> str:
             severity = "⚠️高" if crowding["severity"] == "high" else "⚡中"
             lines.append(f"  {severity} {crowding['suggestion']}")
 
+    has_buy_alloc = any(
+        getattr(alloc, "action", None) == "buy" for alloc in (decision.allocation or [])
+    )
+    frozen_watchlist = getattr(decision, "frozen_buy_watchlist", None) or []
+    if not has_buy_alloc and frozen_watchlist:
+        lines.append(f"\n研究选股观察池 ({len(frozen_watchlist)} 只，买入冻结仅回测):")
+        for item in frozen_watchlist[:5]:
+            if not isinstance(item, dict):
+                continue
+            sym = item.get("symbol", "")
+            nm = item.get("name", sym)
+            bname = item.get("board_name", item.get("board_code", ""))
+            brank = item.get("board_rank")
+            board_tag = f"{bname}#{brank}" if brank is not None else bname
+            ref_p = item.get("ref_price")
+            stop_p = item.get("theoretical_stop_loss")
+            price_parts = []
+            if isinstance(ref_p, (int, float)):
+                price_parts.append(f"参考价 {ref_p:.2f}")
+            if isinstance(stop_p, (int, float)):
+                price_parts.append(f"理论止损 {stop_p:.2f}")
+            price_str = f" {' / '.join(price_parts)}" if price_parts else ""
+            lines.append(f"  [OBS] {nm}({sym}) [{board_tag}]{price_str}")
+
     if decision.warnings:
         lines.append(f"\n风险提示 ({len(decision.warnings)}):")
         for warning in decision.warnings[:5]:

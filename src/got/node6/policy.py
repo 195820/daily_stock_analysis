@@ -17,6 +17,8 @@ from typing import Mapping, Optional
 POLICY_VERSION_V5_DEFENSIVE = "v5_defensive"
 STEP5_CAP_ENV = "GOT_NODE6_V5_STEP5_CAP"
 DEFAULT_STEP5_PROBING_CAP = 12
+ACTIONABLE_CAP_ENV = "GOT_NODE6_V5_ACTIONABLE_CAP"
+DEFAULT_ACTIONABLE_CAP = 8
 
 
 @dataclass(frozen=True)
@@ -43,6 +45,8 @@ class Node6V5Policy:
 
     # ── Step 5 准入：第二梯队（active_core probing）确定性上限（D4）──
     step5_probing_cap: int = DEFAULT_STEP5_PROBING_CAP
+    # ── 核验后最终 actionable 封顶（0 表示不封顶；超出部分按排序落 watch）──
+    actionable_cap: int = DEFAULT_ACTIONABLE_CAP
 
     # ── 证据包原语参数（v3 遗留；v5 选择层不再调用 evidence package）──
     evidence_missing_value: float = 0.5
@@ -80,8 +84,8 @@ def _read_int(
 def load_node6_v5_policy(env: Optional[Mapping[str, str]] = None) -> Node6V5Policy:
     """构造 v5 policy；requested/effective 恒为 `v5_defensive`。
 
-    `env` 缺省读 `os.environ`；目前只消费 `GOT_NODE6_V5_STEP5_CAP`
-    （int，clamp >= 0，非法值回落默认 12）。
+    `env` 缺省读 `os.environ`；消费 `GOT_NODE6_V5_STEP5_CAP`（默认 12）
+    与 `GOT_NODE6_V5_ACTIONABLE_CAP`（默认 8，0 表示不封顶）。
     """
     source: Mapping[str, str] = os.environ if env is None else env
     return Node6V5Policy(
@@ -90,10 +94,15 @@ def load_node6_v5_policy(env: Optional[Mapping[str, str]] = None) -> Node6V5Poli
         step5_probing_cap=_read_int(
             source, STEP5_CAP_ENV, DEFAULT_STEP5_PROBING_CAP,
         ),
+        actionable_cap=_read_int(
+            source, ACTIONABLE_CAP_ENV, DEFAULT_ACTIONABLE_CAP,
+        ),
     )
 
 
 __all__ = [
+    "ACTIONABLE_CAP_ENV",
+    "DEFAULT_ACTIONABLE_CAP",
     "DEFAULT_STEP5_PROBING_CAP",
     "POLICY_VERSION_V5_DEFENSIVE",
     "STEP5_CAP_ENV",

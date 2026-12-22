@@ -807,7 +807,11 @@ class SectorAnalysisNode(Node2Constants, DataMixin, FeaturesMixin, LifecycleMixi
             ("defensive", "防守方向"),
         ):
             if lanes[lane]:
-                parts.append(f"{label}: {'、'.join(lanes[lane])}。")
+                names = lanes[lane]
+                preview = "、".join(names[:10])
+                if len(names) > 10:
+                    preview = f"{preview} 等共 {len(names)} 个"
+                parts.append(f"{label}: {preview}。")
         if ctx.theme_families:
             families_str = "、".join(
                 f"{f.family_name}({f.theme_status})" for f in ctx.theme_families[:3]

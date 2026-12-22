@@ -846,6 +846,7 @@ def test_verify_batches_large_actionable_pool(monkeypatch):
     result = v5.build_v5_defensive(
         supply=supply, features=features, holdings=holdings, news=news,
         capital=capital, as_of=D0, verify_fn=_verify, enforce_verify=True,
+        policy=Node6V5Policy(actionable_cap=0),
     )
 
     actionable = {
@@ -3115,3 +3116,64 @@ def test_lead_lag_precomputed_priced_in_is_evaluated_per_row():
     res_mismatch = v5._lead_lag(sector, state, news_mismatched, "B1", None, D0)
     assert res_mismatch["priced_in"] is not True
     assert res_mismatch["tag"] != v5.LEAD_LAG_TAG_PRICED_IN
+
+
+def test_catalyst_freshness_tier_and_actionable_top8_cap():
+    """Node 6 催化新鲜度分层（Tier-A > Tier-B > Tier-C）+ Top 8 截断与预截断留痕。"""
+    assert v5._catalyst_freshness_tier(["push:positive:重磅政策"]) == 0
+    assert v5._catalyst_freshness_tier(["ferment:positive:发酵"]) == 0
+    assert v5._catalyst_freshness_tier(["cal:positive:大会"]) == 0
+    assert v5._catalyst_freshness_tier(["ledger:positive:台账"]) == 1
+    assert v5._catalyst_freshness_tier(["push:neutral:中性"]) == 1
+    assert v5._catalyst_freshness_tier([]) == 2
+
+    # 构造 10 个 confirming 板块：2 个 Tier-A（高代码）、3 个 Tier-B、5 个 Tier-C（低代码）
+    codes = [f"8809{i:02d}" for i in range(10)]
+    features = [_feature(code, f"板块{i}") for i, code in enumerate(codes)]
+    sectors = [_sector(code, f"板块{i}") for i, code in enumerate(codes)]
+    supply = _supply([], sectors)
+    states = {code: _state(code, "confirming") for code in codes}
+    board_evidence = {
+        # Tier-A: 代码靠后的 880908 / 880909
+        "880908": [{"title": "新政策催化A", "direction": "positive", "confidence": 0.9}],
+        "880909": [{"title": "新政策催化B", "direction": "positive", "confidence": 0.85}],
+    }
+    ledger_evidence = {
+        # Tier-B: 880905 / 880906 / 880907
+        "880905": [{"title": "台账催化1", "direction": "positive", "confidence": 0.8}],
+        "880906": [{"title": "台账催化2", "direction": "positive", "confidence": 0.8}],
+        "880907": [{"title": "台账催化3", "direction": "positive", "confidence": 0.8}],
+    }
+
+    res = v5.build_v5_defensive(
+        supply=supply,
+        features=features,
+        capital=_capital(states),
+        news=_news(board_events=board_evidence, ledger_evidence=ledger_evidence),
+        as_of=D0,
+        enforce_verify=False,
+    )
+
+    actionable = [i for i in res.intels if i.classification == "actionable"]
+    trimmed = [
+        i for i in res.intels
+        if i.classification == "watch" and "actionable_cap_trimmed" in (i.reasoning or "")
+    ]
+    assert len(actionable) == 8
+    assert len(trimmed) == 2
+    assert [i.selection_rank for i in actionable] == list(range(1, 9))
+    assert all(i.selection_rank is None for i in trimmed)
+
+    # Tier-A（880908, 880909）必须排在前 2，Tier-B（880905..880907）紧随其后
+    top_codes = [i.sector_code for i in actionable]
+    assert set(top_codes[:2]) == {"880908", "880909"}
+    assert set(top_codes[2:5]) == {"880905", "880906", "880907"}
+    # 截断后剩余 2 个应来自 Tier-C
+    assert {i.sector_code for i in trimmed}.issubset({"880900", "880901", "880902", "880903", "880904"})
+
+    assert res.meta["actionable_cap"] == 8
+    assert res.meta["actionable_cap_trimmed"] == 2
+    assert len(res.meta["actionable_pre_cap_codes"]) == 10
+    assert res.meta["actionable_pre_cap_codes"][:8] == top_codes
+    assert res.meta["counts"]["actionable"] == 8
+    assert res.meta["counts"]["watch"] >= 2

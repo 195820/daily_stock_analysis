@@ -396,7 +396,18 @@ class AggregatorNode:
             if level in level_counts:
                 level_counts[level] += 1
 
-        exclude_reasons = Counter(str(v) for v in excluded.values())
+        def _normalize_exclude_reason(raw: object) -> str:
+            text = str(raw or "").strip()
+            # 去掉每板独立的 negative_alert hash 后缀，使同主题负向事件归并计数
+            if "; negative_alert:" in text:
+                text = text.split("; negative_alert:", 1)[0].strip()
+            return text or "unknown"
+
+        normalized_excluded: dict[str, str] = {
+            str(code): _normalize_exclude_reason(value)
+            for code, value in excluded.items()
+        }
+        exclude_reasons = Counter(normalized_excluded.values())
         verify_labels = Counter(
             str(getattr(intel, "verify_label", "") or "none") for intel in intels
         )
@@ -409,6 +420,12 @@ class AggregatorNode:
             for intel in intels
             if getattr(intel, "sector_code", None)
         }
+
+        cap_desc = ""
+        actionable_cap = meta.get("actionable_cap")
+        actionable_cap_trimmed = int(meta.get("actionable_cap_trimmed") or 0)
+        if actionable_cap:
+            cap_desc = f"；确认封顶 Top {actionable_cap}（裁剪 {actionable_cap_trimmed}）"
 
         lines = [
             f"[Node 6 v5-defensive] regime={regime.regime}，"
@@ -426,7 +443,7 @@ class AggregatorNode:
             (
                 f"- 分类: actionable {counts.get('actionable', 0)} / "
                 f"caution {counts.get('caution', 0)} / watch {counts.get('watch', 0)} / "
-                f"exclude {counts.get('exclude', len(excluded))}"
+                f"exclude {counts.get('exclude', len(excluded))}{cap_desc}"
             ),
             (
                 f"- 资金: {meta.get('capital_state_mode', 'unknown')}"
@@ -460,11 +477,11 @@ class AggregatorNode:
 
         lines.extend(["", f"### 排除原因（{len(excluded)}）"])
         if exclude_reasons:
-            for reason, count in exclude_reasons.most_common():
+            for reason, count in exclude_reasons.most_common(10):
                 samples = [
                     str(code)
-                    for code, value in excluded.items()
-                    if str(value) == reason
+                    for code, value in normalized_excluded.items()
+                    if value == reason
                 ][:4]
                 suffix = f"（示例 {', '.join(samples)}）" if samples else ""
                 lines.append(f"- `{reason}`: {count}{suffix}")
@@ -472,8 +489,20 @@ class AggregatorNode:
             lines.append("- 无排除记录")
 
         lines.extend(["", "### 唤醒 / 软降级 / 核验"])
-        lines.append(f"- 唤醒 dormant: {', '.join(str(x) for x in woken) or '无'}")
-        lines.append(f"- 软降级: {', '.join(str(x) for x in soft) or '无'}")
+        woken_preview = (
+            ", ".join(str(x) for x in woken[:10])
+            + (f" 等共 {len(woken)} 个" if len(woken) > 10 else "")
+            if woken
+            else "无"
+        )
+        soft_preview = (
+            ", ".join(str(x) for x in soft[:10])
+            + (f" 等共 {len(soft)} 个" if len(soft) > 10 else "")
+            if soft
+            else "无"
+        )
+        lines.append(f"- 唤醒 dormant: {woken_preview}")
+        lines.append(f"- 软降级: {soft_preview}")
         lines.append(
             f"- 语义核验: {verify.get('status', 'n/a')}"
             f"（llm={verify.get('llm_status', 'n/a')}）；"
@@ -490,75 +519,66 @@ class AggregatorNode:
                 f"{'；'.join(str(x) for x in (alert.get('reasons') or []))}"
             )
 
-        if timeline:
-            lines.extend(["", f"### 事件时间线（{len(timeline)} 板）"])
-            for code, events in list(timeline.items())[:10]:
-                first = events[0] if isinstance(events, list) and events else "—"
-                lines.append(
-                    f"- {name_by_code.get(str(code), '') or '—'}（{code}）: {first}"
-                )
         if ledger_pull:
-            lines.extend(["", "### 台账回拉"])
             lines.append(
-                f"- boards={ledger_pull.get('boards', '—')}，"
+                f"- 台账回拉: boards={ledger_pull.get('boards', '—')}，"
                 f"evidence_rows={ledger_pull.get('evidence_rows', '—')}，"
                 f"status={ledger_pull.get('status', '—')}"
             )
 
-        lines.extend(["", f"### 候选明细（{len(intels)}）"])
-        if not intels:
-            lines.append("- 无入孔径候选")
-        for intel in intels:
+        actionable_intels = [
+            intel for intel in intels if getattr(intel, "classification", "") == "actionable"
+        ]
+        caution_intels = [
+            intel for intel in intels if getattr(intel, "classification", "") == "caution"
+        ]
+        watch_intels = [
+            intel for intel in intels if getattr(intel, "classification", "") == "watch"
+        ]
+
+        lines.extend(["", f"### 确认板块明细（{len(actionable_intels)}）"])
+        if not actionable_intels:
+            lines.append("- 当日无确认板块")
+        for idx, intel in enumerate(actionable_intels, start=1):
             name = _fmt(getattr(intel, "sector_name", ""))
             code = _fmt(getattr(intel, "sector_code", ""))
-            classification = _fmt(getattr(intel, "classification", ""))
             score = getattr(intel, "composite_score", 0.0)
             confidence = getattr(intel, "confidence", 0.0)
-            role = _fmt(getattr(intel, "sector_role", ""))
-            phase = _fmt(getattr(intel, "phase", ""))
+            rank = getattr(intel, "selection_rank", None) or idx
             verify_label = _fmt(getattr(intel, "verify_label", ""))
             lines.append(
-                f"- **[{classification}] {name}（{code}）** "
-                f"score={float(score):.0f} conf={_pct(confidence)} "
-                f"role={role} phase={phase} verify={verify_label}"
+                f"- **#{rank} {name}（{code}）** "
+                f"score={float(score):.0f} conf={_pct(confidence)} verify={verify_label}"
             )
-            checks = []
-            for label, attr in (
-                ("tech", "tech_score"),
-                ("capital", "capital_check"),
-                ("news", "news_check"),
-                ("sentiment", "sentiment_check"),
-            ):
-                value = getattr(intel, attr, None)
-                if value not in (None, "", 0.0):
-                    checks.append(f"{label}={value}")
-            if checks:
-                lines.append(f"  - 四维: {'; '.join(checks)}")
-            for label, attr in (
-                ("选源", "selection_source"),
-                ("短名单", "shortlist_rank"),
-                ("技术卡", "tech_supply_card"),
-                ("资金卡", "capital_game_card"),
-                ("热榜热度", "crowding_tag"),
-            ):
-                value = getattr(intel, attr, None)
-                if value not in (None, "", 0):
-                    lines.append(f"  - {label}: {value}")
-            chain = _fmt(getattr(intel, "reasoning", ""))
-            if chain != "—":
-                lines.append(f"  - 判定链: {chain}")
+            tech_card = _fmt(getattr(intel, "tech_supply_card", ""))
+            if tech_card != "—":
+                lines.append(f"  - 技术: {tech_card}")
+            cap_card = _fmt(getattr(intel, "capital_game_card", ""))
+            if cap_card != "—":
+                lines.append(f"  - 资金: {cap_card}")
+            board_events = timeline.get(code) if isinstance(timeline, dict) else None
+            if isinstance(board_events, list) and board_events:
+                ev_text = " / ".join(str(item) for item in board_events[:2])
+                lines.append(f"  - 催化: {ev_text}")
+            crowd_tag = _fmt(getattr(intel, "crowding_tag", ""))
+            if crowd_tag != "—" and "THS未上榜" not in crowd_tag:
+                lines.append(f"  - 热榜热度: {crowd_tag}")
 
-        lines.extend(["", "### 排除样本"])
-        for reason, _count in exclude_reasons.most_common(6):
-            samples = [
-                str(code)
-                for code, value in excluded.items()
-                if str(value) == reason
-            ][:8]
-            if samples:
-                lines.append(f"- `{reason}`: {', '.join(samples)}")
-        if not exclude_reasons:
-            lines.append("- 无")
+        lines.extend(["", f"### 其他候选概览（caution {len(caution_intels)} / watch {len(watch_intels)}）"])
+        if caution_intels:
+            caution_names = [
+                f"{_fmt(getattr(i, 'sector_name', ''))}({getattr(i, 'verify_label', None) or 'soft'})"
+                for i in caution_intels[:12]
+            ]
+            suffix = f" 等共 {len(caution_intels)} 个" if len(caution_intels) > 12 else ""
+            lines.append(f"- **caution**: {'、'.join(caution_names)}{suffix}")
+        if watch_intels:
+            watch_names = [
+                _fmt(getattr(i, "sector_name", "")) for i in watch_intels[:12]
+            ]
+            suffix = f" 等共 {len(watch_intels)} 个" if len(watch_intels) > 12 else ""
+            lines.append(f"- **watch**: {'、'.join(watch_names)}{suffix}")
+        lines.append("- （全量入孔径明细与完整判定链见归档 `node6_v5_defensive.json`）")
 
         return "\n".join(lines)
 

@@ -46,11 +46,12 @@ _ALERT_LEVEL_RANK = {"alert": 1, "reduce": 2}
 
 @dataclass(frozen=True)
 class BoardSpec:
-    """可买板块的最小描述（排序依据仅为 composite_score）。"""
+    """可买板块的最小描述（按 composite_score 与 Node 6 selection_rank 排序）。"""
 
     board_code: str  # SectorIntel.sector_code（不是 board_code）
     board_name: str  # SectorIntel.sector_name
-    composite_score: float = 0.0  # 仅用于排序
+    composite_score: float = 0.0  # 一级排序
+    selection_rank: Optional[int] = None  # Node 6 确定性二级排序位次
 
 
 @dataclass(frozen=True)
@@ -260,6 +261,15 @@ def _extract_actionable_boards(unified: Any) -> tuple[BoardSpec, ...]:
                 continue
             name = str(_get(intel, "sector_name", "") or "").strip() or code
             score = _to_float(_get(intel, "composite_score", 0.0), 0.0)
+            raw_rank = _get(intel, "selection_rank", None)
+            selection_rank: Optional[int] = None
+            if raw_rank is not None and not isinstance(raw_rank, bool):
+                try:
+                    parsed_rank = int(raw_rank)
+                    if parsed_rank > 0:
+                        selection_rank = parsed_rank
+                except (TypeError, ValueError):
+                    selection_rank = None
         except Exception as exc:
             logger.warning("[Node7Adapter] confirmed_sectors 单行不可读（已跳过）: %s", exc)
             continue
@@ -269,16 +279,29 @@ def _extract_actionable_boards(unified: Any) -> tuple[BoardSpec, ...]:
                 board_code=code,
                 board_name=name,
                 composite_score=score,
+                selection_rank=selection_rank,
             )
-        elif score > existing.composite_score:
+        elif score > existing.composite_score or (
+            score == existing.composite_score
+            and selection_rank is not None
+            and (existing.selection_rank is None or selection_rank < existing.selection_rank)
+        ):
             by_code[code] = BoardSpec(
                 board_code=code,
                 board_name=name,
                 composite_score=score,
+                selection_rank=selection_rank,
             )
 
     return tuple(
-        sorted(by_code.values(), key=lambda board: (-board.composite_score, board.board_code))
+        sorted(
+            by_code.values(),
+            key=lambda board: (
+                -board.composite_score,
+                board.selection_rank if board.selection_rank is not None else 10**9,
+                board.board_code,
+            ),
+        )
     )
 
 

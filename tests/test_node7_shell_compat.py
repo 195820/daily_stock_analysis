@@ -317,9 +317,15 @@ def test_shell_zero_buy_budget_emits_readonly_frozen_watchlist(
         "name",
         "board_code",
         "board_name",
+        "board_rank",
         "avg_amt_20d",
         "rank_in_board",
+        "ref_price",
+        "theoretical_stop_loss",
+        "executable",
     }
+    assert all(row["executable"] is False for row in frozen)
+    assert frozen[0]["board_rank"] == 1
     frozen_symbols = {row["symbol"] for row in frozen}
 
     assert all(item.action != "buy" for item in decision.allocation)

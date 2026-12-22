@@ -1012,6 +1012,29 @@ def _append_phase2_reasoning(reasoning_path: Path, decision) -> None:
             lines.append(f"  - 止损: ¥{alloc.stop_loss:.2f}, "
                          f"风险收益比: {alloc.risk_reward_ratio:.2f}")
         lines.append("")
+    _frozen_watchlist = getattr(decision, "frozen_buy_watchlist", None) or []
+    if _frozen_watchlist:
+        lines.append(f"### 研究选股观察池（买入冻结，仅回测/观察 — {len(_frozen_watchlist)} 只）")
+        lines.append("")
+        for idx, item in enumerate(_frozen_watchlist, start=1):
+            if not isinstance(item, Mapping):
+                continue
+            sym = str(item.get("symbol", "") or "")
+            nm = str(item.get("name", "") or sym)
+            bname = str(item.get("board_name", "") or item.get("board_code", ""))
+            bcode = str(item.get("board_code", "") or "")
+            brank = item.get("board_rank")
+            rank_tag = f"#{brank} " if brank else ""
+            amt = float(item.get("avg_amt_20d") or 0.0) / 1e8
+            ref_p = item.get("ref_price")
+            stop_p = item.get("theoretical_stop_loss")
+            price_part = f" | 参考价 ¥{ref_p:.2f}" if isinstance(ref_p, (int, float)) else ""
+            stop_part = f" | 理论止损 ¥{stop_p:.2f}" if isinstance(stop_p, (int, float)) else ""
+            lines.append(
+                f"- {idx}. **{nm}（{sym}）** — {rank_tag}{bname}({bcode}) | "
+                f"20日均额 {amt:.2f}亿{price_part}{stop_part}"
+            )
+        lines.append("")
     if decision.warnings:
         lines.append("**风险提示:**")
         lines.append("")
@@ -1260,6 +1283,31 @@ def archive_phase2(
             for dim, val in score.dimension_scores.items():
                 f.write(f"- {dim}: {val:.1f}\n")
             f.write(f"\n**理由:** {score.reasoning}\n\n")
+
+        frozen_watchlist = getattr(decision, "frozen_buy_watchlist", None) or []
+        if frozen_watchlist:
+            f.write(
+                f"## 研究选股观察池（买入冻结，仅回测/观察 — {len(frozen_watchlist)} 只）\n\n"
+            )
+            for idx, item in enumerate(frozen_watchlist, 1):
+                if not isinstance(item, Mapping):
+                    continue
+                sym = str(item.get("symbol", "") or "")
+                nm = str(item.get("name", "") or sym)
+                bname = str(item.get("board_name", "") or item.get("board_code", ""))
+                bcode = str(item.get("board_code", "") or "")
+                brank = item.get("board_rank")
+                rank_tag = f"#{brank} " if brank else ""
+                amt = float(item.get("avg_amt_20d") or 0.0) / 1e8
+                ref_p = item.get("ref_price")
+                stop_p = item.get("theoretical_stop_loss")
+                price_part = f" | 参考价 ¥{ref_p:.2f}" if isinstance(ref_p, (int, float)) else ""
+                stop_part = f" | 理论止损 ¥{stop_p:.2f}" if isinstance(stop_p, (int, float)) else ""
+                f.write(
+                    f"- {idx}. **{nm} ({sym})** — {rank_tag}{bname}({bcode}) | "
+                    f"20日均额 {amt:.2f}亿{price_part}{stop_part}\n"
+                )
+            f.write("\n")
 
         f.write(f"## 交易建议 ({len(decision.allocation)} 条)\n\n")
         if decision.allocation:

@@ -158,12 +158,20 @@ def test_run_replay_builds_v5_unified_context(monkeypatch):
 
 
 def test_node6_reasoning_renders_internal_logic():
-    text = agg.AggregatorNode._build_reasoning(REGIME, _v5_result())
+    res = _v5_result()
+    res.meta["excluded"] = {
+        "880101": "negative_catalyst:算力监管趋严; negative_alert:板块A(880101)",
+        "880102": "negative_catalyst:算力监管趋严; negative_alert:板块B(880102)",
+    }
+    text = agg.AggregatorNode._build_reasoning(REGIME, res)
 
     assert "输入与门控" in text
     assert "排除原因" in text
-    assert "候选明细（2）" in text
-    assert "板块甲" in text and "测试判定链" in text
+    assert "- `negative_catalyst:算力监管趋严`: 2" in text
+    assert "确认板块明细（1）" in text
+    assert "其他候选概览（caution 0 / watch 1）" in text
+    assert "板块甲" in text and "板块乙" in text
+    assert "判定链:" not in text
     assert "- 热榜热度: 榜单前3" in text
     assert "- 拥挤:" not in text
     assert "持仓告警" in text
