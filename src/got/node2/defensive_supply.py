@@ -1247,6 +1247,8 @@ def build_sector_supply_table(
         numerator_mv = 0.0
         denominator_mv = 0.0
         denominator_count = 0
+        day_change_numerator = 0.0
+        day_change_covered_mv = 0.0
         covered_mv = 0.0
         covered_count = 0
         board_amount = 0.0
@@ -1266,6 +1268,10 @@ def build_sector_supply_table(
                 continue
             denominator_mv += float_mv
             denominator_count += 1
+            ret_1330 = _finite_float(record.get("ret_1330"))
+            if ret_1330 is not None:
+                day_change_numerator += float_mv * ret_1330
+                day_change_covered_mv += float_mv
             pct_abn = _finite_float(record.get("pct_abn_turn"))
             pct_neg = _finite_float(record.get("pct_neg_surge"))
             if pct_abn is None or pct_neg is None:
@@ -1289,6 +1295,17 @@ def build_sector_supply_table(
             else:
                 distribution_risk = numerator_mv / covered_mv
                 distribution_risk_basis = "observed"
+        if denominator_mv > 0.0 and day_change_covered_mv > 0.0:
+            board_day_change_pct = round(
+                float(day_change_numerator / denominator_mv * 100.0), 4
+            )
+        else:
+            board_day_change_pct = None
+        board_day_change_coverage = (
+            round(float(day_change_covered_mv / denominator_mv), 4)
+            if denominator_mv > 0.0
+            else 0.0
+        )
         invalid_data = bool(n_members == 0 or valid_close_count == 0)
         if invalid_data or healthy_count < _HEALTHY_MIN:
             tier = "veto_shell"
@@ -1358,6 +1375,8 @@ def build_sector_supply_table(
                 None if distribution_risk is None else round(float(distribution_risk), 4)
             ),
             "distribution_risk_basis": distribution_risk_basis,
+            "board_day_change_pct": board_day_change_pct,
+            "board_day_change_coverage": board_day_change_coverage,
             "soft_downgrade": bool(
                 distribution_risk is not None
                 and distribution_risk >= _DISTRIBUTION_ALERT
@@ -1853,9 +1872,19 @@ def build_defensive_supply(
             )
         )
         ma60_position_coverage = ma60_position_resolved / len(sector_table)
+        board_day_change_resolved = int(
+            sum(
+                1
+                for row in sector_table.values()
+                if row.get("board_day_change_pct") is not None
+            )
+        )
+        board_day_change_coverage = board_day_change_resolved / len(sector_table)
     else:
         ma60_position_resolved = 0
         ma60_position_coverage = 0.0
+        board_day_change_resolved = 0
+        board_day_change_coverage = 0.0
     missing_trading_days = _detect_panel_trading_gaps(sliced)
 
     meta = {
@@ -1878,6 +1907,8 @@ def build_defensive_supply(
         "board_position_source": board_position_source,
         "ma60_position_resolved": ma60_position_resolved,
         "ma60_position_coverage": ma60_position_coverage,
+        "board_day_change_resolved": board_day_change_resolved,
+        "board_day_change_coverage": board_day_change_coverage,
         "panel_gap_detected": bool(missing_trading_days),
         "panel_missing_trading_day_count": len(missing_trading_days),
         "panel_missing_trading_days": missing_trading_days[:20],

@@ -21,9 +21,12 @@ import hashlib
 import json
 import logging
 import re
+import threading
+import time
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait as _cf_wait
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from src.got.catalyst_config import (
     GLUE_EMBEDDING_API_KEY,
@@ -117,9 +120,7 @@ async def embed_texts(texts: list[str]) -> list[list[float]]:
 
     if not GLUE_EMBEDDING_API_KEY:
         raise RuntimeError("GLUE_EMBEDDING_API_KEY 未配置（L1 检索接地需要 embedding 服务）")
-    model_ref = GLUE_EMBEDDING_MODEL
-    if not re.match(r"^[\w-]+/", model_ref):
-        model_ref = f"openai/{model_ref}"  # OpenAI-compat 协议前缀
+    model_ref = _embedding_model_ref()
 
     vectors: list[list[float]] = []
     for i in range(0, len(texts), _EMBED_CHUNK):
@@ -148,6 +149,179 @@ async def embed_texts(texts: list[str]) -> list[list[float]]:
         if last_exc is not None:
             raise RuntimeError(f"embedding 调用失败: {last_exc}") from last_exc
     return vectors
+
+
+class EmbeddingDeadlineExceeded(RuntimeError):
+    """embedding 阶段超过 deadline / 被 cancel_event 取消。"""
+
+
+def _embedding_model_ref() -> str:
+    model_ref = GLUE_EMBEDDING_MODEL
+    if not re.match(r"^[\w-]+/", model_ref):
+        model_ref = f"openai/{model_ref}"  # OpenAI-compat 协议前缀
+    return model_ref
+
+
+def embed_texts_batch(
+    texts: list[str],
+    batch_size: int = 25,
+    max_workers: int = 4,
+    timeout: float = 10.0,
+    max_retries: int = 1,
+    deadline_monotonic: Optional[float] = None,
+    cancel_event: Optional[threading.Event] = None,
+    on_vectors: Optional[Callable[[list[str], list[list[float]]], None]] = None,
+) -> list[list[float]]:
+    """同步分块并发 embedding（Node 4 v3 用），带硬 deadline 与孤儿写保护。
+
+    - 过滤空文本后按 `batch_size` 分块，提交 `ThreadPoolExecutor`，结果按输入顺序返回；
+    - 每批单次调用失败最多 `max_retries` 次重试；
+    - `deadline_monotonic` 到期或单批超过 `timeout`：置位 `cancel_event`，
+      `executor.shutdown(wait=False, cancel_futures=True)` 并抛
+      `EmbeddingDeadlineExceeded`；
+    - 工作线程在 embedding 前/后检查 `cancel_event`，仅在未取消时调用
+      `on_vectors(batch_texts, vectors)`（缓存孤儿写保护）；
+    - 未配 key / 未安装 litellm 抛 `RuntimeError`（与 `embed_texts` 同口径）。
+    """
+    if batch_size <= 0:
+        raise ValueError("batch_size 必须为正整数")
+    if max_workers <= 0:
+        raise ValueError("max_workers 必须为正整数")
+    if cancel_event is None:
+        cancel_event = threading.Event()
+    source_texts = [t for t in texts if t and t.strip()]
+    if not source_texts:
+        return []
+    if cancel_event.is_set():
+        raise EmbeddingDeadlineExceeded("embedding 阶段已取消")
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        cancel_event.set()
+        raise EmbeddingDeadlineExceeded("embedding 阶段超过 deadline")
+    try:
+        import litellm  # noqa: PLC0415
+    except ImportError as e:
+        raise RuntimeError(f"litellm 不可用，无法计算 embedding: {e}") from e
+    if not GLUE_EMBEDDING_API_KEY:
+        raise RuntimeError("GLUE_EMBEDDING_API_KEY 未配置（L1 检索接地需要 embedding 服务）")
+    model_ref = _embedding_model_ref()
+    effective_batch_size = int(batch_size)
+    base_url = str(GLUE_EMBEDDING_BASE_URL or "").lower()
+    model_name = str(GLUE_EMBEDDING_MODEL or "").lower()
+    if "dashscope" in base_url or "aliyuncs.com" in base_url or "dashscope" in model_name:
+        # DashScope compatible-mode rejects embedding requests with >10 inputs
+        # (InternalError.Algo.InvalidParameter: batch size ... larger than 10).
+        effective_batch_size = min(effective_batch_size, _EMBED_CHUNK)
+    chunks = [
+        source_texts[i:i + effective_batch_size]
+        for i in range(0, len(source_texts), effective_batch_size)
+    ]
+
+    def _run_batch(batch_texts: list[str]) -> Optional[list[list[float]]]:
+        last_exc: Optional[Exception] = None
+        for attempt in range(max_retries + 1):
+            if cancel_event.is_set():
+                return None
+            call_timeout = timeout
+            if deadline_monotonic is not None:
+                remaining = deadline_monotonic - time.monotonic()
+                if remaining <= 0:
+                    return None
+                call_timeout = min(call_timeout, remaining)
+            try:
+                resp = litellm.embedding(
+                    model=model_ref,
+                    input=list(batch_texts),
+                    api_base=GLUE_EMBEDDING_BASE_URL,
+                    api_key=GLUE_EMBEDDING_API_KEY,
+                    encoding_format="float",
+                    timeout=call_timeout,
+                )
+                vectors = [list(d["embedding"]) for d in resp.data]
+                if len(vectors) != len(batch_texts):
+                    raise RuntimeError(
+                        f"embedding 返回数量不匹配（{len(vectors)} != {len(batch_texts)}）"
+                    )
+                last_exc = None
+                break
+            except Exception as e:  # noqa: BLE001
+                last_exc = e
+                logger.warning(
+                    f"[C-P13 L1] 批量 embedding 调用失败 (batch attempt {attempt + 1}): {e}"
+                )
+                if attempt >= max_retries:
+                    break
+                if cancel_event.is_set():
+                    return None
+                delay = 0.5
+                if deadline_monotonic is not None:
+                    remaining = deadline_monotonic - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                    delay = min(delay, remaining)
+                if cancel_event.wait(delay):
+                    return None
+        if last_exc is not None:
+            raise RuntimeError(f"embedding 调用失败: {last_exc}") from last_exc
+        if cancel_event.is_set():
+            return None
+        if on_vectors is not None:
+            # 再检查一次：从 embedding 返回后到回调写缓存之间可能刚好触发 deadline。
+            if not cancel_event.is_set():
+                on_vectors(list(batch_texts), vectors)
+        return vectors
+
+    results: list[Optional[list[list[float]]]] = [None] * len(chunks)
+    batch_started: dict[Future, float] = {}
+    executor = ThreadPoolExecutor(max_workers=max_workers)
+    try:
+        for idx, chunk in enumerate(chunks):
+            fut = executor.submit(_run_batch, chunk)
+            batch_started[fut] = time.monotonic()
+            results[idx] = None  # placeholder；完成时回填
+        # dict 按插入顺序与 chunk 顺序一致
+        futures_to_idx = {fut: i for i, fut in enumerate(batch_started)}
+        pending = set(batch_started)
+        while pending:
+            now = time.monotonic()
+            deadlines = [batch_started[fut] + timeout for fut in pending]
+            if deadline_monotonic is not None:
+                deadlines.append(deadline_monotonic)
+            next_deadline = min(deadlines)
+            if now >= next_deadline:
+                cancel_event.set()
+                executor.shutdown(wait=False, cancel_futures=True)
+                raise EmbeddingDeadlineExceeded("embedding 阶段超过 deadline")
+            done, pending = _cf_wait(
+                pending,
+                timeout=next_deadline - now,
+                return_when=FIRST_COMPLETED,
+            )
+            if not done:
+                cancel_event.set()
+                executor.shutdown(wait=False, cancel_futures=True)
+                raise EmbeddingDeadlineExceeded("embedding 阶段超过 deadline")
+            for fut in done:
+                try:
+                    vectors = fut.result()
+                except Exception as e:  # noqa: BLE001
+                    cancel_event.set()
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    raise RuntimeError(f"embedding 调用失败: {e}") from e
+                if vectors is None:
+                    cancel_event.set()
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    raise EmbeddingDeadlineExceeded("embedding 阶段被取消或超过 deadline")
+                results[futures_to_idx[fut]] = vectors
+        executor.shutdown(wait=True)
+    except EmbeddingDeadlineExceeded:
+        cancel_event.set()
+        executor.shutdown(wait=False, cancel_futures=True)
+        raise
+    except BaseException:
+        cancel_event.set()
+        executor.shutdown(wait=False, cancel_futures=True)
+        raise
+    return [vec for chunk_result in results if chunk_result for vec in chunk_result]
 
 
 def retrieve_topk(

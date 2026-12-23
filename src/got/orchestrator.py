@@ -86,6 +86,10 @@ def _run_node4_priced_in_pull(
         target_date,
         max_boards=max_boards,
         return_provider=return_provider,
+        exclude_cluster_ids=getattr(news_ctx, "macro_only_cluster_ids", ()),
+        exclude_normalized_titles=getattr(
+            news_ctx, "macro_only_normalized_titles", ()
+        ),
     )
 
 
@@ -212,9 +216,9 @@ class GOTOrchestrator:
         # NewsContext.board_ledger_evidence 供数旁路，fail-open。
         from src.got.catalyst_config import (
             GOT_NODE4_PULL_MAX_BOARDS,
-            GOT_NODE4_V2_ENABLED,
+            node4_mode,
         )
-        if GOT_NODE4_V2_ENABLED and not self.use_mock:
+        if node4_mode() != "v1" and not self.use_mock:
             try:
                 pull_summary = await asyncio.to_thread(
                     _run_node4_priced_in_pull,
@@ -234,10 +238,10 @@ class GOTOrchestrator:
 
         # Step 2.2（Phase 1）：Node 4 AI 新闻→K=30 板块归属（Node 2 后、Node 6/A6 前）
         # 默认关；供数旁路，失败 fail-open。证据只写 NewsContext，不改任何决策字段。
-        from src.got.catalyst_config import GOT_BOARD_NEWS_ATTRIBUTION, GOT_NODE4_V2_ENABLED
+        from src.got.catalyst_config import GOT_BOARD_NEWS_ATTRIBUTION, node4_mode
         v2_evidence = (
             getattr(news_ctx, "board_news_evidence", None)
-            if GOT_NODE4_V2_ENABLED else None
+            if node4_mode() != "v1" else None
         )
         if not isinstance(v2_evidence, dict):
             v2_evidence = {}

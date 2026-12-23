@@ -14,9 +14,13 @@ import logging
 import os
 import re
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from src.got.schemas import CatalystEvent, CatalystCalendar, NewsEvent
+from src.got.node4.normalization import (
+    infer_source_type as _infer_source_type,
+    normalize_title as _normalize_match_title,
+)
 from src.got.catalyst_config import (
     GLOBAL_TO_A_SHARE_MAP,
     CATALYST_WINDOW_DAYS,
@@ -344,6 +348,27 @@ def annotate_event_timing(
         event.days_to_event = days
         event.event_phase = _event_phase_for_distance(days)
     return events
+
+
+def _parse_json_str_list(value: Any) -> List[str]:
+    """解析 JSON 字符串列表（NULL/损坏 → 空列表；已是 list → 去空转字符串）。"""
+    if not value:
+        return []
+    if isinstance(value, (list, tuple)):
+        raw = value
+    else:
+        try:
+            raw = json.loads(value)
+        except (TypeError, ValueError):
+            return []
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: List[str] = []
+    for item in raw:
+        text = str(item).strip()
+        if text and text not in out:
+            out.append(text)
+    return out
 
 
 class CatalystCalendarBuilder:
@@ -1433,11 +1458,22 @@ class CatalystCalendarBuilder:
                 eff_tier = CATALYST_SOURCE_TIER.get(
                     event.source, event.evidence_tier or CATALYST_TIER_DEFAULT
                 )
+                # Node 4 v3 日历行按条目标注证据档（官媒/交易所/一手发布 confirmed），
+                # 其余 source 仍以静态 source→tier 表为准（不改变既有路由权重）。
+                if event.source == "node4_event" and event.evidence_tier in (
+                    "confirmed", "reported", "rumor",
+                ):
+                    eff_tier = event.evidence_tier
                 event.evidence_tier = eff_tier
                 # T5 扇出序列化（空列表 → NULL，表示未对齐）
                 sectors_payload = (
                     json.dumps(event.affected_sectors, ensure_ascii=False)
                     if event.affected_sectors else None
+                )
+                # Node 4 v3 日历契约列（空列表 → NULL）
+                matched_evidence_payload = (
+                    json.dumps(list(event.matched_evidence_ids), ensure_ascii=False)
+                    if event.matched_evidence_ids else None
                 )
                 # 查询是否已存在
                 existing = (
@@ -1463,6 +1499,11 @@ class CatalystCalendarBuilder:
                     existing.affected_sectors = sectors_payload
                     existing.evidence_tier = eff_tier
                     existing.source_url = event.source_url
+                    existing.is_scheduled = bool(event.is_scheduled)
+                    existing.is_quantified = bool(event.is_quantified)
+                    existing.schedule_basis = event.schedule_basis or None
+                    existing.last_matched_cluster_id = event.last_matched_cluster_id
+                    existing.matched_evidence_ids = matched_evidence_payload
                     # 缺陷②：不再刷新 expires_at——保留首次入库时的到期日，
                     # 使旧事件按原窗口自然过期（仅靠 INSERT 设定到期日）。
                     existing.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -1485,6 +1526,11 @@ class CatalystCalendarBuilder:
                         affected_sectors=sectors_payload,
                         evidence_tier=eff_tier,
                         source_url=event.source_url,
+                        is_scheduled=bool(event.is_scheduled),
+                        is_quantified=bool(event.is_quantified),
+                        schedule_basis=event.schedule_basis or None,
+                        last_matched_cluster_id=event.last_matched_cluster_id,
+                        matched_evidence_ids=matched_evidence_payload,
                         expires_at=_expiry_for(event, target_date),
                     )
                     session.add(new_record)
@@ -1523,13 +1569,12 @@ class CatalystCalendarBuilder:
             e.source for e in events
             if e.source in ("global_map", "global_manual", "llm_narrative")
         })
-        # 确定性来源无条件纳入（见 docstring 例外说明）
-        # node4_event（2026-10-22，伏通道补登 P6）：与 global_map/global_manual 同属确定性来源
-        # ——Node 4 事件不进本表（日历由 Node 4 侧构建），纳入只为「当日零 node4 产出」时
-        # 不会因未产出而跳过该来源的残留清理口径。
-        produced_sources = sorted(
-            set(produced_sources) | {"global_map", "global_manual", "node4_event"}
-        )
+        # 确定性来源无条件纳入（见 docstring 例外说明）。
+        # node4_event（Node 4 v3 日历写入）显式豁免自动残留清理：其行由 Node 4 全量簇匹配
+        # 维护，只按 expires_at < target_date 过期淘汰；不参与「本次未再生成」删除。
+        source_set = set(produced_sources) | {"global_map", "global_manual"}
+        source_set.discard("node4_event")
+        produced_sources = sorted(source_set)
         # 宏观日历退出是配置级动作：即使当轮日历零产出（下面 skip_stale_cleanup
         # 护栏会跳常规残留清理），存量 macro_rule 也必须清掉，不能等下一次有产出。
         macro_disabled = not GOT_MACRO_CALENDAR_ENABLED
@@ -1633,6 +1678,14 @@ class CatalystCalendarBuilder:
                     json.loads(r.affected_sectors)
                     if getattr(r, "affected_sectors", None) else []
                 ),
+                # Node 4 v3 日历契约列回读：legacy 行缺列/NULL → 默认值
+                is_scheduled=bool(getattr(r, "is_scheduled", False)),
+                is_quantified=bool(getattr(r, "is_quantified", False)),
+                schedule_basis=(getattr(r, "schedule_basis", None) or ""),
+                last_matched_cluster_id=getattr(r, "last_matched_cluster_id", None),
+                matched_evidence_ids=_parse_json_str_list(
+                    getattr(r, "matched_evidence_ids", None)
+                ),
             )
             for r in records
         ]
@@ -1685,4 +1738,502 @@ class CatalystCalendarBuilder:
             if key not in best or event.impact_level > best[key].impact_level:
                 best[key] = event
         return list(best.values())
+
+
+# =============================================================================
+# Node 4 v3.0 日历匹配 / 富化 / 新建（Phase 3 轨 B）
+# =============================================================================
+
+_CALENDAR_MATCH_COSINE_THRESHOLD = 0.82
+_CALENDAR_MATCH_TEXT_THRESHOLD = 0.50
+_V3_CONFIRMED_SOURCE_TYPES = frozenset({"gov", "stats", "announcement", "global_tech"})
+_V3_MACRO_SUBSTANTIVE_TIERS = frozenset({"L3", "L4"})
+_V3_IMPACT_BY_MAGNITUDE = {"L4": 3, "L3": 2, "L2": 1, "L1": 1}
+
+
+def _v3_text(value: Any) -> str:
+    return str(value or "").strip()
+
+
+def _v3_unique_strs(value: Any) -> List[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        items: List[Any] = [value]
+    elif isinstance(value, Mapping):
+        items = list(value.values())
+    else:
+        try:
+            items = list(value)
+        except TypeError:
+            items = [value]
+    out: List[str] = []
+    for item in items:
+        text = _v3_text(item)
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
+def _v3_confidence(value: Any, default: float = 0.0) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return max(0.0, min(1.0, float(default)))
+    if number != number:  # NaN
+        return max(0.0, min(1.0, float(default)))
+    return max(0.0, min(1.0, number))
+
+
+def _v3_cosine_similarity(a: Any, b: Any) -> float:
+    try:
+        va = [float(x) for x in a]
+        vb = [float(x) for x in b]
+    except (TypeError, ValueError):
+        return 0.0
+    if not va or len(va) != len(vb):
+        return 0.0
+    dot = 0.0
+    norm_a = 0.0
+    norm_b = 0.0
+    for x, y in zip(va, vb):
+        if x != x or y != y:
+            return 0.0
+        dot += x * y
+        norm_a += x * x
+        norm_b += y * y
+    if norm_a <= 0.0 or norm_b <= 0.0:
+        return 0.0
+    return dot / ((norm_a ** 0.5) * (norm_b ** 0.5))
+
+
+def _v3_jaccard_similarity(a: str, b: str) -> float:
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    bigrams_a = {a[i:i + 2] for i in range(len(a) - 1)}
+    bigrams_b = {b[i:i + 2] for i in range(len(b) - 1)}
+    if not bigrams_a or not bigrams_b:
+        return 0.0
+    return len(bigrams_a & bigrams_b) / len(bigrams_a | bigrams_b)
+
+
+def _v3_event_match_text(event: CatalystEvent) -> str:
+    source_news = _normalize_match_title(getattr(event, "source_news", "") or "")
+    if source_news:
+        return source_news
+    return _normalize_match_title(
+        f"{getattr(event, 'title', '') or ''} {getattr(event, 'sector', '') or ''}"
+    )
+
+
+def _v3_event_embedding(event: CatalystEvent, index: int, event_embeddings: Any) -> Any:
+    if event_embeddings is None:
+        return None
+    if isinstance(event_embeddings, Mapping):
+        return event_embeddings.get(event.event_id)
+    if isinstance(event_embeddings, Sequence) and not isinstance(
+        event_embeddings, (str, bytes)
+    ):
+        if 0 <= index < len(event_embeddings):
+            return event_embeddings[index]
+    return None
+
+
+def match_calendar_event(
+    text: Any,
+    existing_events: Optional[Sequence[CatalystEvent]],
+    *,
+    cluster_embedding: Optional[Sequence[float]] = None,
+    event_embeddings: Any = None,
+) -> Optional[CatalystEvent]:
+    """全量簇 → 已有 CatalystEvent 匹配。
+
+    优先复用聚类 embedding 余弦相似度（阈值 0.82）；无可比 embedding 时降级为
+    归一化标题 Jaccard（char bigram，阈值 0.50）。事件侧文本优先
+    ``normalize_title(source_news)``，为空回退 ``normalize_title(f"{title} {sector}")``。
+    仅按标题/行业文本匹配，不使用 ``board_code``。
+    """
+    events = [event for event in (existing_events or []) if event is not None]
+    if not events:
+        return None
+
+    if cluster_embedding is not None and event_embeddings:
+        best_event: Optional[CatalystEvent] = None
+        best_score = -1.0
+        any_vector = False
+        for index, event in enumerate(events):
+            vector = _v3_event_embedding(event, index, event_embeddings)
+            if vector is None:
+                continue
+            any_vector = True
+            score = _v3_cosine_similarity(cluster_embedding, vector)
+            if score >= _CALENDAR_MATCH_COSINE_THRESHOLD and score > best_score:
+                best_score = score
+                best_event = event
+        if any_vector:
+            return best_event
+
+    normalized = _normalize_match_title(text or "")
+    if not normalized:
+        return None
+    best_event = None
+    best_score = 0.0
+    for event in events:
+        candidate = _v3_event_match_text(event)
+        if not candidate:
+            continue
+        score = _v3_jaccard_similarity(normalized, candidate)
+        if score >= _CALENDAR_MATCH_TEXT_THRESHOLD and score > best_score:
+            best_score = score
+            best_event = event
+    return best_event
+
+
+def enrich_existing_event(
+    existing_event: CatalystEvent, v3_event: Mapping[str, Any]
+) -> CatalystEvent:
+    """用命中的 v3 簇富化已有日历事件（返回副本，不改原对象）。
+
+    更新 ``source_news``（非空 title）、``source_url``（存在时）、
+    ``confidence = max(old, raw)``、``last_matched_cluster_id``、
+    ``matched_evidence_ids`` 与 ``is_scheduled/is_quantified/schedule_basis``（提供时）；
+    保留 ``event_id / event_date / sector / direction``。
+    """
+    raw = v3_event if isinstance(v3_event, Mapping) else {}
+    updates: Dict[str, Any] = {}
+
+    title = _v3_text(raw.get("title")) or _v3_text(raw.get("source_news"))
+    if title:
+        updates["source_news"] = title
+
+    source_url = _v3_text(raw.get("source_url")) or _v3_text(raw.get("url"))
+    if source_url:
+        updates["source_url"] = source_url
+
+    if raw.get("confidence") is not None:
+        old_confidence = _v3_confidence(getattr(existing_event, "confidence", 0.0), 0.0)
+        new_confidence = _v3_confidence(raw.get("confidence"), old_confidence)
+        updates["confidence"] = max(old_confidence, new_confidence)
+
+    cluster_id = _v3_text(raw.get("cluster_id"))
+    if cluster_id:
+        updates["last_matched_cluster_id"] = cluster_id
+
+    if "evidence_ids" in raw and raw.get("evidence_ids") is not None:
+        updates["matched_evidence_ids"] = _v3_unique_strs(raw.get("evidence_ids"))
+
+    if raw.get("is_scheduled") is not None:
+        updates["is_scheduled"] = bool(raw.get("is_scheduled"))
+    if raw.get("is_quantified") is not None:
+        updates["is_quantified"] = bool(raw.get("is_quantified"))
+    schedule_basis = _v3_text(raw.get("schedule_basis"))
+    if schedule_basis:
+        updates["schedule_basis"] = schedule_basis
+
+    return existing_event.model_copy(update=updates)
+
+
+def _v3_parse_event_date(value: Any) -> Optional[date]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = _v3_text(value)
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        pass
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).date()
+    except ValueError:
+        return None
+
+
+def _v3_representative_title(raw: Mapping[str, Any]) -> str:
+    for key in (
+        "source_news",
+        "representative_title",
+        "first_title",
+        "cluster_representative_title",
+    ):
+        text = _v3_text(raw.get(key))
+        if text:
+            return text
+    for key in ("titles", "member_titles"):
+        value = raw.get(key)
+        if isinstance(value, str):
+            text = _v3_text(value)
+            if text:
+                return text
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                text = _v3_text(item)
+                if text:
+                    return text
+    return ""
+
+
+def _v3_is_macro_policy(raw: Mapping[str, Any]) -> bool:
+    return _v3_text(raw.get("event_bucket")).lower() == "macro_policy"
+
+
+def _v3_category_tag(raw: Mapping[str, Any], title: str) -> str:
+    bucket = _v3_text(raw.get("event_bucket")).lower()
+    event_type = _v3_text(raw.get("event_type")).lower()
+    haystack = f"{title} {_v3_text(raw.get('summary'))}"
+    if bucket == "macro_policy" or event_type in ("macro", "policy", "meeting"):
+        return "binary"
+    if any(
+        keyword in haystack
+        for keyword in ("发布会", "政策", "会议", "表决", "听证", "宏观")
+    ):
+        return "binary"
+    return "drift"
+
+
+def _v3_direction(raw: Mapping[str, Any]) -> str:
+    direction = _v3_text(raw.get("direction")).lower()
+    if direction in ("positive", "negative", "binary"):
+        return direction
+    if direction == "neutral":
+        # 中性政策/会议类事件按二元事件处理
+        return "binary"
+    return "positive"
+
+
+def _v3_event_type(raw: Mapping[str, Any], source_type: str) -> str:
+    if _v3_is_macro_policy(raw):
+        return "macro"
+    if source_type in ("global_tech", "global"):
+        return "global"
+    return "narrative"
+
+
+def _v3_impact_level(raw: Mapping[str, Any]) -> int:
+    magnitude = _v3_text(raw.get("magnitude_tier")).upper()
+    return _V3_IMPACT_BY_MAGNITUDE.get(magnitude, 1)
+
+
+def _v3_evidence_tier(raw: Mapping[str, Any], source_type: str) -> str:
+    effective = source_type or _infer_source_type(raw.get("source")).lower()
+    if effective in _V3_CONFIRMED_SOURCE_TYPES:
+        return "confirmed"
+    return "reported"
+
+
+def _v3_build_calendar_event(
+    raw: Mapping[str, Any], event_date: date
+) -> Optional[CatalystEvent]:
+    title = _v3_text(raw.get("title")) or _v3_text(raw.get("summary"))
+    if not title:
+        return None
+    cluster_id = _v3_text(raw.get("cluster_id"))
+    if not cluster_id:
+        return None
+
+    board_codes = _v3_unique_strs(raw.get("board_codes"))
+    board_names_raw = raw.get("board_names")
+    board_names: Dict[str, str] = {}
+    if isinstance(board_names_raw, Mapping):
+        for code, name in board_names_raw.items():
+            code_text = _v3_text(code)
+            name_text = _v3_text(name)
+            if code_text and name_text:
+                board_names[code_text] = name_text
+    primary_board = _v3_text(raw.get("event_primary_board")) or (
+        board_codes[0] if board_codes else ""
+    )
+    bucket = _v3_text(raw.get("event_bucket")).lower()
+    is_macro_row = bucket == "macro_policy" and not board_codes
+
+    sector_name = board_names.get(primary_board, "") if primary_board else ""
+    if not sector_name:
+        if board_names:
+            sector_name = next(iter(board_names.values()))
+        elif is_macro_row:
+            sector_name = "宏观"
+        elif primary_board:
+            sector_name = primary_board
+        else:
+            sector_name = "宏观" if _v3_is_macro_policy(raw) else "未映射"
+
+    affected_sectors = (
+        [] if is_macro_row else list(dict.fromkeys(board_names.values()))
+    )
+    source_type = _v3_text(raw.get("source_type")).lower()
+    if not source_type:
+        source_type = _infer_source_type(raw.get("source")).lower()
+
+    source_news = _v3_representative_title(raw) or title
+    consensus = _v3_text(raw.get("consensus_expectation")) or title
+    return CatalystEvent(
+        event_id=f"node4:{cluster_id}:{event_date.isoformat()}",
+        event_date=event_date,
+        event_type=_v3_event_type(raw, source_type),
+        title=title,
+        sector=sector_name,
+        board_code=None if is_macro_row else (primary_board or None),
+        impact_level=_v3_impact_level(raw),
+        direction=_v3_direction(raw),
+        confidence=_v3_confidence(raw.get("confidence"), 0.0),
+        consensus_expectation=consensus,
+        source="node4_event",
+        category_tag=_v3_category_tag(raw, title),
+        is_global=source_type == "global_tech",
+        source_news=source_news,
+        evidence_tier=_v3_evidence_tier(raw, source_type),
+        source_url=_v3_text(raw.get("source_url")) or _v3_text(raw.get("url")) or None,
+        affected_sectors=affected_sectors,
+        is_scheduled=True,
+        is_quantified=bool(raw.get("is_quantified")),
+        schedule_basis=_v3_text(raw.get("schedule_basis")) or "llm_narrative",
+        last_matched_cluster_id=cluster_id,
+        matched_evidence_ids=_v3_unique_strs(raw.get("evidence_ids")),
+    )
+
+
+def _v3_replace_event(events: List[CatalystEvent], replacement: CatalystEvent) -> None:
+    for index, item in enumerate(events):
+        if item.event_id == replacement.event_id:
+            events[index] = replacement
+            return
+    events.append(replacement)
+
+
+def apply_v3_calendar_events(
+    events: Optional[Sequence[Mapping[str, Any]]],
+    *,
+    target_date: date,
+    bar_complete: bool = True,
+    existing_events: Optional[Sequence[CatalystEvent]] = None,
+    builder: Any = None,
+) -> Dict[str, Any]:
+    """应用 Node 4 v3 全量簇到催化剂日历（轨 B）。
+
+    - 全量簇匹配已有日历（标题/行业文本，不使用 ``board_code``）：命中即富化并回写；
+    - 未命中且 ``is_scheduled``、明确未来日期（``event_date > target_date``）、
+      非 ``macro_only``、满足板块或 L3/L4 实质宏观政策 → 新建 ``node4_event`` 行；
+    - 持久化复用 ``builder._save_events``；异常 fail-open 返回 ``status="degraded"``；
+    - ``priced_in_watch`` 仅 trace：``is_scheduled`` 且相位 ``landing``。
+    """
+    summary: Dict[str, Any] = {
+        "status": "ok",
+        "created": 0,
+        "enriched": 0,
+        "skipped_existing": 0,
+        "skipped_macro_only": 0,
+        "skipped_no_future_date": 0,
+        "priced_in_watch": [],
+    }
+    if isinstance(target_date, datetime):
+        target_date = target_date.date()
+    if not isinstance(target_date, date):
+        summary["status"] = "degraded"
+        logger.warning("[CatalystCalendar] v3 日历应用缺少合法 target_date（已降级跳过）")
+        return summary
+
+    active_builder = builder
+    try:
+        if existing_events is None:
+            if active_builder is None:
+                active_builder = CatalystCalendarBuilder()
+            current_existing = list(active_builder._load_active_events(target_date) or [])
+        else:
+            current_existing = [event for event in existing_events if event is not None]
+
+        existing_by_id = {event.event_id: event for event in current_existing}
+        enriched_by_id: Dict[str, CatalystEvent] = {}
+        created_events: List[CatalystEvent] = []
+        created_ids: Set[str] = set()
+        priced_seen: Set[Tuple[str, str]] = set()
+
+        for raw in events or []:
+            if not isinstance(raw, Mapping):
+                continue
+            cluster_id = _v3_text(raw.get("cluster_id"))
+            raw_date = _v3_parse_event_date(raw.get("event_date"))
+            is_scheduled = bool(raw.get("is_scheduled"))
+
+            if is_scheduled and raw_date is not None and cluster_id:
+                days = _signed_trading_day_distance(target_date, raw_date)
+                phase = _event_phase_for_distance(days)
+                if phase == "landing":
+                    dedupe_key = (cluster_id, raw_date.isoformat())
+                    if dedupe_key not in priced_seen:
+                        priced_seen.add(dedupe_key)
+                        summary["priced_in_watch"].append({
+                            "cluster_id": cluster_id,
+                            "event_date": raw_date.isoformat(),
+                            "event_phase": phase,
+                        })
+
+            match_text = (
+                _v3_text(raw.get("title"))
+                or _v3_text(raw.get("source_news"))
+                or _v3_text(raw.get("summary"))
+            )
+            matched = match_calendar_event(match_text, current_existing)
+            if matched is not None:
+                enriched = enrich_existing_event(matched, raw)
+                _v3_replace_event(current_existing, enriched)
+                existing_by_id[enriched.event_id] = enriched
+                if matched.event_id in created_ids:
+                    _v3_replace_event(created_events, enriched)
+                else:
+                    enriched_by_id[enriched.event_id] = enriched
+                if is_scheduled:
+                    summary["skipped_existing"] += 1
+                continue
+
+            if not is_scheduled:
+                continue
+            if raw_date is None or raw_date <= target_date:
+                summary["skipped_no_future_date"] += 1
+                continue
+            if _v3_text(raw.get("relevance_tier")).lower() == "macro_only":
+                summary["skipped_macro_only"] += 1
+                continue
+
+            board_codes = _v3_unique_strs(raw.get("board_codes"))
+            bucket = _v3_text(raw.get("event_bucket")).lower()
+            magnitude = _v3_text(raw.get("magnitude_tier")).upper()
+            substantive_macro = (
+                bucket == "macro_policy" and magnitude in _V3_MACRO_SUBSTANTIVE_TIERS
+            )
+            if not board_codes and not substantive_macro:
+                continue
+
+            new_event = _v3_build_calendar_event(raw, raw_date)
+            if new_event is None:
+                continue
+            if new_event.event_id in existing_by_id or new_event.event_id in created_ids:
+                summary["skipped_existing"] += 1
+                continue
+            created_ids.add(new_event.event_id)
+            created_events.append(new_event)
+            existing_by_id[new_event.event_id] = new_event
+            current_existing.append(new_event)
+
+        annotate_event_timing(created_events, target_date)
+        summary["created"] = len(created_events)
+        summary["enriched"] = len(enriched_by_id)
+
+        to_save: List[CatalystEvent] = list(enriched_by_id.values()) + [
+            event for event in created_events if event.event_id not in enriched_by_id
+        ]
+        if to_save:
+            if active_builder is None:
+                active_builder = CatalystCalendarBuilder()
+            active_builder._save_events(to_save, target_date, bar_complete=bar_complete)
+        return summary
+    except Exception as exc:
+        logger.warning("[CatalystCalendar] v3 日历应用失败（已降级）: %s", exc)
+        summary["status"] = "degraded"
+        return summary
 

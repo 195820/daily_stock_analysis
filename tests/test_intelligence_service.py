@@ -433,14 +433,19 @@ class TestConvenienceFunctions:
         """W1：无既有源时注册全部内建模板 + P1-2 权威 RSS 源"""
         from src.got.intelligence_service import (
             initialize_builtin_sources, NEWSNOW_TEMPLATES, RSS_BUILTIN_SOURCES,
+            RSS_GLOBAL_TECH_SOURCES,
         )
         mock_service = MagicMock()
         mock_service.list_sources.return_value = {"sources": [], "total": 0}
         mock_get_service.return_value = mock_service
         registered = initialize_builtin_sources()
         assert mock_service.register_newsnow_source.call_count == len(NEWSNOW_TEMPLATES)
-        assert mock_service.register_rss_source.call_count == len(RSS_BUILTIN_SOURCES)
-        assert registered == len(NEWSNOW_TEMPLATES) + len(RSS_BUILTIN_SOURCES)
+        assert mock_service.register_rss_source.call_count == (
+            len(RSS_BUILTIN_SOURCES) + len(RSS_GLOBAL_TECH_SOURCES)
+        )
+        assert registered == (
+            len(NEWSNOW_TEMPLATES) + len(RSS_BUILTIN_SOURCES) + len(RSS_GLOBAL_TECH_SOURCES)
+        )
 
     @patch("src.got.intelligence_service.get_intelligence_service")
     def test_initialize_builtin_sources_skips_existing(self, mock_get_service):
@@ -449,12 +454,13 @@ class TestConvenienceFunctions:
 
         from src.got.intelligence_service import (
             initialize_builtin_sources, NEWSNOW_TEMPLATES, RSS_BUILTIN_SOURCES,
+            RSS_GLOBAL_TECH_SOURCES,
         )
         mock_service = MagicMock()
         existing = [{"source_id": f"newsnow-{tid}"} for tid in NEWSNOW_TEMPLATES]
         existing += [
             {"source_id": f"rss-{hashlib.md5(src['url'].encode()).hexdigest()[:12]}"}
-            for src in RSS_BUILTIN_SOURCES
+            for src in RSS_BUILTIN_SOURCES + RSS_GLOBAL_TECH_SOURCES
         ]
         mock_service.list_sources.return_value = {"sources": existing, "total": len(existing)}
         mock_get_service.return_value = mock_service

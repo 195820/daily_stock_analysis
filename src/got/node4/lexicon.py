@@ -105,7 +105,47 @@ COMMODITY_BOARD_KEYWORDS: dict[str, list[str]] = {
     "棉花": ["纺织", "种植"],
     "生猪": ["养殖", "猪肉"],
     "豆粕": ["饲料", "农业"],
+    "棕榈油": ["食品", "食用油", "油脂", "农产品"],
 }
+
+#: 隔夜 CLS 回溯保留词：海外科技龙头/宏观政策/灾害与供给冲击。
+#: 规则仅用于回溯过滤，不改变正文与 buckets 归属判定。
+_OVERNIGHT_IMPORTANT_KEYWORDS: tuple[str, ...] = (
+    "openai", "gpt", "chatgpt", "anthropic", "claude", "nvidia", "英伟达",
+    "google", "deepmind", "gemini", "meta", "llama", "microsoft", "微软",
+    "techcrunch", "机器人", "灵巧操作", "具身智能", "人形机器人", "开源",
+    "芯片", "半导体", "光刻", "hbm", "算力", "数据中心", "人工智能",
+    "美联储", "欧洲央行", "日本央行", "降息", "加息", "利率", "通胀", "cpi",
+    "非农", "关税", "制裁", "出口管制", "实体清单", "OPEC", "减产", "增产",
+    "库存", "原油", "天然气", "黄金", "铜", "稀土", "锂",
+    "地震", "台风", "暴雨", "洪涝", "干旱", "海啸", "火山", "罢工",
+    "事故", "爆炸", "停产", "断供", "港口", "航运", "停航",
+)
+
+#: NoisePenalty 档位（用于 BurstScore 乘性降噪；常量在 lexicon 单一维护）。
+NOISE_PENALTY_VALUES: dict[str, float] = {
+    "normal": 1.0,
+    "unsplittable_digest": 0.2,
+    "limit_up_rerun": 0.2,
+    "lhb_flow": 0.2,
+    "institution_forecast": 0.3,
+    "entertainment": 0.0,
+}
+
+_NOISE_LIMIT_UP_RERUN_TERMS: tuple[str, ...] = (
+    "涨停复盘", "涨停分析", "涨停板复盘", "连板复盘", "涨幅榜",
+)
+_NOISE_LHB_TERMS: tuple[str, ...] = (
+    "龙虎榜", "席位买入", "席位卖出", "营业部买入", "营业部卖出",
+)
+_NOISE_INSTITUTION_FORECAST_TERMS: tuple[str, ...] = (
+    "机构预测", "机构预计", "机构看高", "目标价", "远期预测",
+    "未来三年", "2028年", "2030年", "长期空间",
+)
+_NOISE_ENTERTAINMENT_TERMS: tuple[str, ...] = (
+    "娱乐", "明星", "综艺", "电影", "电视剧", "演唱会", "票房",
+    "体育", "足球", "篮球", "奥运", "冠军", "明星八卦", "热搜",
+)
 
 # 结构化公告事件类型 → 标题关键词（announcements.py 按声明序首个命中定性）。
 ANNOUNCEMENT_EVENT_TYPES: dict[str, tuple[str, ...]] = {
@@ -316,6 +356,52 @@ def _contains_any(text: str, keywords: Iterable[str]) -> bool:
     return any(keyword and keyword in text for keyword in keywords)
 
 
+def is_overnight_important(title: str, snippet: str = "", level: str = "") -> bool:
+    """隔夜 CLS 回溯过滤：``level == A`` 或命中海外科技/宏观/灾害词典。"""
+    if str(level or "").strip().upper() == "A":
+        return True
+    text = f"{title or ''} {snippet or ''}".lower()
+    return _contains_any(text, _OVERNIGHT_IMPORTANT_KEYWORDS)
+
+
+def classify_noise_penalty(
+    title: str,
+    *,
+    is_digest: bool = False,
+    source: str = "",
+    snippet: str = "",
+) -> tuple[str, float]:
+    """返回 ``(label, NoisePenalty)``：常规一手 1.0，其余按档位降权。"""
+    text = f"{title or ''} {snippet or ''}".lower()
+    source_text = str(source or "").strip().lower()
+    if is_digest:
+        return "unsplittable_digest", NOISE_PENALTY_VALUES["unsplittable_digest"]
+    if source_text in {"weibo", "baidu", "toutiao", "douyin", "bilibili", "zhihu"}:
+        return "entertainment", NOISE_PENALTY_VALUES["entertainment"]
+    if _contains_any(text, _NOISE_ENTERTAINMENT_TERMS):
+        return "entertainment", NOISE_PENALTY_VALUES["entertainment"]
+    if _contains_any(text, _NOISE_LIMIT_UP_RERUN_TERMS):
+        return "limit_up_rerun", NOISE_PENALTY_VALUES["limit_up_rerun"]
+    if _contains_any(text, _NOISE_LHB_TERMS):
+        return "lhb_flow", NOISE_PENALTY_VALUES["lhb_flow"]
+    if _contains_any(text, _NOISE_INSTITUTION_FORECAST_TERMS):
+        return "institution_forecast", NOISE_PENALTY_VALUES["institution_forecast"]
+    return "normal", NOISE_PENALTY_VALUES["normal"]
+
+
+def noise_penalty(
+    title: str,
+    *,
+    is_digest: bool = False,
+    source: str = "",
+    snippet: str = "",
+) -> float:
+    """``NoisePenalty`` 数值快捷入口（常规 1.0 / 0.3 / 0.2 / 0.0）。"""
+    return classify_noise_penalty(
+        title, is_digest=is_digest, source=source, snippet=snippet,
+    )[1]
+
+
 def is_macro_digest_title(title: str) -> bool:
     """标题级噪声判定：宏观/大盘复述稿或问询函程序性回复（纯文本，无 IO）。"""
     text = str(title or "")
@@ -389,9 +475,13 @@ __all__ = [
     "ANNOUNCEMENT_EVENT_TYPES",
     "BUCKET_KEYS",
     "COMMODITY_BOARD_KEYWORDS",
+    "NOISE_PENALTY_VALUES",
     "announcement_event_type",
     "classify_event_bucket",
+    "classify_noise_penalty",
     "detect_direction",
     "is_commodity_price_digest_title",
     "is_macro_digest_title",
+    "is_overnight_important",
+    "noise_penalty",
 ]

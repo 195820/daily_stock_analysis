@@ -39,9 +39,11 @@ import hashlib
 import json
 import logging
 import re
+import sqlite3
+import threading
 import time
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -55,10 +57,20 @@ from src.got.catalyst_config import (
     GOT_NEWS_TRACE_ROOT,
     INDUSTRY_RECALL_KEYWORDS,
 )
-from src.got.glue_pipeline import _cache_key, _load_embed_cache, embed_texts
+from src.got.glue_pipeline import (
+    EmbeddingDeadlineExceeded,
+    _cache_key,
+    _load_embed_cache,
+    embed_texts,
+    embed_texts_batch,
+)
 
 logger = logging.getLogger(__name__)
 
+# Node 4 v3 embedding 阶段硬超时（秒）
+EMBED_STAGE_DEADLINE_S = 15.0
+# Node 4 v3 跨日 embedding 缓存（SQLite；键 sha1(text)，按 last_access_date 淘汰 30 天）
+EMBED_CACHE_V3_PATH = Path("data/got_node4/embed_cache_v3.sqlite")
 # 聚类阈值：cosine 0.78 ≈ 同题改写/跨源转载（标题级 embedding 经验区间）
 COSINE_CLUSTER_THRESHOLD = 0.78
 # embedding 不可用时的 Jaccard bigram 兜底阈值（与 news_feeds 跨源确认同口径）
@@ -855,6 +867,251 @@ def _assemble_shortlist(
 # =============================================================================
 # Step 5: 唯一 async 编排入口
 # =============================================================================
+
+class EmbedCacheV3:
+    """Node 4 v3 跨日 embedding 缓存（SQLite，线程安全）。
+
+    schema: `embeddings(key TEXT PK, embedding TEXT, last_access_date TEXT)`；
+    `key = sha1(text)`，`embedding` 为 JSON 数组，`last_access_date` 为 `YYYY-MM-DD`。
+    每次操作使用独立连接 + 进程内锁，避免多线程共享连接与 Windows 文件句柄残留。
+    """
+
+    def __init__(self, path: Optional[Any] = None, *, cache_path: Optional[Any] = None) -> None:
+        if path is None:
+            path = cache_path
+        self.path = Path(path) if path is not None else EMBED_CACHE_V3_PATH
+        self._lock = threading.RLock()
+        self._ensure_schema()
+
+    @staticmethod
+    def _key(text: str) -> str:
+        return hashlib.sha1(text.encode("utf-8")).hexdigest()
+
+    def _connect(self) -> sqlite3.Connection:
+        return sqlite3.connect(str(self.path), timeout=5.0)
+
+    def _ensure_schema(self) -> None:
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS embeddings ("
+                    "key TEXT PRIMARY KEY, "
+                    "embedding TEXT NOT NULL, "
+                    "last_access_date TEXT NOT NULL)"
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def get_many(self, texts: Sequence[str]) -> Dict[str, List[float]]:
+        unique = [t for t in dict.fromkeys(texts or []) if t]
+        if not unique:
+            return {}
+        key_to_text: Dict[str, str] = {}
+        for text in unique:
+            key_to_text.setdefault(self._key(text), text)
+        keys = list(key_to_text)
+        today = date.today().isoformat()
+        found: Dict[str, List[float]] = {}
+        with self._lock:
+            conn = self._connect()
+            try:
+                touched: List[str] = []
+                for i in range(0, len(keys), 500):
+                    chunk = keys[i:i + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        f"SELECT key, embedding FROM embeddings WHERE key IN ({placeholders})",
+                        chunk,
+                    ).fetchall()
+                    for key, raw in rows:
+                        try:
+                            vec = json.loads(raw)
+                        except (TypeError, ValueError):
+                            continue
+                        if not isinstance(vec, list):
+                            continue
+                        found[key_to_text[key]] = [float(v) for v in vec]
+                        touched.append(key)
+                if touched:
+                    conn.executemany(
+                        "UPDATE embeddings SET last_access_date=? WHERE key=?",
+                        [(today, key) for key in touched],
+                    )
+                    conn.commit()
+            finally:
+                conn.close()
+        return {text: found[text] for text in unique if text in found}
+
+    def put_many(self, mapping: Dict[str, Sequence[float]]) -> None:
+        if not mapping:
+            return
+        today = date.today().isoformat()
+        rows = [
+            (self._key(text), json.dumps(list(vector)), today)
+            for text, vector in mapping.items()
+            if text
+        ]
+        if not rows:
+            return
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.executemany(
+                    "INSERT INTO embeddings(key, embedding, last_access_date) VALUES(?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET "
+                    "embedding=excluded.embedding, last_access_date=excluded.last_access_date",
+                    rows,
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def evict_older_than(self, days: int = 30) -> int:
+        cutoff = (date.today() - timedelta(days=max(0, int(days)))).isoformat()
+        with self._lock:
+            conn = self._connect()
+            try:
+                cursor = conn.execute(
+                    "DELETE FROM embeddings WHERE last_access_date < ?", (cutoff,),
+                )
+                conn.commit()
+                return int(cursor.rowcount or 0)
+            finally:
+                conn.close()
+
+
+def embed_texts_cached_v3(
+    texts: Sequence[str],
+    *,
+    cache_path: Optional[Any] = None,
+    deadline_seconds: Optional[float] = EMBED_STAGE_DEADLINE_S,
+    batch_size: int = 25,
+    max_workers: int = 4,
+    timeout: float = 10.0,
+    max_retries: int = 1,
+    max_miss: Optional[int] = 300,
+) -> tuple[Dict[str, List[float]], Dict[str, Any]]:
+    """Node 4 v3 的 embedding 阶段：跨日 SQLite 缓存 + 分块并发 + 15s 硬 deadline。
+
+    返回 `(vectors_by_text, stats)`：
+    - `vectors_by_text` 仅含可用文本的向量（缓存命中 + 本次在 deadline 内成功嵌入），
+      输入顺序与调用方一致；
+    - `stats` 含 `cache_hits / misses / embedded / cancelled / deadline_exceeded / skipped`；
+    - 未命中文本仅在调用方顺序前 `max_miss` 条窗口内选取（调用方按 `published_at` 倒序传入）；
+      窗口内已缓存时不向更早文本补嵌，确保跨日预热缓存可真正降低延迟；
+    - 超时/缺 key/网络错误均 fail-open：返回已有部分，不抛异常；
+    - 只有未取消时 `on_vectors` 才写缓存（防超时后孤儿写盘污染跨日缓存）。
+    """
+    stats: Dict[str, Any] = {
+        "cache_hits": 0,
+        "misses": 0,
+        "embedded": 0,
+        "cancelled": 0,
+        "deadline_exceeded": 0,
+        "skipped": 0,
+    }
+    unique = [t for t in dict.fromkeys(texts or []) if t and t.strip()]
+    if not unique:
+        return {}, stats
+
+    cache: Optional[EmbedCacheV3]
+    try:
+        cache = EmbedCacheV3(cache_path)
+    except Exception as exc:  # noqa: BLE001 —— 缓存不可用不影响本次嵌入
+        logger.warning("[Node 4 v3] embedding 缓存不可用（fail-open）: %s", exc)
+        cache = None
+
+    cached: Dict[str, List[float]] = {}
+    if cache is not None:
+        try:
+            cache.evict_older_than(30)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[Node 4 v3] embedding 缓存淘汰失败（已忽略）: %s", exc)
+        try:
+            cached = cache.get_many(unique)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[Node 4 v3] embedding 缓存读取失败（已忽略）: %s", exc)
+
+    missing = [text for text in unique if text not in cached]
+    stats["cache_hits"] = len(cached)
+    stats["misses"] = len(missing)
+    if max_miss is not None:
+        miss_budget = max(0, int(max_miss))
+        # 只优先嵌入最新窗口（调用方按 published_at 倒序传入）内的未命中项；
+        # 若窗口内已命中缓存，不再向更早文本补嵌，避免预热缓存失效。
+        recent_window = unique[:miss_budget]
+        selected = [text for text in recent_window if text not in cached]
+    else:
+        selected = list(missing)
+    stats["skipped"] = len(missing) - len(selected)
+
+    produced: Dict[str, List[float]] = {}
+    if selected:
+        cancel_event = threading.Event()
+        produced_lock = threading.Lock()
+
+        def _on_vectors(batch_texts: Sequence[str], vectors: Sequence[Sequence[float]]) -> None:
+            # 二次检查取消标志：deadline 触发后绝不写缓存/不采纳返回向量。
+            if cancel_event.is_set():
+                return
+            mapping = {
+                text: [float(x) for x in vector]
+                for text, vector in zip(batch_texts, vectors)
+            }
+            with produced_lock:
+                if cancel_event.is_set():
+                    return
+                produced.update(mapping)
+            if cache is not None and not cancel_event.is_set():
+                try:
+                    cache.put_many(mapping)
+                except Exception as exc:  # noqa: BLE001 —— 缓存写失败不影响本次结果
+                    logger.warning("[Node 4 v3] embedding 缓存写入失败（已忽略）: %s", exc)
+
+        deadline = (
+            time.monotonic() + deadline_seconds
+            if deadline_seconds is not None
+            else None
+        )
+        try:
+            result = embed_texts_batch(
+                selected,
+                batch_size=batch_size,
+                max_workers=max_workers,
+                timeout=timeout,
+                max_retries=max_retries,
+                deadline_monotonic=deadline,
+                cancel_event=cancel_event,
+                on_vectors=_on_vectors,
+            )
+            if (
+                result is not None
+                and len(result) == len(selected)
+                and not cancel_event.is_set()
+            ):
+                with produced_lock:
+                    for text, vector in zip(selected, result):
+                        produced.setdefault(text, [float(x) for x in vector])
+        except EmbeddingDeadlineExceeded as exc:
+            stats["cancelled"] = 1
+            stats["deadline_exceeded"] = 1
+            logger.warning("[Node 4 v3] embedding 阶段超时，切换降级: %s", exc)
+        except Exception as exc:  # noqa: BLE001 —— 缺 key/网络失败统一 fail-open
+            stats["cancelled"] = 1 if cancel_event.is_set() else 0
+            logger.warning("[Node 4 v3] embedding 阶段失败，切换降级: %s", exc)
+
+    stats["embedded"] = len(produced)
+    combined: Dict[str, List[float]] = {}
+    for text in unique:
+        if text in cached:
+            combined[text] = cached[text]
+        elif text in produced:
+            combined[text] = produced[text]
+    return combined, stats
+
 
 def _unavailable(msg: str) -> NewsRetrievalUnavailable:
     return NewsRetrievalUnavailable(msg)

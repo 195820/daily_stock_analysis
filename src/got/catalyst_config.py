@@ -10,6 +10,7 @@
 
 import logging
 import os
+from typing import Literal
 
 logger = logging.getLogger(__name__)
 
@@ -433,6 +434,39 @@ INDUSTRY_RECALL_KEYWORDS = {
 # =============================================================================
 # 总开关：=0 一键回滚到 v1 单段抽取路径（逐字节同改造前，零新持久化副作用）。
 GOT_NODE4_V2_ENABLED = _env_bool("GOT_NODE4_V2_ENABLED", True)
+# Node 4 v3.0（2026-12-22）：三轨 + 一锚事件驱动情报引擎总开关（缺省 false）。
+# 依赖 v2 底座：仅 V2=1 且 V3=1 时解析为 v3；矩阵见 node4_mode()。
+GOT_NODE4_V3_ENABLED = _env_bool("GOT_NODE4_V3_ENABLED", False)
+# 精排门槛（初值 0.18，待回放分位数最终标定）：低于该值的 direct 簇不产出 board_events。
+GOT_NODE4_V3_MIN_PRIORITY = _bounded_float(
+    "GOT_NODE4_V3_MIN_PRIORITY",
+    float(os.environ.get("GOT_NODE4_V3_MIN_PRIORITY", "0.18")), 0.0, 1.0,
+)
+# 精读池硬上限（缺省 48；6 批 × 8 簇，并发 3 = 严格 2 波，保送只排序不突破上限）。
+GOT_NODE4_V3_DEEPREAD_MAX = _bounded_int(
+    "GOT_NODE4_V3_DEEPREAD_MAX",
+    int(os.environ.get("GOT_NODE4_V3_DEEPREAD_MAX", "48")), 1, 200,
+)
+
+
+def node4_mode() -> Literal["v1", "v2", "v3"]:
+    """Node 4 模式唯一解析入口（调用时读取模块全局，便于测试 patch 开关）。
+
+    开关矩阵：V2=0,V3=0 → v1；V2=0,V3=1 → WARNING 后强制 v1；
+    V2=1,V3=0 → v2；V2=1,V3=1 → v3。
+    """
+    v2 = bool(GOT_NODE4_V2_ENABLED)
+    v3 = bool(GOT_NODE4_V3_ENABLED)
+    if not v2:
+        if v3:
+            logger.warning(
+                "[config] GOT_NODE4_V3_ENABLED=1 但 GOT_NODE4_V2_ENABLED=0："
+                "v3 依赖 v2 底座，强制退回 v1"
+            )
+        return "v1"
+    return "v3" if v3 else "v2"
+
+
 # 台账保留窗口（自然日）：query_board_ledger / ledger_total_items 的缺省 lookback 上限。
 GOT_NODE4_LEDGER_DAYS = _bounded_int(
     "GOT_NODE4_LEDGER_DAYS", int(os.environ.get("GOT_NODE4_LEDGER_DAYS", "30")), 7, 90,

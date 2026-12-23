@@ -1306,6 +1306,12 @@ class CatalystEventRecord(Base):
     # A1（批次 A）证据链：证据档与来源链接（默认 reported，老库回读兼容）
     evidence_tier = Column(String(12), default='reported')   # confirmed / reported / rumor
     source_url = Column(String(500), nullable=True)
+    # Node 4 v3.0 催化剂契约（日历匹配/量化证据）
+    is_scheduled = Column(Boolean, default=False)
+    is_quantified = Column(Boolean, default=False)
+    schedule_basis = Column(String(32), nullable=True)   # hard_schedule / llm_narrative
+    last_matched_cluster_id = Column(String(64), nullable=True)
+    matched_evidence_ids = Column(Text, nullable=True)   # JSON 数组字符串
     created_at = Column(DateTime, default=utc_naive_now)
     updated_at = Column(DateTime, default=utc_naive_now, onupdate=utc_naive_now)
     expires_at = Column(Date, index=True)
@@ -1659,6 +1665,14 @@ class Node4RawNewsRecord(Base):
     published_at = Column(String(32), nullable=True)
     # P1-1 URL 指纹（归一化去重键；旧行 NULL = 未采集，消费端跳过该判据）
     url_canonical = Column(String(500), nullable=True, index=True)
+    # Node 4 v3.0 原始正文与聚类元数据（旧行 NULL = 未采集）
+    raw_key = Column(String(32), nullable=True)
+    source_type = Column(String(32), nullable=True)
+    snippet = Column(Text, nullable=True)
+    level = Column(String(8), nullable=True)
+    is_important = Column(Boolean, default=False)
+    cluster_id = Column(String(64), nullable=True)
+    is_digest = Column(Boolean, default=False)
     # P0-1 热榜元数据（NewsNow 平台名次 / THS 热度；旧行 NULL = 未采集）
     platform = Column(String(32), nullable=True)
     platforms = Column(String(200), nullable=True)  # 去重合并后的平台集合（逗号分隔，观测用）
@@ -1673,6 +1687,8 @@ class Node4RawNewsRecord(Base):
     __table_args__ = (
         Index('ix_raw_news_source_date', 'source', 'fetched_date'),
         Index('ix_raw_news_lifecycle', 'lifecycle_state', 'last_seen_date'),
+        Index('idx_raw_news_cluster_pub', 'cluster_id', 'published_at'),
+        Index('idx_raw_news_raw_key', 'raw_key'),
     )
 
 
@@ -1711,6 +1727,17 @@ class Node4BoardLedgerRecord(Base):
     mention_count = Column(Integer, default=1)  # 同 (board) 跨日累计提及次数
     first_seen_date = Column(Date, nullable=False)  # 首次出现日期
     last_seen_date = Column(Date, nullable=False)  # 最近出现日期
+    # Node 4 v3.0 跨日簇/排序/慢变量元数据
+    cluster_id = Column(String(64), nullable=True)
+    is_macro_only = Column(Boolean, default=False)
+    sources_seen = Column(Text, nullable=True)  # JSON 列表字符串
+    relevance_tier = Column(String(16), nullable=True)
+    magnitude_tier = Column(String(16), nullable=True)
+    is_scheduled = Column(Boolean, default=False)
+    is_quantified = Column(Boolean, default=False)
+    horizon_type = Column(String(16), nullable=True)
+    is_trend_innovation = Column(Boolean, default=False)
+    physical_chain = Column(Text, nullable=True)
     # 时间戳
     created_at = Column(DateTime, default=utc_naive_now)
     updated_at = Column(DateTime, default=utc_naive_now, onupdate=utc_naive_now)
@@ -1723,6 +1750,57 @@ class Node4BoardLedgerRecord(Base):
         Index('ix_board_ledger_bucket', 'signal_bucket'),
         Index('ix_board_ledger_first_seen', 'first_seen_date'),
         Index('ix_board_ledger_last_seen', 'last_seen_date'),
+    )
+
+
+class Node4ClusterRegistryRecord(Base):
+    """Node 4 v3.0 跨日簇注册表（30 天活跃簇稳定身份）。
+
+    主键 ``cluster_id`` 跨日稳定；``member_ids`` 存 ``raw_key`` JSON 列表，
+    避免把日期/自增 ID 编入簇身份。新表由 ``Base.metadata.create_all`` 创建。
+    """
+
+    __tablename__ = 'node4_cluster_registry'
+
+    cluster_id = Column(String(64), primary_key=True)
+    first_seen_date = Column(String(10), nullable=True)
+    last_seen_date = Column(String(10), nullable=True)
+    first_member_title = Column(Text, nullable=True)
+    centroid_embedding = Column(Text, nullable=True)  # JSON 浮点数组
+    member_ids = Column(Text, nullable=True)  # JSON 列表（raw_key）
+    sources_seen = Column(Text, nullable=True)  # JSON 列表（去重源名）
+    mention_count_30d = Column(Integer, default=0)
+    created_at = Column(DateTime, default=utc_naive_now)
+    updated_at = Column(DateTime, default=utc_naive_now, onupdate=utc_naive_now)
+
+    __table_args__ = (
+        Index('idx_cluster_reg_last_seen', 'last_seen_date'),
+    )
+
+
+class Node4SlowBurnStateRecord(Base):
+    """Node 4 v3.0 慢变量潜伏池状态（主键复用 ``node4_cluster_registry.cluster_id``）。"""
+
+    __tablename__ = 'node4_slow_burn_state'
+
+    cluster_id = Column(String(64), primary_key=True)
+    title = Column(Text, nullable=True)
+    board_code = Column(String(16), nullable=True)
+    board_codes = Column(Text, nullable=True)  # JSON 列表
+    status = Column(String(16), default='warming_up')
+    first_seen_date = Column(String(10), nullable=True)
+    last_seen_date = Column(String(10), nullable=True)
+    mention_count = Column(Integer, default=0)
+    sources_seen = Column(Text, nullable=True)  # JSON 列表
+    slope_14d = Column(Float, nullable=True)
+    observed_trading_days = Column(Integer, default=0)
+    backfilled = Column(Boolean, default=False)
+    evidence_ids = Column(Text, nullable=True)  # JSON 列表
+    created_at = Column(DateTime, default=utc_naive_now)
+    updated_at = Column(DateTime, default=utc_naive_now, onupdate=utc_naive_now)
+
+    __table_args__ = (
+        Index('idx_slow_burn_status_last', 'status', 'last_seen_date'),
     )
 
 
@@ -1893,6 +1971,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             self._migrate_deactivate_ambush_frames()
             self._migrate_stock_daily_canonical_id()
             self._migrate_node4_run_based_columns()
+            self._migrate_node4_v3_columns()
             self._migrate_thesis_lifecycle_state()
             self._migrate_theme_ledger()
             self._migrate_trade_plan_timing_columns()
@@ -2318,6 +2397,12 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             "affected_sectors": "TEXT",
             "evidence_tier": "VARCHAR(12)",
             "source_url": "VARCHAR(500)",
+            # Node 4 v3.0 催化剂契约列
+            "is_scheduled": "BOOLEAN DEFAULT 0",
+            "is_quantified": "BOOLEAN DEFAULT 0",
+            "schedule_basis": "VARCHAR(32)",
+            "last_matched_cluster_id": "VARCHAR(64)",
+            "matched_evidence_ids": "TEXT",
         }
         try:
             with self._SessionLocal() as session:
@@ -2500,6 +2585,152 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 session.commit()
         except Exception as exc:
             logger.warning("[storage] node4 列迁移失败，降级运行: %s", exc)
+
+    def _migrate_node4_v3_columns(self) -> None:
+        """幂等迁移 Node 4 v3.0 存储契约（列/索引/旧 raw_news 回填）。
+
+        - 为既有 ``node4_raw_news`` 补 7 列并建 2 个新索引；
+        - 为既有 ``node4_board_ledger`` 补 10 列；
+        - 为新建 ``node4_cluster_registry`` / ``node4_slow_burn_state`` 兜底索引；
+        - 回填旧 ``node4_raw_news`` 行（``raw_key`` 为空）：统一 UTC-naive
+          ``published_at``、确定性 ``source_type`` 与跨机稳定 ``raw_key``。
+
+        不修改 ``node4_events``。批量提交以保证大表迁移可重入。
+        """
+        if not self._is_sqlite_engine:
+            return
+        from src.got.node4.normalization import (
+            compute_raw_key,
+            infer_source_type,
+            normalize_published_at,
+        )
+
+        migrations = {
+            "node4_raw_news": {
+                "raw_key": "VARCHAR(32)",
+                "source_type": "VARCHAR(32)",
+                "snippet": "TEXT",
+                "level": "VARCHAR(8)",
+                "is_important": "BOOLEAN DEFAULT 0",
+                "cluster_id": "VARCHAR(64)",
+                "is_digest": "BOOLEAN DEFAULT 0",
+            },
+            "node4_board_ledger": {
+                "cluster_id": "VARCHAR(64)",
+                "is_macro_only": "BOOLEAN DEFAULT 0",
+                "sources_seen": "TEXT",
+                "relevance_tier": "VARCHAR(16)",
+                "magnitude_tier": "VARCHAR(16)",
+                "is_scheduled": "BOOLEAN DEFAULT 0",
+                "is_quantified": "BOOLEAN DEFAULT 0",
+                "horizon_type": "VARCHAR(16)",
+                "is_trend_innovation": "BOOLEAN DEFAULT 0",
+                "physical_chain": "TEXT",
+            },
+        }
+        indexes = [
+            ("idx_raw_news_cluster_pub", "node4_raw_news", "cluster_id, published_at"),
+            ("idx_raw_news_raw_key", "node4_raw_news", "raw_key"),
+            ("idx_cluster_reg_last_seen", "node4_cluster_registry", "last_seen_date"),
+            ("idx_slow_burn_status_last", "node4_slow_burn_state", "status, last_seen_date"),
+        ]
+        batch_size = 500
+        try:
+            with self._SessionLocal() as session:
+                existing_tables: set[str] = set()
+                for table_name, new_columns in migrations.items():
+                    table_exists = session.execute(
+                        text(
+                            "SELECT name FROM sqlite_master "
+                            "WHERE type='table' AND name=:table_name"
+                        ),
+                        {"table_name": table_name},
+                    ).scalar()
+                    if not table_exists:
+                        continue
+                    existing_tables.add(table_name)
+                    existing = {
+                        row[1]
+                        for row in session.execute(
+                            text(f"PRAGMA table_info({table_name})")
+                        ).fetchall()
+                    }
+                    for col, col_type in new_columns.items():
+                        if col not in existing:
+                            session.execute(
+                                text(
+                                    f"ALTER TABLE {table_name} "
+                                    f"ADD COLUMN {col} {col_type}"
+                                )
+                            )
+                            logger.info(
+                                "[storage] 迁移 v3 %s: 新增列 %s", table_name, col
+                            )
+                for index_name, table_name, columns in indexes:
+                    table_exists = session.execute(
+                        text(
+                            "SELECT name FROM sqlite_master "
+                            "WHERE type='table' AND name=:table_name"
+                        ),
+                        {"table_name": table_name},
+                    ).scalar()
+                    if not table_exists:
+                        continue
+                    session.execute(
+                        text(
+                            f"CREATE INDEX IF NOT EXISTS {index_name} "
+                            f"ON {table_name} ({columns})"
+                        )
+                    )
+                session.commit()
+
+                if "node4_raw_news" in existing_tables:
+                    last_id = 0
+                    while True:
+                        rows = session.execute(
+                            text(
+                                "SELECT id, source, title_original, published_at, "
+                                "source_type FROM node4_raw_news "
+                                "WHERE id > :last_id "
+                                "AND (raw_key IS NULL OR raw_key = '') "
+                                "ORDER BY id LIMIT :limit"
+                            ),
+                            {"last_id": last_id, "limit": batch_size},
+                        ).fetchall()
+                        if not rows:
+                            break
+                        for row in rows:
+                            row_id = row[0]
+                            source = row[1] or ""
+                            title = row[2] or ""
+                            source_type = infer_source_type(source, row[4])
+                            published_at = normalize_published_at(
+                                row[3],
+                                source=source,
+                                source_type=source_type,
+                            )
+                            raw_key = compute_raw_key(source, published_at, title)
+                            session.execute(
+                                text(
+                                    "UPDATE node4_raw_news SET raw_key = :raw_key, "
+                                    "source_type = :source_type, "
+                                    "published_at = :published_at WHERE id = :id"
+                                ),
+                                {
+                                    "raw_key": raw_key,
+                                    "source_type": source_type,
+                                    "published_at": published_at,
+                                    "id": row_id,
+                                },
+                            )
+                        session.commit()
+                        last_id = rows[-1][0]
+                        if len(rows) < batch_size:
+                            break
+        except Exception as exc:
+            logger.warning(
+                "[storage] node4 v3 列迁移失败，降级运行: %s", exc
+            )
 
     def _ensure_schema_migration_record(self) -> None:
         session = self._SessionLocal()

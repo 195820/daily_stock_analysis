@@ -26,8 +26,9 @@ from src.got.node6.v5_defensive import (
     _positive_wake,
     _soft_negative_alerts,
 )
+from src.got.news_retrieval import normalize_title
 from src.got.nodes.sentiment_analysis import SentimentAnalysisNode
-from src.got.orchestrator import GOTOrchestrator
+from src.got.orchestrator import GOTOrchestrator, _run_node4_priced_in_pull
 
 D0 = date(2026, 12, 8)
 
@@ -170,7 +171,7 @@ class TestPullEvidence:
         assert row["source"] == "ledger_pull"
         assert row["title"] == "标题"
         assert row["direction"] == "positive"
-        assert row["impact"] == 1
+        assert row["impact"] == 3  # confidence 0.9 → impact 3（pipeline 同口径）
         assert row["confidence"] == 0.6  # 封顶
         assert row["relevance"] == "ledger_pull"
         assert row["match_method"] == "board_ledger"
@@ -340,6 +341,116 @@ class TestPullMacroDigestFilter:
         assert [row["evidence_id"] for row in rows] == ["ledger:normal"]
         assert rows[0]["macro_digest"] is False
         assert news.node4_v2_meta["pull"] == summary
+
+
+class TestPullMacroOnlyExclusion:
+    def test_capital_anomalies_filters_macro_only_cluster_and_title(self):
+        news = _news_ctx()
+        ctx = _capital_ctx(
+            board_capital_state={"881001": _state("881001", "probing")}
+        )
+        old_title = "央行释放流动性"
+        ledger_payload = {
+            "881001": {
+                "items": [
+                    {
+                        "item_id": "macro-flag",
+                        "title": "宏观标记行",
+                        "is_macro_only": True,
+                    },
+                    {
+                        "item_id": "cls-1",
+                        "cluster_id": "cls:abc",
+                        "title": "新簇行",
+                    },
+                    {
+                        "item_id": "evt:ev:old",
+                        "title": old_title,
+                    },
+                    {
+                        "item_id": "keep",
+                        "title": "半导体订单爆发",
+                    },
+                ]
+            }
+        }
+        with patch(
+            "src.got.node4.ledger.pull_ledger_for_boards",
+            return_value=ledger_payload,
+        ):
+            summary = pull_for_capital_anomalies(
+                news,
+                ctx,
+                D0,
+                exclude_cluster_ids=["cls:abc"],
+                exclude_normalized_titles=[normalize_title(old_title)],
+            )
+
+        assert summary == {
+            "boards": 1,
+            "evidence_rows": 1,
+            "status": "ok",
+            "ledger_empty": False,
+            "deduped": 0,
+            "macro_digest_filtered": 0,
+        }
+        rows = news.board_ledger_evidence["881001"]
+        assert [row["cluster_id"] for row in rows] == ["keep"]
+
+    def test_pull_for_boards_accepts_exclusion_keywords(self):
+        news = _news_ctx()
+        ledger_payload = {
+            "881001": {
+                "items": [
+                    {
+                        "item_id": "news:llm_extracted:old",
+                        "title": "旧新闻回声",
+                    },
+                    {"item_id": "keep", "title": "保留事件"},
+                ]
+            }
+        }
+        with patch(
+            "src.got.node4.ledger.pull_ledger_for_boards",
+            return_value=ledger_payload,
+        ):
+            summary = pull_for_boards(
+                news,
+                ["881001"],
+                D0,
+                exclude_normalized_titles=[normalize_title("旧新闻回声")],
+            )
+
+        assert summary["evidence_rows"] == 1
+        rows = news.board_ledger_evidence["881001"]
+        assert [row["cluster_id"] for row in rows] == ["keep"]
+
+
+class TestPullEvidenceV3Fields:
+    def test_cluster_id_impact_sources_seen_and_age(self):
+        row = _evidence_row(
+            {
+                "item_id": "item-1",
+                "cluster_id": "cls:1",
+                "title": "事件",
+                "confidence": 0.85,
+                "sources_seen": '["eastmoney", "cls"]',
+                "first_seen": "2026-12-03",
+            },
+            as_of=D0,
+        )
+        assert row["cluster_id"] == "cls:1"
+        assert row["evidence_id"] == "ledger:item-1"
+        assert row["impact"] == 3
+        assert row["confidence"] == 0.6
+        assert row["sources_seen"] == ["eastmoney", "cls"]
+        assert row["trading_days_since_first_seen"] == 3
+        assert _evidence_row({"confidence": 0.8})["impact"] == 3
+        assert _evidence_row({"confidence": 0.7})["impact"] == 2
+        assert _evidence_row({"confidence": 0.69})["impact"] == 1
+        assert _evidence_row(
+            {"sources_seen": ["a", " "], "confidence": 0.5}
+        )["sources_seen"] == ["a"]
 
 
 class TestPullForBoards:
@@ -686,6 +797,33 @@ class _CapturingNode:
     async def run(self, **kwargs):
         self.kwargs = kwargs
         return self.return_value
+
+
+class TestOrchestratorPricedInPullPassThrough:
+    def test_macro_only_exclusions_passed_to_pull(self):
+        news = _news_ctx(
+            macro_only_cluster_ids=["cls:macro"],
+            macro_only_normalized_titles=["宏观标题"],
+        )
+        capital = _capital_ctx()
+        captured = {}
+
+        def _fake_pull(*args, **kwargs):
+            captured["kwargs"] = kwargs
+            return {"boards": 0, "evidence_rows": 0, "status": "empty"}
+
+        with patch(
+            "src.got.catalyst_realization.CatalystRealizationTracker",
+            side_effect=RuntimeError("no tracker"),
+        ), patch(
+            "src.got.node4.pull.pull_for_capital_anomalies",
+            side_effect=_fake_pull,
+        ):
+            summary = _run_node4_priced_in_pull(news, capital, D0, 5)
+
+        assert summary["status"] == "empty"
+        assert captured["kwargs"]["exclude_cluster_ids"] == ["cls:macro"]
+        assert captured["kwargs"]["exclude_normalized_titles"] == ["宏观标题"]
 
 
 class TestOrchestratorDataPath:

@@ -1402,6 +1402,54 @@ def test_structured_known_primary_l3_resonance_only_alerts(monkeypatch) -> None:
     assert decision.l3_text and "880447" in decision.l3_text
 
 
+def test_hold_alert_board_escalation_uses_l2_detail_once(monkeypatch) -> None:
+    monkeypatch.delenv("GOT_HOLDING_PRIMARY_BOARD_READ", raising=False)
+    thesis = SimpleNamespace(
+        entry_date=None,
+        drift_watch_since=None,
+        sector_name="人形机器人",
+        primary_board_code="880703",
+    )
+    facts = (
+        BoardAlertFact(
+            code="880703",
+            name="人形机器人",
+            fading=True,
+            reasons=("capital_phase_fading",),
+        ),
+    )
+    decision = review_holdings(
+        [_position("002009", quantity=1000, avg_cost=10.0, last_price=10.2)],
+        {"002009": _alert("hold", reasons=(), board_facts=facts)},
+        -0.07,
+        theses={"002009": thesis},
+        name_resolver=_name_resolver,
+    )[0]
+
+    assert decision.action == "HOLD"
+    assert decision.reason_code == "watch_alert"
+    assert decision.alert_level == "alert"
+    assert decision.l2_text and "880703" in decision.l2_text
+    assert "无明细" not in decision.reason
+    assert decision.reason.count(decision.l2_text) == 1
+
+
+def test_no_alert_300759_keeps_no_alert_disposition() -> None:
+    decision = review_holdings(
+        [_position("300759", quantity=1000, avg_cost=10.0, last_price=10.2)],
+        {},
+        -0.07,
+        name_resolver=_name_resolver,
+    )[0]
+
+    assert decision.action == "HOLD"
+    assert decision.reason_code == "no_alert"
+    assert decision.alert_level == "hold"
+    assert decision.thesis_state == "intact"
+    assert "未触发红灯" in decision.reason
+    assert "无明细" not in decision.reason
+
+
 def test_legacy_alert_without_board_facts_keeps_reduce(monkeypatch) -> None:
     monkeypatch.delenv("GOT_HOLDING_PRIMARY_BOARD_READ", raising=False)
     decision = review_holdings(

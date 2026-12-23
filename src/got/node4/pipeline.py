@@ -567,7 +567,9 @@ def _build_board_news_evidence(
             title = str(event.get("title") or event.get("summary") or "").strip()
             event_id = str(event.get("event_id") or "").strip()
             rows.append({
-                "cluster_id": _evidence_cluster_id(title, board_code, event_id),
+                "cluster_id": _evidence_cluster_id(
+                    title, board_code, event.get("cluster_id") or event_id
+                ),
                 "board_code": board_code,
                 "title": title,
                 "direction": _direction(event),
@@ -1215,4 +1217,16 @@ async def run_v2(
     )
 
 
-__all__ = ["run_v2", "VERSION", "TRACE_DIR", "TRACE_FILENAME"]
+async def run_v3(
+    node: Any,
+    bar_complete: bool,
+    as_of: date,
+    holdings_context: Any = None,
+) -> NewsContext:
+    """Node 4 v3.0 主链路懒加载入口（由 ``node4_mode() == "v3"`` 调用）。"""
+    from src.got.node4.v3_pipeline import run_v3 as _run_v3
+
+    return await _run_v3(node, bar_complete, as_of, holdings_context)
+
+
+__all__ = ["run_v2", "run_v3", "VERSION", "TRACE_DIR", "TRACE_FILENAME"]

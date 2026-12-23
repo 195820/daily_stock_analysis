@@ -27,6 +27,7 @@ Node 4 新闻采集模块（v2：5 源推送型）
 import hashlib
 import logging
 import random
+import re
 import threading
 import time
 import uuid
@@ -39,6 +40,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from src.got.news_url import canonicalize_url
+from src.got.node4.lexicon import is_macro_digest_title, is_overnight_important
 
 logger = logging.getLogger(__name__)
 
@@ -250,11 +252,50 @@ def _cls_get(url: str, params: Dict) -> requests.Response:
     return resp
 
 
-def fetch_cls_telegraph(limit: int = 60) -> List[Dict[str, Any]]:
+def _cls_parse_pub_date(pub_date: str) -> Optional[datetime]:
+    try:
+        return datetime.strptime(pub_date, "%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return None
+
+
+def _cls_build_item(item: Dict) -> Optional[Dict[str, Any]]:
+    title = (item.get("title") or "").strip()
+    content = (item.get("content") or "").strip()
+    if not title and content:
+        title = content[:60].replace("\n", " ")
+    if not title:
+        return None
+
+    ctime = item.get("ctime", 0)
+    pub_date = ""
+    if ctime:
+        pub_date = datetime.fromtimestamp(ctime).strftime("%Y-%m-%d %H:%M:%S")
+
+    return {
+        "title": title,
+        # P0-2：正文不截断（CLS API 本就返回全文；旧版截 150 字让细读只见摘要尾巴）
+        "snippet": content if content else title[:150],
+        "source": "cls",
+        "source_type": "cls",
+        "url": "",
+        "published_date": pub_date,
+        "level": item.get("level", ""),
+    }
+
+
+def fetch_cls_telegraph(
+    limit: int = 60,
+    *,
+    now: Optional[datetime] = None,
+    overnight_backfill: bool = True,
+) -> List[Dict[str, Any]]:
     """
     财联社电报（签名认证，分页拉取）。
 
-    覆盖范围约 1-3 小时（CLS 是高频快讯流）。
+    覆盖范围约 1-3 小时（CLS 是高频快讯流）。常规分页拉满 `limit` 后，
+    若最旧条目晚于当日 09:30，则复用 `last_time` 游标向前回溯至前一日
+    20:00（最多 6 页），仅保留 `is_overnight_important` 条目。
     """
     all_items: List[Dict] = []
     last_time = 0
@@ -286,35 +327,96 @@ def fetch_cls_telegraph(limit: int = 60) -> List[Dict[str, Any]]:
             break
 
         for item in roll:
-            title = (item.get("title") or "").strip()
-            content = (item.get("content") or "").strip()
-            if not title and content:
-                title = content[:60].replace("\n", " ")
-            if not title:
-                continue
-
-            ctime = item.get("ctime", 0)
-            pub_date = ""
-            if ctime:
-                pub_date = datetime.fromtimestamp(ctime).strftime("%Y-%m-%d %H:%M:%S")
-
-            all_items.append({
-                "title": title,
-                # P0-2：正文不截断（CLS API 本就返回全文；旧版截 150 字让细读只见摘要尾巴）
-                "snippet": content if content else title[:150],
-                "source": "cls",
-                "source_type": "cls",
-                "url": "",
-                "published_date": pub_date,
-                "level": item.get("level", ""),
-            })
+            converted = _cls_build_item(item)
+            if converted is not None:
+                all_items.append(converted)
 
         last_time = roll[-1].get("ctime", 0)
         if not last_time:
             break
 
-    logger.info("[news_feeds] S2 CLS 电报: %d 条", len(all_items))
-    return all_items[:limit]
+    regular_items = all_items[:limit]
+    if not regular_items or not overnight_backfill:
+        logger.info("[news_feeds] S2 CLS 电报: %d 条", len(regular_items))
+        return regular_items
+
+    reference_now = now if isinstance(now, datetime) else datetime.now()
+    today_cutoff = reference_now.replace(hour=9, minute=30, second=0, microsecond=0)
+    backfill_floor = (reference_now - timedelta(days=1)).replace(
+        hour=20, minute=0, second=0, microsecond=0,
+    )
+    parsed_dates = [
+        parsed
+        for parsed in (
+            _cls_parse_pub_date(item.get("published_date", ""))
+            for item in regular_items
+        )
+        if parsed is not None
+    ]
+    if not parsed_dates or min(parsed_dates) <= today_cutoff or not last_time:
+        logger.info("[news_feeds] S2 CLS 电报: %d 条", len(regular_items))
+        return regular_items
+
+    seen = {
+        (item.get("title", ""), item.get("published_date", ""))
+        for item in regular_items
+    }
+    extras: List[Dict] = []
+    for extra_page in range(6):
+        params = {
+            **_CLS_PARAMS,
+            "rn": "20",
+            "last_time": str(last_time),
+        }
+        params["sign"] = _cls_sign(params)
+
+        try:
+            resp = _cls_get(_CLS_URL, params)
+            data = resp.json()
+        except Exception as exc:
+            logger.warning("[news_feeds] CLS 隔夜回溯第 %d 页失败: %s", extra_page + 1, exc)
+            break
+
+        if data.get("errno") != 0:
+            logger.warning("[news_feeds] CLS 隔夜回溯 errno=%s", data.get("errno"))
+            break
+
+        roll = data.get("data", {}).get("roll_data", [])
+        if not roll:
+            break
+
+        reached_floor = False
+        for raw in roll:
+            ctime = raw.get("ctime", 0)
+            raw_dt = datetime.fromtimestamp(ctime) if ctime else None
+            if raw_dt is not None and raw_dt <= backfill_floor:
+                reached_floor = True
+
+            converted = _cls_build_item(raw)
+            if converted is None:
+                continue
+            item_dt = _cls_parse_pub_date(converted.get("published_date", ""))
+            if item_dt is None or item_dt < backfill_floor:
+                continue
+            if not is_overnight_important(
+                converted["title"], converted["snippet"], converted.get("level", ""),
+            ):
+                continue
+            key = (converted["title"], converted["published_date"])
+            if key in seen:
+                continue
+            seen.add(key)
+            extras.append(converted)
+
+        last_time = roll[-1].get("ctime", 0)
+        if reached_floor or not last_time:
+            break
+
+    logger.info(
+        "[news_feeds] S2 CLS 电报: %d 条（隔夜回溯 +%d 条）",
+        len(regular_items) + len(extras), len(extras),
+    )
+    return regular_items + extras
 
 
 # =============================================================================
@@ -322,8 +424,24 @@ def fetch_cls_telegraph(limit: int = 60) -> List[Dict[str, Any]]:
 # =============================================================================
 
 
-def fetch_wallstreetcn_news(limit: int = 30) -> List[Dict[str, Any]]:
-    """华尔街见闻实时快讯（免签）。"""
+_LAST_FEED_DIAGNOSTICS: Dict[str, Dict[str, Any]] = {}
+
+
+def get_last_feed_diagnostics() -> Dict[str, Dict[str, Any]]:
+    """返回最近一次各信息源采集诊断快照（按源名映射）。"""
+    return {name: dict(diag) for name, diag in _LAST_FEED_DIAGNOSTICS.items()}
+
+
+def fetch_wallstreetcn_news_with_diag(
+    limit: int = 30,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """华尔街见闻实时快讯 + 结构化诊断 ``{status, http_status, error, count}``。"""
+    diag: Dict[str, Any] = {
+        "status": "error",
+        "http_status": None,
+        "error": "",
+        "count": 0,
+    }
     try:
         resp = requests.get(
             "https://api-one.wallstcn.com/apiv1/content/lives",
@@ -335,14 +453,22 @@ def fetch_wallstreetcn_news(limit: int = 30) -> List[Dict[str, Any]]:
             },
             timeout=DEFAULT_TIMEOUT,
         )
+        diag["http_status"] = getattr(resp, "status_code", None)
+        resp.raise_for_status()
         data = resp.json()
+        items = data.get("data", {}).get("items", [])
+        if not isinstance(items, list):
+            items = []
     except Exception as exc:
+        diag["error"] = str(exc)
+        _LAST_FEED_DIAGNOSTICS["wallstreetcn"] = dict(diag)
         logger.warning("[news_feeds] 华尔街见闻失败: %s", exc)
-        return []
+        return [], diag
 
-    items = data.get("data", {}).get("items", [])
     results = []
     for item in items:
+        if not isinstance(item, dict):
+            continue
         text = (item.get("content_text") or "").strip()
         if not text:
             continue
@@ -366,8 +492,17 @@ def fetch_wallstreetcn_news(limit: int = 30) -> List[Dict[str, Any]]:
             "level": "A" if is_important else "",
         })
 
+    diag["status"] = "ok" if results else "empty"
+    diag["count"] = len(results)
+    _LAST_FEED_DIAGNOSTICS["wallstreetcn"] = dict(diag)
     logger.info("[news_feeds] S3 华尔街见闻: %d 条", len(results))
-    return results
+    return results, diag
+
+
+def fetch_wallstreetcn_news(limit: int = 30) -> List[Dict[str, Any]]:
+    """华尔街见闻实时快讯（免签），保持列表返回签名。"""
+    items, _diag = fetch_wallstreetcn_news_with_diag(limit)
+    return items
 
 
 # =============================================================================
@@ -593,6 +728,105 @@ def _count_cross_source(
         item["source_count"] = max(1, len(matched))
 
 
+_DIGEST_TITLE_MARKERS = (
+    "早报", "晨报", "午报", "晚报", "盘前", "收评", "复盘", "汇总", "精选",
+)
+_NUMBERED_MARKER_RE = re.compile(
+    r"[①-⑳]|(?:(?<=[\s;；。!！?？:：])|^)[（(]?\d{1,2}(?:[、\)）]|\.(?!\d))"
+)
+
+
+def _is_digest_heading(text: str) -> bool:
+    compact = re.sub(r"[\s:：\-—|｜\[\]【】()（）]", "", str(text or ""))
+    if not compact:
+        return True
+    if compact in _DIGEST_TITLE_MARKERS:
+        return True
+    return any(marker in compact for marker in _DIGEST_TITLE_MARKERS) and len(compact) <= 16
+
+
+def _split_digest_text(text: str) -> List[str]:
+    raw = str(text or "").strip()
+    if not raw:
+        return []
+    spans: List[Tuple[int, int]] = []
+    for match in re.finditer(r"[;；\n]+", raw):
+        spans.append((match.start(), match.end()))
+    for match in _NUMBERED_MARKER_RE.finditer(raw):
+        spans.append((match.start(), match.end()))
+    if not spans:
+        return [raw]
+
+    spans.sort()
+    segments: List[str] = []
+    cursor = 0
+    for start, end in spans:
+        if start < cursor:
+            continue
+        chunk = raw[cursor:start].strip()
+        if chunk:
+            segments.append(chunk)
+        cursor = end
+    tail = raw[cursor:].strip()
+    if tail:
+        segments.append(tail)
+    return [seg for seg in segments if seg and not _is_digest_heading(seg)]
+
+
+def _extract_digest_segments(item: Dict) -> List[str]:
+    title_segments = _split_digest_text(item.get("title", ""))
+    snippet_segments = _split_digest_text(item.get("snippet", ""))
+    if len(snippet_segments) > len(title_segments):
+        return snippet_segments
+    return title_segments
+
+
+def split_digest_items(items: List[Dict]) -> List[Dict]:
+    """早报/综述类条目拆条（纯函数，无 IO/网络）。
+
+    可拆分条目按分号/序号拆成独立子条目并标记 ``is_digest=False``；
+    ``is_macro_digest_title`` 命中但无法拆分的综述保留单条并标记 ``is_digest=True``；
+    非综述类条目原样透传（不修改、不新增字段）。
+    """
+    if not items:
+        return []
+
+    out: List[Dict] = []
+    for item in items:
+        if not isinstance(item, dict):
+            out.append(item)
+            continue
+        title = str(item.get("title") or "")
+        macro_digest = is_macro_digest_title(title)
+        has_marker = any(marker in title for marker in _DIGEST_TITLE_MARKERS)
+        if not macro_digest and not has_marker:
+            out.append(item)
+            continue
+
+        segments = _extract_digest_segments(item)
+        if len(segments) >= 2:
+            source = item.get("source", "")
+            for segment in segments:
+                child = dict(item)
+                child["title"] = segment
+                child["snippet"] = segment
+                child.setdefault("source", source)
+                child.setdefault("source_type", source)
+                child.setdefault("url", "")
+                child.setdefault("published_date", "")
+                child.setdefault("level", "")
+                child.setdefault("is_important", False)
+                child["is_digest"] = False
+                out.append(child)
+        elif macro_digest:
+            unsplit = dict(item)
+            unsplit["is_digest"] = True
+            out.append(unsplit)
+        else:
+            out.append(item)
+    return out
+
+
 def _merge_all(
     sina: List[Dict],
     cls_news: List[Dict],
@@ -616,6 +850,8 @@ def _merge_all(
     if not all_news:
         return [], []
 
+    # 早报拆条必须先于去重/权重以及下游 macro-digest 过滤执行。
+    all_news = split_digest_items(all_news)
     deduped = _deduplicate(all_news)
     _count_cross_source(deduped, sina, wallstreetcn, cls_news, eastmoney, newsnow, nga_forum, ths_hot)
 
@@ -708,7 +944,7 @@ def _collect_all_sources(
     sources = {
         "sina": fetch_sina_news,
         "cls": lambda: fetch_cls_telegraph(120),
-        "wallstreetcn": lambda: fetch_wallstreetcn_news(30),
+        "wallstreetcn": lambda: fetch_wallstreetcn_news_with_diag(30)[0],
         "eastmoney": lambda: fetch_eastmoney_kuaixun(30),
         "newsnow": fetch_newsnow_hot,
         "nga_forum": fetch_nga_forum_news,

@@ -442,9 +442,9 @@ def test_build_commodity_events_threshold_and_mapping(tmp_path, monkeypatch, com
     assert signals[0]["as_of"] == "2026-12-08"
     assert signals[0]["window_changes"] == event["window_changes"]
     assert to_commodity_signals([]) == []
-    # 历史已落盘（含未触发品种）
+    # 历史按根品种落盘（同根多合约取最大绝对变动主合约；事件仅由主合约代表，不重复产事件）
     history = json.loads(path.read_text(encoding="utf-8"))
-    assert history["2026-12-08"] == {"C0": 5.0, "C1": 1.0}
+    assert history["2026-12-08"] == {"C": 5.0}
 
 
 def test_build_commodity_events_compounds_history(tmp_path, monkeypatch, commodity_vocab):
@@ -490,14 +490,16 @@ def test_build_commodity_events_below_threshold_writes_history(tmp_path, monkeyp
         "2026-12-08", vocab, threshold_pct=3.0, history_path=path
     )
     assert events == [] and status == "empty"
-    assert json.loads(path.read_text(encoding="utf-8"))["2026-12-08"] == {"C0": 1.0}
+    assert json.loads(path.read_text(encoding="utf-8"))["2026-12-08"] == {"C": 1.0}
 
 
 def test_build_commodity_events_prunes_history(tmp_path, monkeypatch, commodity_vocab):
     name, vocab = commodity_vocab
     path = tmp_path / "commodity_history.json"
+    from datetime import date as _date, timedelta as _timedelta
+    base = _date(2026, 12, 8)
     path.write_text(json.dumps({
-        f"2026-11-{day:02d}": {"C0": 0.0} for day in range(1, 13)
+        (base - _timedelta(days=i)).isoformat(): {"C": 0.0} for i in range(1, 62)
     }), encoding="utf-8")
     monkeypatch.setattr(
         commodity,
@@ -508,7 +510,7 @@ def test_build_commodity_events_prunes_history(tmp_path, monkeypatch, commodity_
     )
     build_commodity_events("2026-12-08", vocab, threshold_pct=3.0, history_path=path)
     history = json.loads(path.read_text(encoding="utf-8"))
-    assert len(history) == 10
+    assert len(history) == 60
     assert "2026-12-08" in history
 
 
@@ -584,7 +586,7 @@ def test_build_commodity_events_coverage_boundary_passes(
     assert events == [] and status == "empty"
     history = json.loads(path.read_text(encoding="utf-8"))
     assert history["2026-12-08"] == {
-        "A0": 1.0, "B0": 1.0, "C0": 1.0, "D0": 1.0,
+        "A": 1.0, "B": 1.0, "C": 1.0, "D": 1.0,
     }
 
 
@@ -780,7 +782,7 @@ def test_build_commodity_events_rollover_root_coverage_passes_and_gap(
     # 12-11 周五 → 12-18 周五，中间缺失 12-14~12-17 共 4 个交易日
     assert detail["history_gap_days"] == 4
     history = json.loads(path.read_text(encoding="utf-8"))
-    assert history["2026-12-18"] == {"rb2501": 0.5, "cu2501": 0.5}
+    assert history["2026-12-18"] == {"RB": 0.5, "CU": 0.5}
 
 
 def test_build_commodity_events_history_gap_falls_back_to_natural_days(

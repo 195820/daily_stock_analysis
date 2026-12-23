@@ -103,6 +103,7 @@
 | [GOT_NODE2_NODE6_V5_DEFENSIVE_20261206.md](got/plans/GOT_NODE2_NODE6_V5_DEFENSIVE_20261206.md) | Node 2 全量供数 + Node 6 防御/唤醒中枢 |
 | [GOT_NODE3_V2_0_20261208.md](got/plans/GOT_NODE3_V2_0_20261208.md) | Node 3 v2.0 资金博弈观测引擎 |
 | [GOT_NODE4_V2_0_20261208.md](got/plans/GOT_NODE4_V2_0_20261208.md) | Node 4 v2.0 事实催化与潜伏事件引擎 |
+| [GOT_NODE4_V3_0_20261222.md](got/plans/GOT_NODE4_V3_0_20261222.md) | Node 4 v3.0 三轨 + 一锚事件驱动情报引擎（已实施，默认关闭） |
 | [GOT_NODE6_V2_0_20261208.md](got/plans/GOT_NODE6_V2_0_20261208.md) | Node 6 v2.0（v5_defensive 唯一核心） |
 | [GOT_PHASE1_SMOKE_30_20261209.md](got/plans/GOT_PHASE1_SMOKE_30_20261209.md) | Phase 1 smoke 修复与账本回填 |
 | [GOT_PHASE2_NODE7_V2_0_20261209.md](got/plans/GOT_PHASE2_NODE7_V2_0_20261209.md) | Phase 2 Node 7 v2.0 精简执行壳 |

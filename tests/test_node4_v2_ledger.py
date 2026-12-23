@@ -5,6 +5,7 @@
 窗口修剪、发酵簇门禁、查询返回形状、批量拉取与总量统计。
 """
 
+import json
 import os
 import sys
 import tempfile
@@ -733,6 +734,188 @@ class Node4LedgerTest(unittest.TestCase):
             self.assertEqual(row["event_kind"], "bucket_event")
             self.assertEqual(row["signal_bucket"], "supply_shock")
             self.assertEqual(row["direction"], "negative")
+
+    # ── v3.0 元数据字段 ──
+
+    def test_v3_fields_roundtrip_and_sources_seen_json(self):
+        self._mount(
+            [
+                self._news(
+                    "半导体 先进封装产能扩张",
+                    cluster_id="c-001",
+                    is_macro_only=True,
+                    sources_seen=["sina", "cls", "cls"],
+                    relevance_tier="high",
+                    magnitude_tier="major",
+                    is_scheduled=True,
+                    is_quantified=True,
+                    horizon_type="mid",
+                    is_trend_innovation=True,
+                    physical_chain="AI芯片→先进封装",
+                )
+            ]
+        )
+        with self.db.get_session() as session:
+            row = session.query(Node4BoardLedgerRecord).one()
+            self.assertEqual(row.sources_seen, json.dumps(["cls", "sina"]))
+            self.assertEqual(json.loads(row.sources_seen), ["cls", "sina"])
+            self.assertTrue(row.is_macro_only)
+            self.assertTrue(row.is_scheduled)
+            self.assertTrue(row.is_quantified)
+            self.assertTrue(row.is_trend_innovation)
+
+        item = ledger.query_board_ledger("881001", 14, self.day)["items"][0]
+        self.assertEqual(item["board_code"], "881001")
+        self.assertEqual(item["board_name"], "半导体")
+        self.assertEqual(item["cluster_id"], "c-001")
+        self.assertTrue(item["is_macro_only"])
+        self.assertEqual(item["sources_seen"], ["cls", "sina"])
+        self.assertTrue(item["is_scheduled"])
+        self.assertTrue(item["is_quantified"])
+        self.assertTrue(item["is_trend_innovation"])
+        self.assertEqual(item["relevance_tier"], "high")
+        self.assertEqual(item["magnitude_tier"], "major")
+        self.assertEqual(item["horizon_type"], "mid")
+        self.assertEqual(item["physical_chain"], "AI芯片→先进封装")
+
+    def test_v3_fields_safe_defaults_when_absent(self):
+        self._mount([self._news("半导体 普通新闻")])
+
+        with self.db.get_session() as session:
+            row = session.query(Node4BoardLedgerRecord).one()
+            self.assertEqual(row.sources_seen, "[]")
+            self.assertFalse(row.is_macro_only)
+
+        item = ledger.query_board_ledger("881001", 14, self.day)["items"][0]
+        self.assertIsNone(item["cluster_id"])
+        self.assertFalse(item["is_macro_only"])
+        self.assertEqual(item["sources_seen"], [])
+        self.assertIsNone(item["relevance_tier"])
+        self.assertIsNone(item["magnitude_tier"])
+        self.assertFalse(item["is_scheduled"])
+        self.assertFalse(item["is_quantified"])
+        self.assertIsNone(item["horizon_type"])
+        self.assertFalse(item["is_trend_innovation"])
+        self.assertIsNone(item["physical_chain"])
+
+    def test_v3_cluster_id_prefers_cluster_id_and_accepts_event_cluster_id(self):
+        rows = ledger.build_ledger_rows(
+            [
+                self._news("半导体 事件甲", event_cluster_id="c-evt"),
+                self._news(
+                    "半导体 事件乙",
+                    cluster_id="c-main",
+                    event_cluster_id="c-evt",
+                ),
+            ],
+            self.vocab,
+            self.day,
+        )
+        by_title = {row["title"]: row for row in rows}
+        self.assertEqual(by_title["半导体 事件甲"]["cluster_id"], "c-evt")
+        self.assertEqual(by_title["半导体 事件乙"]["cluster_id"], "c-main")
+
+    def test_v3_update_propagates_fields_and_preserves_cluster_id_when_empty(self):
+        day1 = self.day - timedelta(days=1)
+        day2 = self.day
+        day3 = self.day + timedelta(days=1)
+        self._mount(
+            [
+                self._news(
+                    "半导体 封装涨价",
+                    cluster_id="c-keep",
+                    sources_seen=["cls"],
+                    is_macro_only=False,
+                    relevance_tier="low",
+                )
+            ],
+            as_of=day1,
+        )
+        self._mount(
+            [
+                self._news(
+                    "半导体 封装涨价",
+                    sources_seen={"sina", "cls"},
+                    is_macro_only=True,
+                    is_quantified=True,
+                    relevance_tier="high",
+                    magnitude_tier="major",
+                    is_scheduled=True,
+                    horizon_type="short",
+                    is_trend_innovation=True,
+                    physical_chain="基板→封装",
+                )
+            ],
+            as_of=day2,
+        )
+
+        item = ledger.query_board_ledger("881001", 14, day2)["items"][0]
+        self.assertEqual(item["cluster_id"], "c-keep")
+        self.assertEqual(item["sources_seen"], ["cls", "sina"])
+        self.assertTrue(item["is_macro_only"])
+        self.assertTrue(item["is_scheduled"])
+        self.assertTrue(item["is_quantified"])
+        self.assertTrue(item["is_trend_innovation"])
+        self.assertEqual(item["relevance_tier"], "high")
+        self.assertEqual(item["magnitude_tier"], "major")
+        self.assertEqual(item["horizon_type"], "short")
+        self.assertEqual(item["physical_chain"], "基板→封装")
+        self.assertEqual(item["mention_count"], 2)
+
+        self._mount(
+            [self._news("半导体 封装涨价", cluster_id="c-new", sources_seen=["cs"])],
+            as_of=day3,
+        )
+        item = ledger.query_board_ledger("881001", 14, day3)["items"][0]
+        self.assertEqual(item["cluster_id"], "c-new")
+        self.assertEqual(item["sources_seen"], ["cs"])
+        self.assertFalse(item["is_macro_only"])
+        self.assertEqual(item["mention_count"], 3)
+
+    def test_v3_row_model_mapping_roundtrip(self):
+        rows = ledger.build_ledger_rows(
+            [
+                self._news(
+                    "半导体 映射回环",
+                    cluster_id="c-map",
+                    is_macro_only=True,
+                    sources_seen=("sina", "cls"),
+                    relevance_tier="mid",
+                    magnitude_tier="minor",
+                    is_scheduled=True,
+                    is_quantified=False,
+                    horizon_type="long",
+                    is_trend_innovation=True,
+                    physical_chain="上游→下游",
+                )
+            ],
+            self.vocab,
+            self.day,
+        )
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(
+            row["sources_seen"], json.dumps(["cls", "sina"], ensure_ascii=False)
+        )
+
+        record = Node4BoardLedgerRecord(**ledger._model_kwargs(row))
+        restored = ledger._row_to_item(record)
+        self.assertIsNotNone(restored)
+        for key in (
+            "cluster_id",
+            "is_macro_only",
+            "relevance_tier",
+            "magnitude_tier",
+            "is_scheduled",
+            "is_quantified",
+            "horizon_type",
+            "is_trend_innovation",
+            "physical_chain",
+            "board_code",
+            "board_name",
+        ):
+            self.assertEqual(restored[key], row[key], key)
+        self.assertEqual(restored["sources_seen"], ["cls", "sina"])
 
 
 if __name__ == "__main__":

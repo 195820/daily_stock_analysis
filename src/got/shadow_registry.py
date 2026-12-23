@@ -47,6 +47,7 @@ MODE_KEYS = {
     "GOT_AUDIT_ENABLED",
     "GOT_NEWS_SHORTLIST_QUOTA",
     "GOT_THEME_LEDGER",
+    "GOT_NODE4_V3_ENABLED",
 }
 
 SHADOW_STATUSES = {"shadow", "retire_pending", "needs_artifact"}
@@ -73,6 +74,19 @@ class ShadowRecord:
 
 SHADOW_REGISTRY: dict[str, ShadowRecord] = {
     # ── gate：会改决策，且历史可复算/可回放；存量 legacy 必须带 waiver ──
+    "GOT_NODE4_V3_ENABLED": ShadowRecord(
+        env="GOT_NODE4_V3_ENABLED",
+        default="false",
+        kind="gate",
+        data_basis="replayable",
+        status="off",
+        artifact="node4_v3_trace.json",
+        metric="12-22 离线回放逐板/行级 diff（唤醒板、养老金双口径排除、macro/major diff、耗时与内存）",
+        min_samples=15,
+        max_days=30,
+        expiry="2027-01-31",
+        note="回滚键：设 GOT_NODE4_V3_ENABLED=false 退回 v2；status=off 不触发 expired_gates()，生产启用前须通过 12-22 回放审计。",
+    ),
     "GOT_THEME_LEDGER": ShadowRecord(
         env="GOT_THEME_LEDGER",
         default="off",

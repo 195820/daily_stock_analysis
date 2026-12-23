@@ -1,6 +1,6 @@
 # GOT 文档导航
 
-> 更新：2026-12-15。旧版失效架构与历史过程稿已清理，只在 [`archive/README.md`](archive/README.md) 保留基础索引；当前文档只描述现行代码与有效计划。
+> 更新：2026-12-23。旧版失效架构与历史过程稿已清理，只在 [`archive/README.md`](archive/README.md) 保留基础索引；当前文档只描述现行代码与有效计划。
 
 ## 现行文档
 
@@ -21,6 +21,7 @@
 | [`plans/GOT_NODE2_NODE6_V5_DEFENSIVE_20261206.md`](plans/GOT_NODE2_NODE6_V5_DEFENSIVE_20261206.md) | Node 2 全量供数 + Node 6 防御/唤醒中枢（v5-defensive） |
 | [`plans/GOT_NODE3_V2_0_20261208.md`](plans/GOT_NODE3_V2_0_20261208.md) | Node 3 v2.0 资金流动与博弈观测引擎 |
 | [`plans/GOT_NODE4_V2_0_20261208.md`](plans/GOT_NODE4_V2_0_20261208.md) | Node 4 v2.0 事实催化与潜伏事件引擎 |
+| [`plans/GOT_NODE4_V3_0_20261222.md`](plans/GOT_NODE4_V3_0_20261222.md) | Node 4 v3.0 三轨 + 一锚事件驱动情报引擎（已实施，默认关闭） |
 | [`plans/GOT_NODE6_V2_0_20261208.md`](plans/GOT_NODE6_V2_0_20261208.md) | Node 6 v2.0（`v5_defensive` 唯一核心） |
 | [`plans/GOT_PHASE1_SMOKE_30_20261209.md`](plans/GOT_PHASE1_SMOKE_30_20261209.md) | Phase 1 smoke 缺陷联合修复与 30 日账本回填 |
 | [`plans/GOT_PHASE2_NODE7_V2_0_20261209.md`](plans/GOT_PHASE2_NODE7_V2_0_20261209.md) | Phase 2 Node 7 v2.0 精简执行壳 |

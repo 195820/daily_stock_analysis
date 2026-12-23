@@ -538,13 +538,13 @@ class SentimentAnalysisNode:
     async def _fetch_migrated_hot_topics(self) -> List[str]:
         """抓取迁移后的热榜话题（title 去重、保序、封顶 20、fail-open）。
 
-        仅 ``GOT_NODE4_V2_ENABLED`` 时启用；两源并发（各自在线程池），
+        仅 ``node4_mode() != "v1"`` 时启用；两源并发（各自在线程池），
         任一源失败不影响另一源。Node 6 A6 仍可在其后覆盖/回填。
         """
         try:
-            from src.got.catalyst_config import GOT_NODE4_V2_ENABLED
+            from src.got.catalyst_config import node4_mode
 
-            if not GOT_NODE4_V2_ENABLED:
+            if node4_mode() == "v1":
                 return []
 
             async def _fetch_ths() -> List[Dict[str, Any]]:

@@ -31,6 +31,11 @@ def _event(
     direction: str = "negative",
     confidence: float = 0.65,
     impact_level: int = 3,
+    is_scheduled: bool = False,
+    is_quantified: bool = False,
+    schedule_basis: str = "",
+    last_matched_cluster_id: str | None = None,
+    matched_evidence_ids: list[str] | None = None,
 ) -> CatalystEvent:
     return CatalystEvent(
         event_id=event_id,
@@ -48,6 +53,11 @@ def _event(
         source_news="来源新闻标题",
         source_url="https://example.com/news",
         affected_sectors=["半导体", "AI"],
+        is_scheduled=is_scheduled,
+        is_quantified=is_quantified,
+        schedule_basis=schedule_basis,
+        last_matched_cluster_id=last_matched_cluster_id,
+        matched_evidence_ids=list(matched_evidence_ids or []),
     )
 
 
@@ -83,6 +93,11 @@ def _row_from_record(record) -> SimpleNamespace:
         source_news=record.source_news,
         affected_sectors=record.affected_sectors,
         expires_at=record.expires_at,
+        is_scheduled=record.is_scheduled,
+        is_quantified=record.is_quantified,
+        schedule_basis=record.schedule_basis,
+        last_matched_cluster_id=record.last_matched_cluster_id,
+        matched_evidence_ids=record.matched_evidence_ids,
     )
 
 
@@ -194,6 +209,163 @@ class TestTPlusOneRetentionAndFieldRoundTrip:
         assert existing.consensus_expectation == "市场预期"
         assert existing.affected_sectors
         assert existing.expires_at == date(2026, 3, 20)  # UPDATE 不续期
+
+
+class TestV3ContractColumns:
+    _NEW_FIELDS = (
+        "is_scheduled",
+        "is_quantified",
+        "schedule_basis",
+        "last_matched_cluster_id",
+        "matched_evidence_ids",
+    )
+
+    def test_insert_branch_persists_five_columns_and_round_trips(self):
+        anchor = date(2026, 3, 9)
+        event = _event(
+            "v3-1",
+            date(2026, 3, 10),
+            is_scheduled=True,
+            is_quantified=True,
+            schedule_basis="hard_schedule",
+            last_matched_cluster_id="cls:abc",
+            matched_evidence_ids=["ev1", "ev2"],
+        )
+        record = _capture_saved_records([event], anchor)[0]
+        assert record.is_scheduled is True
+        assert record.is_quantified is True
+        assert record.schedule_basis == "hard_schedule"
+        assert record.last_matched_cluster_id == "cls:abc"
+        assert record.matched_evidence_ids == '["ev1", "ev2"]'
+        # INSERT 设定到期日（既有行为不变）
+        assert record.expires_at == date(2026, 3, 23)
+
+        row = _row_from_record(record)
+        loaded = _load_rows([row], date(2026, 3, 10))
+        assert len(loaded) == 1
+        got = loaded[0]
+        assert got.is_scheduled is True
+        assert got.is_quantified is True
+        assert got.schedule_basis == "hard_schedule"
+        assert got.last_matched_cluster_id == "cls:abc"
+        assert got.matched_evidence_ids == ["ev1", "ev2"]
+        # event_phase / days_to_event 仅运行时标注，不落 ORM
+        assert got.days_to_event == 0
+        assert got.event_phase == "landing"
+
+    def test_update_branch_writes_five_columns_and_preserves_expires_at(self):
+        existing = MagicMock()
+        existing.expires_at = date(2026, 3, 20)
+        fake_session = MagicMock()
+        fake_session.query.return_value.filter.return_value.first.return_value = existing
+        fake_db = MagicMock()
+        fake_db.get_session.return_value.__enter__.return_value = fake_session
+        event = _event(
+            "v3-upd",
+            date(2026, 3, 9),
+            is_scheduled=True,
+            is_quantified=False,
+            schedule_basis="llm_narrative",
+            last_matched_cluster_id="cls:upd",
+            matched_evidence_ids=["ev9"],
+        )
+        with patch("src.storage.DatabaseManager", return_value=fake_db), \
+             patch("src.got.catalyst_realization.CatalystRealizationTracker"):
+            CatalystCalendarBuilder()._save_events([event], date(2026, 3, 9))
+
+        assert existing.is_scheduled is True
+        assert existing.is_quantified is False
+        assert existing.schedule_basis == "llm_narrative"
+        assert existing.last_matched_cluster_id == "cls:upd"
+        assert existing.matched_evidence_ids == '["ev9"]'
+        assert existing.expires_at == date(2026, 3, 20)  # UPDATE 不续期
+
+    def test_load_legacy_row_missing_new_columns_uses_defaults(self):
+        anchor = date(2026, 3, 9)
+        record = _capture_saved_records([_event("legacy", date(2026, 3, 9))], anchor)[0]
+        full_row = _row_from_record(record)
+        legacy_fields = {
+            key: value
+            for key, value in vars(full_row).items()
+            if key not in self._NEW_FIELDS
+        }
+        loaded = _load_rows([SimpleNamespace(**legacy_fields)], date(2026, 3, 10))
+        assert len(loaded) == 1
+        got = loaded[0]
+        assert got.is_scheduled is False
+        assert got.is_quantified is False
+        assert got.schedule_basis == ""
+        assert got.last_matched_cluster_id is None
+        assert got.matched_evidence_ids == []
+
+    def test_runtime_timing_columns_not_in_orm(self):
+        from src.storage import CatalystEventRecord
+
+        columns = set(CatalystEventRecord.__table__.columns.keys())
+        assert "event_phase" not in columns
+        assert "days_to_event" not in columns
+        for field in self._NEW_FIELDS:
+            assert field in columns
+
+
+class TestCleanupNode4EventWhitelist:
+    def _cleanup(self, events, target: date):
+        builder = CatalystCalendarBuilder()
+        fake_session = MagicMock()
+        fake_session.query.return_value.filter.return_value.delete.return_value = 0
+        fake_db = MagicMock()
+        fake_db.get_session.return_value.__enter__.return_value = fake_session
+        with patch("src.storage.DatabaseManager", return_value=fake_db), \
+             patch("src.got.catalyst_calendar.GOT_MACRO_CALENDAR_ENABLED", True):
+            builder._cleanup_stale_events(events, target)
+        return fake_session
+
+    def _expressions(self, session) -> list[str]:
+        return [
+            str(call.args[0].compile(compile_kwargs={"literal_binds": True}))
+            for call in session.query.return_value.filter.call_args_list
+        ]
+
+    def test_stale_delete_excludes_node4_event_but_keeps_other_sources(self):
+        kept = CatalystEvent(
+            event_id="n1",
+            event_date=date(2026, 10, 23),
+            event_type="narrative",
+            title="测试",
+            sector="券商",
+            source="llm_narrative",
+        )
+        session = self._cleanup([kept], date(2026, 10, 21))
+        expressions = self._expressions(session)
+        assert len(expressions) == 2  # 过期清理 + 残留清理
+        expired_expr, stale_expr = expressions
+        # 过期删除不按 source 过滤：node4_event 仅按 expires_at 淘汰
+        assert "expires_at" in expired_expr
+        assert "source" not in expired_expr
+        assert "node4_event" not in stale_expr
+        assert "global_map" in stale_expr
+        assert "global_manual" in stale_expr
+
+    def test_node4_event_only_day_does_not_crash_or_target_node4(self):
+        node4 = CatalystEvent(
+            event_id="node4:cls:abc:2026-10-25",
+            event_date=date(2026, 10, 25),
+            event_type="narrative",
+            title="OpenAI GPT-Ada 发布",
+            sector="半导体",
+            source="node4_event",
+            is_scheduled=True,
+        )
+        session = self._cleanup([node4], date(2026, 10, 21))
+        expressions = self._expressions(session)
+        assert len(expressions) == 2
+        assert all("node4_event" not in expr for expr in expressions[1:])
+
+    def test_empty_events_cleanup_is_safe(self):
+        session = self._cleanup([], date(2026, 10, 21))
+        expressions = self._expressions(session)
+        assert len(expressions) == 1  # 仅过期清理，跳过残留清理
+        assert "expires_at" in expressions[0]
 
 
 class TestPhaseMapping:

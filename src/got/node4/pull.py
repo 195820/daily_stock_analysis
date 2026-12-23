@@ -18,9 +18,10 @@ Node 3 的板块级资金状态机（``CapitalContext.board_capital_state``）�
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import date, datetime, timedelta
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from src.got.catalyst_config import (
     GOT_NODE4_PULL_LOOKBACK_DAYS,
@@ -144,6 +145,37 @@ def detect_capital_anomaly_boards(capital_ctx: Any, max_boards: int = 10) -> lis
     return [code for code, _ in ordered[:limit]]
 
 
+def _impact_from_confidence(confidence: float) -> int:
+    """置信度 → impact 分级（与 ``pipeline._evidence_impact`` 同口径）。"""
+    if confidence >= 0.8:
+        return 3
+    if confidence >= 0.7:
+        return 2
+    return 1
+
+
+def _parse_sources_seen(value: Any) -> list[str]:
+    """``sources_seen``（JSON 字符串 / 列表）→ 去空字符串列表。"""
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+        try:
+            value = json.loads(text)
+        except (TypeError, ValueError):
+            return [text]
+    if isinstance(value, str):
+        text = value.strip()
+        return [text] if text else []
+    if isinstance(value, (list, tuple, set)):
+        return [
+            str(entry).strip()
+            for entry in value
+            if str(entry or "").strip()
+        ]
+    return []
+
+
 def _evidence_row(
     item: dict,
     *,
@@ -163,11 +195,11 @@ def _evidence_row(
         or is_macro_digest_title(title)
     )
     row = {
-        "cluster_id": item_id,
+        "cluster_id": item.get("cluster_id") or item_id,
         "title": title,
         "direction": str(item.get("direction") or "neutral"),
         "macro_digest": macro_digest,
-        "impact": 1,
+        "impact": _impact_from_confidence(confidence),
         "confidence": min(confidence, _LEDGER_CONFIDENCE_CAP),
         "relevance": "ledger_pull",
         "match_method": "board_ledger",
@@ -176,6 +208,7 @@ def _evidence_row(
         "summary": item.get("summary"),
         "event_kind": item.get("event_kind"),
         "mention_count": item.get("mention_count"),
+        "sources_seen": _parse_sources_seen(item.get("sources_seen")),
         "source": "ledger_pull",
     }
     if item_id:
@@ -329,6 +362,27 @@ def _should_replace_evidence(new_row: dict, old_row: dict) -> bool:
     return _cluster_preference(new_row) > _cluster_preference(old_row)
 
 
+def _is_macro_excluded_item(
+    item: dict,
+    exclude_cluster_ids: set[str],
+    exclude_normalized_titles: set[str],
+) -> bool:
+    """宏观-only 排除：标记行 / 新 ``cls:`` 簇 ID / 旧行归一化标题。"""
+    if item.get("is_macro_only"):
+        return True
+    if exclude_cluster_ids:
+        cluster_id = str(
+            item.get("cluster_id") or item.get("item_id") or ""
+        ).strip()
+        if cluster_id and cluster_id in exclude_cluster_ids:
+            return True
+    if exclude_normalized_titles:
+        norm_title = normalize_title(str(item.get("title") or ""))
+        if norm_title and norm_title in exclude_normalized_titles:
+            return True
+    return False
+
+
 def _is_exempted_announcement_item(item: dict) -> bool:
     """读端防御：公告负面旧误标行且标题已被否定句式豁免时跳过。"""
     kind = str(item.get("event_kind") or "").strip().lower()
@@ -347,6 +401,8 @@ def _merge_ledger_evidence(
     *,
     as_of: Any = None,
     return_provider: Any = None,
+    exclude_cluster_ids: Iterable[str] = (),
+    exclude_normalized_titles: Iterable[str] = (),
 ) -> tuple[int, int, int]:
     """把台账行转换为证据行并合并进 ``board_ledger_evidence``（不覆盖其他板块）。
 
@@ -389,6 +445,16 @@ def _merge_ledger_evidence(
         return_cache[cache_key] = data
         return data
 
+    excluded_ids = {
+        str(value).strip()
+        for value in (exclude_cluster_ids or ())
+        if str(value or "").strip()
+    }
+    excluded_titles = {
+        str(value).strip()
+        for value in (exclude_normalized_titles or ())
+        if str(value or "").strip()
+    }
     total = 0
     deduped = 0
     macro_digest_filtered = 0
@@ -413,6 +479,8 @@ def _merge_ledger_evidence(
         board_rows = compacted
         for item in items:
             if not isinstance(item, dict):
+                continue
+            if _is_macro_excluded_item(item, excluded_ids, excluded_titles):
                 continue
             if _is_exempted_announcement_item(item):
                 continue
@@ -477,6 +545,8 @@ def pull_for_capital_anomalies(
     max_boards: int | None = None,
     *,
     return_provider: Any = None,
+    exclude_cluster_ids: Iterable[str] = (),
+    exclude_normalized_titles: Iterable[str] = (),
 ) -> dict:
     """为资金异动板块回拉近 N 日台账证据，写入 ``news_ctx.board_ledger_evidence``。
 
@@ -507,6 +577,8 @@ def pull_for_capital_anomalies(
         total, deduped, macro_digest_filtered = _merge_ledger_evidence(
             news_ctx, ledger, boards,
             as_of=as_of, return_provider=return_provider,
+            exclude_cluster_ids=exclude_cluster_ids,
+            exclude_normalized_titles=exclude_normalized_titles,
         )
         summary = _pull_summary(
             len(boards), total, deduped, macro_digest_filtered,
@@ -537,6 +609,8 @@ def pull_for_boards(
     max_boards: int | None = None,
     *,
     return_provider: Any = None,
+    exclude_cluster_ids: Iterable[str] = (),
+    exclude_normalized_titles: Iterable[str] = (),
 ) -> dict:
     """按显式板块列表回拉台账证据（Node 4 v2.0 选股池/触发板块用）。
 
@@ -566,6 +640,8 @@ def pull_for_boards(
         total, deduped, macro_digest_filtered = _merge_ledger_evidence(
             news_ctx, ledger, boards,
             as_of=as_of, return_provider=return_provider,
+            exclude_cluster_ids=exclude_cluster_ids,
+            exclude_normalized_titles=exclude_normalized_titles,
         )
         summary = _pull_summary(
             len(boards), total, deduped, macro_digest_filtered,

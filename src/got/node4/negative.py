@@ -247,10 +247,20 @@ def load_board_metrics(
                 board_code,
                 {"stocks": {}, "total_float_mv": 0.0, "total_amount": 0.0},
             )
-            bucket["stocks"][stock_code] = {
+            stock_row = {
                 "float_mv": float_mv,
                 "avg_amt_20d": avg_amt,
             }
+            if "is_suspended" in row:
+                raw_suspended = row.get("is_suspended")
+                if isinstance(raw_suspended, str):
+                    suspended = raw_suspended.strip().lower() in {
+                        "1", "true", "yes", "y", "t",
+                    }
+                else:
+                    suspended = bool(raw_suspended)
+                stock_row["is_suspended"] = suspended
+            bucket["stocks"][stock_code] = stock_row
             if float_mv:
                 bucket["total_float_mv"] += float_mv
             if avg_amt:
@@ -411,6 +421,43 @@ def _normalize_event(raw: Mapping, vocab: Any) -> Optional[dict]:
     }
 
 
+def _canonical_trigger_board(
+    event: Mapping,
+    board_metrics: Mapping,
+) -> tuple[str, bool]:
+    """按流通市值权重 argmax 选规范触发板块；无效时回退事件板块。
+
+    Returns:
+        ``(trigger_board, used_fallback)``。
+    """
+    fallback = str(event.get("board_code") or "")
+    stock_code = str(event.get("stock_code") or "")
+    if not stock_code or not board_metrics:
+        return fallback, True
+    best_board = ""
+    best_ratio = 0.0
+    for board_code in event.get("board_codes") or ():
+        board = board_metrics.get(board_code)
+        if not isinstance(board, Mapping):
+            continue
+        row = (board.get("stocks") or {}).get(stock_code)
+        if not isinstance(row, Mapping):
+            continue
+        if row.get("is_suspended"):
+            return fallback, True
+        float_mv = _finite(row.get("float_mv"))
+        total_mv = _finite(board.get("total_float_mv"))
+        if float_mv is None or total_mv is None or float_mv <= 0 or total_mv <= 0:
+            continue
+        ratio = float_mv / total_mv
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_board = str(board_code)
+    if not best_board:
+        return fallback, True
+    return best_board, False
+
+
 def _spillover_reason(
     event: dict,
     metrics: Mapping,
@@ -419,20 +466,23 @@ def _spillover_reason(
     cluster_min: int,
 ) -> str:
     """返回外溢原因；空串表示不满足龙头外溢。"""
+    trigger_board = str(event.get("trigger_board") or event["board_code"])
     stock_code = event["stock_code"]
     reason = ""
     if stock_code and metrics:
-        if stock_code in (metrics.get("top3_by_float_mv") or []):
+        stocks_map = metrics.get("stocks") or {}
+        is_member = stock_code in stocks_map
+        if is_member and stock_code in (metrics.get("top3_by_float_mv") or []):
             reason = "top3_leader"
-        elif stock_code in (metrics.get("top3_by_amount") or []):
+        elif is_member and stock_code in (metrics.get("top3_by_amount") or []):
             reason = "top3_leader"
         else:
-            row = (metrics.get("stocks") or {}).get(stock_code) or {}
+            row = stocks_map.get(stock_code) or {}
             float_mv = _finite(row.get("float_mv"))
             total_mv = _finite(metrics.get("total_float_mv")) or 0.0
             if float_mv and total_mv > 0 and float_mv / total_mv >= leader_weight:
                 reason = "top3_leader"
-    if not reason and board_cluster.get(event["board_code"], 0) >= cluster_min:
+    if not reason and board_cluster.get(trigger_board, 0) >= cluster_min:
         reason = "cluster_3plus"
     return reason
 
@@ -451,18 +501,23 @@ def _alert_id(day: date, event: dict) -> str:
 
 
 def _build_alert(day: date, event: dict, scope: str, reason: str) -> dict:
+    board_code = event["board_code"]
     board_codes = list(event["board_codes"])
-    if reason == "cluster_3plus":
-        # 成簇外溢只归属触发事件的板块，不广播个股关联的其他板块。
-        trigger_board = event["board_code"]
+    board_name = event["board_name"]
+    trigger_board = str(event.get("trigger_board") or board_code)
+    if scope == "leader_spillover" or reason == "cluster_3plus":
+        # 外溢只归属规范触发板块，不广播个股关联的其他板块。
+        board_code = trigger_board
         board_codes = [trigger_board] if trigger_board else []
+        if trigger_board != event["board_code"]:
+            board_name = str(event.get("trigger_board_name") or board_name)
     return {
         "alert_id": _alert_id(day, event),
         "alert_scope": scope,
         "impact_scope": event["impact_scope"],
-        "board_code": event["board_code"],
+        "board_code": board_code,
         "board_codes": board_codes,
-        "board_name": event["board_name"],
+        "board_name": board_name,
         "stock_code": event["stock_code"],
         "stock_name": event["stock_name"],
         "event_type": event["event_type"],
@@ -513,6 +568,7 @@ def classify_negative_alerts(
     watchlist: Optional[Iterable[str]] = None,
     stock_name_index: Optional[Mapping[str, str]] = None,
     stock_boards: Optional[Mapping[str, Iterable[str]]] = None,
+    trace: Optional[dict] = None,
 ) -> tuple[list[dict], list[dict], dict]:
     """按四类 scope 分流负面事件。
 
@@ -527,6 +583,7 @@ def classify_negative_alerts(
             用于把缺代码的个股事件落个股轻路径。
         stock_boards: ``stock_code -> board_codes``（``load_stock_identity`` 右表）；
             用于给缺板块但已解析代码的事件补首个板块。
+        trace: 可选观测 dict；写入 ``trigger_board_fallback_count``。
 
     Returns:
         ``(alerts, suppressed_rows, counts)``：
@@ -540,6 +597,8 @@ def classify_negative_alerts(
     board_metrics = board_metrics or {}
     name_index = stock_name_index or {}
     code_boards = stock_boards or {}
+    if trace is not None:
+        trace["trigger_board_fallback_count"] = 0
 
     min_confidence = _env_float("GOT_NODE4_NEGATIVE_MIN_CONFIDENCE", _DEFAULT_MIN_CONFIDENCE)
     leader_weight = _env_float("GOT_NODE4_LEADER_WEIGHT_PCT", _DEFAULT_LEADER_WEIGHT)
@@ -571,16 +630,26 @@ def classify_negative_alerts(
                 if board_code not in event["board_codes"]:
                     event["board_codes"].insert(0, board_code)
 
-    # 同板块今日出现负面事件的去重股票数（cluster 外溢判据）。
+    for event in normalized:
+        trigger_board, used_fallback = _canonical_trigger_board(event, board_metrics)
+        event["trigger_board"] = trigger_board or event["board_code"]
+        if used_fallback and trace is not None:
+            trace["trigger_board_fallback_count"] += 1
+        if event["trigger_board"] != event["board_code"]:
+            entry = _resolve_board(vocab, event["trigger_board"])
+            event["trigger_board_name"] = str(getattr(entry, "name", "") or "")
+
+    # 同规范触发板块今日出现负面事件的去重股票数（cluster 外溢判据）。
     board_stocks: dict[str, set[str]] = {}
     for event in normalized:
-        if event["stock_code"] and event["board_code"]:
-            board_stocks.setdefault(event["board_code"], set()).add(event["stock_code"])
+        trigger_board = event["trigger_board"]
+        if event["stock_code"] and trigger_board:
+            board_stocks.setdefault(trigger_board, set()).add(event["stock_code"])
     board_cluster = {code: len(stocks) for code, stocks in board_stocks.items()}
 
     deduped: dict[tuple[str, str, str, str], tuple[float, str, str, dict]] = {}
     for event in normalized:
-        metrics = board_metrics.get(event["board_code"]) or {}
+        metrics = board_metrics.get(event["trigger_board"]) or {}
         reason = ""
         if event["stock_code"] and event["stock_code"] in held:
             scope = "holding_direct"

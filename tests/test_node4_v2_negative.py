@@ -252,6 +252,133 @@ def test_leader_spillover_weight(vocab):
     assert alerts[0]["spillover_reason"] == "top3_leader"
 
 
+def test_leader_spillover_uses_weight_argmax_trigger_board():
+    boards = ["880001", "880002", "880003", "880004", "880409"]
+    vocab = FakeVocab([_entry(code, f"板块{code}") for code in boards])
+    metrics = {}
+    for code in boards:
+        if code == "880409":
+            metrics[code] = _metrics(
+                {
+                    "002024": {"float_mv": 52.5, "avg_amt_20d": 1.0},
+                    "600999": {"float_mv": 47.5, "avg_amt_20d": 1.0},
+                },
+                total_mv=100.0,
+            )
+        else:
+            metrics[code] = _metrics(
+                {
+                    "002024": {"float_mv": 10.0, "avg_amt_20d": 1.0},
+                    "600998": {"float_mv": 990.0, "avg_amt_20d": 1.0},
+                },
+                total_mv=1000.0,
+            )
+    trace = {}
+    alerts, _, counts = classify_negative_alerts(
+        [
+            _event(
+                title="ST易购被立案调查",
+                stock_code="002024",
+                board_code=boards[0],
+                board_codes=boards,
+            )
+        ],
+        None,
+        vocab,
+        metrics,
+        as_of="2026-12-08",
+        trace=trace,
+    )
+    assert counts["leader_spillover"] == 1
+    alert = alerts[0]
+    assert alert["alert_scope"] == "leader_spillover"
+    assert alert["spillover_reason"] == "top3_leader"
+    assert alert["board_code"] == "880409"
+    assert alert["board_codes"] == ["880409"]
+    assert trace == {"trigger_board_fallback_count": 0}
+
+
+def test_leader_spillover_top3_requires_trigger_board_membership(vocab):
+    metrics = {"880001": _metrics(
+        {"600001": {"float_mv": 100.0, "avg_amt_20d": 10.0}},
+        top_float=["600002", "600001"],
+        top_amount=["600002", "600001"],
+    )}
+    alerts, suppressed, counts = classify_negative_alerts(
+        [_event(stock_code="600002", event_type="company")],
+        None,
+        vocab,
+        metrics,
+        as_of="2026-12-08",
+    )
+    assert counts["leader_spillover"] == 0
+    assert counts["suppressed_to_ledger"] == 1
+    assert alerts == []
+    assert len(suppressed) == 1
+
+
+def test_trigger_board_falls_back_when_metrics_missing(vocab):
+    trace = {}
+    _, suppressed, counts = classify_negative_alerts(
+        [
+            _event(
+                stock_code="600001",
+                board_code="880002",
+                board_codes=["880001", "880002"],
+            )
+        ],
+        None,
+        vocab,
+        {},
+        as_of="2026-12-08",
+        trace=trace,
+    )
+    assert counts["suppressed_to_ledger"] == 1
+    assert suppressed[0]["board_code"] == "880002"
+    assert trace == {"trigger_board_fallback_count": 1}
+
+
+def test_trigger_board_falls_back_when_stock_suspended():
+    vocab = FakeVocab([_entry("880001", "银行"), _entry("880409", "商贸")])
+    metrics = {
+        "880001": _metrics(
+            {"600001": {"float_mv": 10.0, "avg_amt_20d": 1.0}},
+            top_float=["600001"],
+            top_amount=["600001"],
+            total_mv=100.0,
+        ),
+        "880409": _metrics(
+            {
+                "600001": {
+                    "float_mv": 90.0,
+                    "avg_amt_20d": 1.0,
+                    "is_suspended": True,
+                }
+            },
+            total_mv=100.0,
+        ),
+    }
+    trace = {}
+    alerts, _, counts = classify_negative_alerts(
+        [
+            _event(
+                stock_code="600001",
+                board_code="880001",
+                board_codes=["880001", "880409"],
+            )
+        ],
+        None,
+        vocab,
+        metrics,
+        as_of="2026-12-08",
+        trace=trace,
+    )
+    assert counts["leader_spillover"] == 1
+    assert alerts[0]["board_code"] == "880001"
+    assert alerts[0]["board_codes"] == ["880001"]
+    assert trace == {"trigger_board_fallback_count": 1}
+
+
 def test_leader_spillover_cluster_three_stocks(vocab):
     events = [
         _event(title=f"板块个股{i}负面", stock_code=f"60010{i}") for i in range(3)
@@ -664,3 +791,28 @@ def test_load_board_metrics_env_date_wins_over_latest(tmp_path, vocab, monkeypat
 
 def test_load_board_metrics_missing_returns_empty(tmp_path, vocab):
     assert load_board_metrics("2026-12-08", vocab, supply_dir=tmp_path) == {}
+
+
+def test_load_board_metrics_carries_is_suspended(tmp_path, vocab):
+    _write_snapshot(
+        tmp_path / "2026-12-08.json",
+        "2026-12-08",
+        {
+            "600001": {
+                "code": "600001",
+                "board_codes": ["880001"],
+                "float_mv": 100.0,
+                "avg_amt_20d": 10.0,
+                "is_suspended": True,
+            },
+            "600002": {
+                "code": "600002",
+                "board_codes": ["880001"],
+                "float_mv": 50.0,
+                "avg_amt_20d": 30.0,
+            },
+        },
+    )
+    metrics = load_board_metrics("2026-12-08", vocab, supply_dir=tmp_path)
+    assert metrics["880001"]["stocks"]["600001"]["is_suspended"] is True
+    assert "is_suspended" not in metrics["880001"]["stocks"]["600002"]

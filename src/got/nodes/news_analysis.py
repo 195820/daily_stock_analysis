@@ -29,6 +29,11 @@ from src.got.schemas import (
 )
 from src.got.news_feeds import fetch_all_news_pool, filter_carried_pool
 from src.got.news_url import canonicalize_url
+from src.got.node4.normalization import (
+    compute_raw_key,
+    infer_source_type,
+    normalize_published_at,
+)
 from src.got.news_retrieval import (
     news_category,
     normalize_title,
@@ -241,11 +246,15 @@ class NewsAnalysisNode:
         except Exception as e:
             logger.warning("[Node 4] Intelligence 初始化失败（降级跳过）: %s", e)
 
-        # Node 4 v2.0 三态开关：打开时走事实源主链路，关闭时逐字保留旧链路。
-        from src.got.catalyst_config import GOT_NODE4_V2_ENABLED
-        if GOT_NODE4_V2_ENABLED:
+        # Node 4 模式解析（node4_mode）：v2/v3 走事实源主链路，v1 逐字保留旧链路。
+        from src.got.catalyst_config import node4_mode
+        mode = node4_mode()
+        if mode == "v2":
             from src.got.node4.pipeline import run_v2
             return await run_v2(self, bar_complete, business_date, holdings_context)
+        if mode == "v3":
+            from src.got.node4.pipeline import run_v3
+            return await run_v3(self, bar_complete, business_date, holdings_context)
 
         # Step 1: 并发采集新闻
         raw_news, raw_pool, data_quality = await self._fetch_news()
@@ -415,6 +424,21 @@ class NewsAnalysisNode:
             available_fields=available,
             missing_fields=missing,
         )
+        try:
+            from src.got import news_feeds as _news_feeds
+
+            diagnostics_getter = getattr(_news_feeds, "get_last_feed_diagnostics", None)
+            feed_diag = diagnostics_getter() if callable(diagnostics_getter) else None
+            wscn_diag = (
+                feed_diag.get("wallstreetcn") if isinstance(feed_diag, dict) else None
+            )
+            if isinstance(wscn_diag, dict) and wscn_diag.get("status") == "error":
+                failed = list(data_quality.fetch_failed_fields or [])
+                if "wallstreetcn" not in failed:
+                    failed.append("wallstreetcn")
+                data_quality.fetch_failed_fields = failed
+        except Exception:  # noqa: BLE001 — 诊断缺失不得阻断采集
+            pass
 
         total = sum(stats.values())
         logger.info(
@@ -1647,6 +1671,14 @@ class NewsAnalysisNode:
         """
         if not raw_news:
             return 0, 0
+        originals_by_norm: Dict[str, List[Dict]] = {}
+        for original in raw_news:
+            original_title = (original.get("title") or "").strip()
+            if not original_title:
+                continue
+            norm_title = self._normalize_title(original_title)
+            if norm_title:
+                originals_by_norm.setdefault(norm_title, []).append(original)
         raw_news = self._merge_same_title_rows(raw_news)
 
         today = as_of or date.today()
@@ -1657,15 +1689,37 @@ class NewsAnalysisNode:
             with db.get_session() as session:
                 for item in raw_news:
                     title = item.get("title", "").strip()
-                    source = item.get("source", "unknown")
+                    source = item.get("source") or "unknown"
                     if not title:
                         continue
                     url = (item.get("url") or "").strip() or None
-                    published_at = (item.get("published_date") or "").strip() or None
+                    source_type = infer_source_type(source, item.get("source_type"))
+                    raw_published = (
+                        item.get("published_date") or item.get("published_at") or ""
+                    )
+                    normalized_published = normalize_published_at(
+                        raw_published, source=source, source_type=source_type,
+                    )
+                    item["published_at"] = normalized_published
+                    published_at = normalized_published or None
+                    raw_key = compute_raw_key(source, normalized_published, title)
+                    snippet = (item.get("snippet") or item.get("summary") or "").strip()
+                    level = str(item.get("level") or "").strip()
+                    is_important = bool(item.get("is_important")) or level == "A"
+                    is_digest = bool(item.get("is_digest"))
                     url_canonical = canonicalize_url(url or "") or None
                     meta = self._attention_meta(item)
 
                     title_norm = self._normalize_title(title)
+                    originals = originals_by_norm.get(title_norm, [])
+
+                    def _attach(raw_key_value: Any, raw_id_value: Any) -> None:
+                        item["raw_key"] = raw_key_value
+                        item["raw_id"] = raw_id_value
+                        for original in originals:
+                            original["raw_key"] = raw_key_value
+                            original["raw_id"] = raw_id_value
+                            original["published_at"] = normalized_published
 
                     # Step 0: URL 指纹匹配（同源同链接 → 同一条，换标题也算）
                     existing = None
@@ -1718,6 +1772,21 @@ class NewsAnalysisNode:
                             existing.published_at = published_at
                         if url_canonical and not getattr(existing, "url_canonical", None):
                             existing.url_canonical = url_canonical
+                        # v3.0 新列：仅补空，绝不覆盖既有 cluster_id
+                        existing_raw_key = getattr(existing, "raw_key", None) or raw_key
+                        if raw_key and not getattr(existing, "raw_key", None):
+                            existing.raw_key = raw_key
+                        if source_type and not getattr(existing, "source_type", None):
+                            existing.source_type = source_type
+                        if snippet and not getattr(existing, "snippet", None):
+                            existing.snippet = snippet
+                        if level and not getattr(existing, "level", None):
+                            existing.level = level
+                        if is_important and not getattr(existing, "is_important", 0):
+                            existing.is_important = 1
+                        if is_digest and not getattr(existing, "is_digest", 0):
+                            existing.is_digest = 1
+                        _attach(existing_raw_key, getattr(existing, "id", None))
                         # P0-1 热榜元数据：platform 补空不覆盖、名次取更靠前、热度补空
                         if meta["platform"] and not getattr(existing, "platform", None):
                             existing.platform = meta["platform"]
@@ -1735,7 +1804,7 @@ class NewsAnalysisNode:
                             existing.heat = meta["heat"]
                         updated += 1
                     else:
-                        session.add(Node4RawNewsRecord(
+                        record = Node4RawNewsRecord(
                             title_normalized=title_norm,
                             title_original=title,
                             source=source,
@@ -1752,7 +1821,16 @@ class NewsAnalysisNode:
                             rank=meta["rank"],
                             heat=meta["heat"],
                             snapshot_count=1,
-                        ))
+                            raw_key=raw_key,
+                            source_type=source_type,
+                            snippet=snippet or None,
+                            level=level or None,
+                            is_important=1 if is_important else 0,
+                            is_digest=1 if is_digest else 0,
+                        )
+                        session.add(record)
+                        session.flush()
+                        _attach(raw_key, getattr(record, "id", None))
                         persisted += 1
 
                 session.commit()

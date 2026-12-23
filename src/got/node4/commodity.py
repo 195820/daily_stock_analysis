@@ -3,7 +3,7 @@
 
 用同花顺期货热榜的当日涨跌，配合本地历史序列算出 5 日累计涨跌；超过阈值时
 按 ``COMMODITY_BOARD_KEYWORDS`` 映射到 314 板块，产出 ``supply_shock`` 事件。
-零 LLM：涨跌口径完全规则化，历史序列原子写盘（保留最近 10 个交易日）。
+零 LLM：涨跌口径完全规则化，历史序列按根品种代码原子写盘（保留最近 60 个交易日）。
 
 供数 fail-open：网络/文件异常返回空事件 + 状态，不阻断 GOT。
 """
@@ -30,6 +30,8 @@ __all__ = [
     "compute_weekly_change",
     "compute_window_change",
     "compute_commodity_windows",
+    "normalize_commodity_history",
+    "migrate_commodity_history_file",
     "build_commodity_events",
     "to_commodity_signals",
 ]
@@ -44,7 +46,7 @@ _HEADERS = {
     "Accept": "application/json, text/plain, */*",
 }
 _DEFAULT_HISTORY_PATH = "data/got_node4/commodity_history.json"
-_HISTORY_MAX_DATES = 10
+_HISTORY_MAX_DATES = 60
 _WEEK_WINDOW = 5
 
 
@@ -315,11 +317,13 @@ def compute_weekly_change(history: Mapping[str, Mapping], code: str) -> Optional
     """按最近 ≤5 个有该品种的交易日复合累计涨跌幅（%）。"""
     if not history or not code:
         return None
+    root = _root_code(code)
+    normalized = normalize_commodity_history(history)
     values: list[float] = []
-    for _day, row in sorted(history.items(), key=lambda item: str(item[0])):
-        if not isinstance(row, Mapping) or code not in row:
+    for _day, row in sorted(normalized.items(), key=lambda item: str(item[0])):
+        if not isinstance(row, Mapping) or root not in row:
             continue
-        pct = _finite(row.get(code))
+        pct = _finite(row.get(root))
         if pct is not None:
             values.append(pct)
     if not values:
@@ -330,11 +334,43 @@ def compute_weekly_change(history: Mapping[str, Mapping], code: str) -> Optional
     return round((factor - 1.0) * 100.0, 4)
 
 
+def normalize_commodity_history(history: Mapping[str, Mapping]) -> dict[str, dict[str, float]]:
+    """归一化商品历史：按日把合约代码映射为根品种代码，幂等且确定性。
+
+    同一根品种在同一天出现多个有限涨跌幅时，按原始代码排序后取算术均值
+    （仅保留 4 位小数，与历史落盘精度一致）；无效/非有限值丢弃。
+    """
+    normalized: dict[str, dict[str, float]] = {}
+    if not isinstance(history, Mapping):
+        return normalized
+    for day, row in history.items():
+        if not isinstance(row, Mapping):
+            continue
+        grouped: dict[str, list[tuple[str, float]]] = {}
+        for code, value in row.items():
+            pct = _finite(value)
+            if pct is None:
+                continue
+            grouped.setdefault(_root_code(code), []).append((str(code), pct))
+        if not grouped:
+            continue
+        clean: dict[str, float] = {}
+        for root in sorted(grouped):
+            items = sorted(grouped[root], key=lambda item: item[0])
+            if len(items) == 1:
+                clean[root] = items[0][1]
+            else:
+                mean = sum(pct for _code, pct in items) / len(items)
+                clean[root] = round(mean, 4)
+        normalized[str(day)[:10]] = clean
+    return dict(sorted(normalized.items()))
+
+
 def _history_by_date(history: Mapping[str, Mapping]) -> dict[date, Mapping]:
     parsed: dict[date, Mapping] = {}
     if not isinstance(history, Mapping):
         return parsed
-    for key, row in history.items():
+    for key, row in normalize_commodity_history(history).items():
         day = _parse_iso_date(key)
         if day is None or not isinstance(row, Mapping):
             continue
@@ -348,7 +384,7 @@ def _value_for_day(
     row = by_date.get(day)
     if not isinstance(row, Mapping):
         return None
-    return _finite(row.get(code))
+    return _finite(row.get(_root_code(code)))
 
 
 def _trading_sessions_ending(
@@ -402,6 +438,7 @@ def compute_window_change(
         return None
     if count <= 0:
         return None
+    root = _root_code(code)
     by_date = _history_by_date(history)
     if as_of is not None:
         anchor = _parse_iso_date(as_of)
@@ -415,7 +452,7 @@ def compute_window_change(
         return None
     values: list[float] = []
     for day in reversed(sessions):  # 时间正序
-        value = _value_for_day(by_date, day, code)
+        value = _value_for_day(by_date, day, root)
         if value is None:
             return None
         values.append(value)
@@ -436,6 +473,7 @@ def compute_commodity_windows(
     result: dict[str, Any] = {"1d": None, "3d": None, "5d": None, "continuous_days": 0}
     if not history or not code:
         return result
+    root = _root_code(code)
     by_date = _history_by_date(history)
     if as_of is not None:
         anchor = _parse_iso_date(as_of)
@@ -444,15 +482,16 @@ def compute_commodity_windows(
     if anchor is None:
         return result
     checker = is_trading_day or _default_is_trading_day
+    normalized_history = normalize_commodity_history(history)
     for count in (1, 3, 5):
         result[f"{count}d"] = compute_window_change(
-            history, code, count, anchor, is_trading_day=checker
+            normalized_history, root, count, anchor, is_trading_day=checker
         )
     try:
         anchor_open = bool(checker(anchor))
     except Exception:  # noqa: BLE001
         anchor_open = False
-    if not anchor_open or _value_for_day(by_date, anchor, code) is None:
+    if not anchor_open or _value_for_day(by_date, anchor, root) is None:
         return result
     continuous = 0
     cursor = anchor
@@ -464,7 +503,7 @@ def compute_commodity_windows(
         except Exception:  # noqa: BLE001
             is_open = False
         if is_open:
-            if _value_for_day(by_date, cursor, code) is None:
+            if _value_for_day(by_date, cursor, root) is None:
                 break
             continuous += 1
         cursor -= timedelta(days=1)
@@ -490,7 +529,7 @@ def _load_history(path: Path) -> dict[str, dict[str, float]]:
         clean = {str(code): value for code, value in row.items() if _finite(value) is not None}
         if clean:
             history[str(day)[:10]] = {code: float(value) for code, value in clean.items()}
-    return history
+    return normalize_commodity_history(history)
 
 
 def _write_history(path: Path, history: Mapping[str, Mapping]) -> None:
@@ -501,6 +540,42 @@ def _write_history(path: Path, history: Mapping[str, Mapping]) -> None:
         encoding="utf-8",
     )
     os.replace(tmp, path)
+
+
+def migrate_commodity_history_file(path: str | Path) -> dict[str, int]:
+    """原子迁移历史文件中的完整合约键为根品种键，幂等。
+
+    Returns:
+        ``{"changed_dates": int, "changed_contracts": int}``；已是根键时均为 0
+        且不重写文件。文件缺失或损坏时返回 0（fail-open）。
+    """
+    stats = {"changed_dates": 0, "changed_contracts": 0}
+    target = Path(path)
+    if not target.exists():
+        return stats
+    try:
+        payload = json.loads(target.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001 — 坏档不覆盖
+        logger.warning("[Node4/commodity] 历史迁移读取失败 %s: %s", target, exc)
+        return stats
+    if not isinstance(payload, Mapping):
+        return stats
+    changed_dates: set[str] = set()
+    changed_contracts = 0
+    for day, row in payload.items():
+        if not isinstance(row, Mapping):
+            continue
+        for code, value in row.items():
+            if _finite(value) is None or str(code) != _root_code(code):
+                changed_contracts += 1
+                changed_dates.add(str(day)[:10])
+    if changed_contracts <= 0:
+        return stats
+    normalized = normalize_commodity_history(payload)
+    _write_history(target, normalized)
+    stats["changed_dates"] = len(changed_dates)
+    stats["changed_contracts"] = changed_contracts
+    return stats
 
 
 # --------------------------------------------------------------------------- #
@@ -654,7 +729,19 @@ def build_commodity_events(
                 detail["reason"] = str(fetch_diag.get("reason") or "payload_empty")
                 return [], "failed"
 
-        history = _load_history(path)
+        history = normalize_commodity_history(_load_history(path))
+        all_quotes = list(quotes or [])
+        primary_by_root: dict[str, dict] = {}
+        for quote in all_quotes:
+            root = _root_code(quote.get("code", ""))
+            if not root:
+                continue
+            prior = primary_by_root.get(root)
+            value = _finite(quote.get("change_pct")) or 0.0
+            prior_value = abs(_finite(prior.get("change_pct")) or 0.0) if prior else -1.0
+            if prior is None or abs(value) > prior_value:
+                primary_by_root[root] = quote
+        primary_quotes = list(primary_by_root.values())
         exact_coverage = 1.0
         root_coverage = 1.0
         history_gap_days: Optional[int] = None
@@ -664,7 +751,7 @@ def build_commodity_events(
             prev_row = history.get(prev_key)
             prev_codes = set(prev_row.keys()) if isinstance(prev_row, Mapping) else set()
             if prev_codes:
-                current_codes = {quote["code"] for quote in quotes}
+                current_codes = {quote["code"] for quote in all_quotes}
                 exact_coverage = len(prev_codes & current_codes) / len(prev_codes)
                 prev_roots = {_root_code(code) for code in prev_codes}
                 current_roots = {_root_code(code) for code in current_codes}
@@ -690,12 +777,23 @@ def build_commodity_events(
             )
             detail["reason"] = "low_coverage"
             return [], "degraded"
-        history[day] = {quote["code"]: quote["change_pct"] for quote in quotes}
+        # 历史根品种落盘：同一 root 多合约取最大绝对变动主合约（确定性），
+        # 事件生成同样只用主合约，避免同根多合约重复产事件。
+        day_values: dict[str, float] = {}
+        for quote in primary_quotes:
+            root = _root_code(quote.get("code", ""))
+            value = _finite(quote.get("change_pct"))
+            if root and value is not None:
+                day_values[root] = float(value)
+        if day_values:
+            history[day] = day_values
         history = dict(sorted(history.items())[-_HISTORY_MAX_DATES:])
 
         events: list[dict] = []
-        for quote in quotes:
-            windows = compute_commodity_windows(history, quote["code"], as_of=day)
+        for quote in primary_quotes:
+            windows = compute_commodity_windows(
+                history, _root_code(quote["code"]), as_of=day
+            )
             window_changes = {
                 "1d": windows.get("1d"),
                 "3d": windows.get("3d"),
@@ -744,7 +842,7 @@ def build_commodity_events(
                 "change_pct": change,
                 "window_changes": window_changes,
                 "continuous_days": windows.get("continuous_days", 0),
-                "coverage": exact_coverage,
+                "coverage": root_coverage,
                 "exact_coverage": exact_coverage,
                 "root_coverage": root_coverage,
                 "as_of": day,

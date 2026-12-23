@@ -237,6 +237,52 @@ def _parse_terms(value: Any) -> list[str]:
     return [part.strip() for part in text.split(",") if part.strip()]
 
 
+def _as_bool(value: Any, default: bool = False) -> bool:
+    """安全转布尔：兼容 bool/int/常见字符串；无法判定时回退 default。"""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = _as_str(value).lower()
+    if text in ("1", "true", "yes", "y", "on"):
+        return True
+    if text in ("0", "false", "no", "n", "off", ""):
+        return False
+    return default
+
+
+def _parse_sources(value: Any) -> list[str]:
+    """sources_seen 规范化为去重排序后的字符串列表。"""
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        candidates: Any = value
+    else:
+        text = _as_str(value)
+        if not text:
+            return []
+        try:
+            candidates = json.loads(text)
+        except (TypeError, ValueError):
+            candidates = [part.strip() for part in text.split(",")]
+    if isinstance(candidates, str):
+        candidates = [candidates]
+    elif isinstance(candidates, (list, tuple, set)):
+        candidates = list(candidates)
+    else:
+        return []
+    out = {_as_str(item) for item in candidates}
+    out.discard("")
+    return sorted(out)
+
+
+def _sources_json(value: Any) -> str:
+    """sources_seen → 规范 JSON 列表字符串（排序去重，空列表为 "[]"）。"""
+    return json.dumps(_parse_sources(value), ensure_ascii=False)
+
+
 # =============================================================================
 # 词汇表接地
 # =============================================================================
@@ -420,6 +466,16 @@ def _row(
     confidence: float,
     day: date,
     content_tag: Optional[str] = None,
+    cluster_id: Optional[str] = None,
+    is_macro_only: bool = False,
+    sources_seen: str = "[]",
+    relevance_tier: Optional[str] = None,
+    magnitude_tier: Optional[str] = None,
+    is_scheduled: bool = False,
+    is_quantified: bool = False,
+    horizon_type: Optional[str] = None,
+    is_trend_innovation: bool = False,
+    physical_chain: Optional[str] = None,
 ) -> dict[str, Any]:
     return {
         "item_id": item_id,
@@ -440,6 +496,16 @@ def _row(
         "first_seen_date": day,
         "last_seen_date": day,
         "content_tag": content_tag,
+        "cluster_id": cluster_id,
+        "is_macro_only": is_macro_only,
+        "sources_seen": sources_seen,
+        "relevance_tier": relevance_tier,
+        "magnitude_tier": magnitude_tier,
+        "is_scheduled": is_scheduled,
+        "is_quantified": is_quantified,
+        "horizon_type": horizon_type,
+        "is_trend_innovation": is_trend_innovation,
+        "physical_chain": physical_chain,
     }
 
 
@@ -493,6 +559,18 @@ def build_ledger_rows(
         bucket = _signal_bucket(item, title, summary, event_type)
         direction = _direction(item, text)
         confidence = _confidence(item, kind)
+        cluster_id = (
+            _as_str(_pick(item, ("cluster_id", "event_cluster_id")), 64) or None
+        )
+        is_macro_only = _as_bool(item.get("is_macro_only"))
+        sources_seen = _sources_json(item.get("sources_seen"))
+        relevance_tier = _as_str(item.get("relevance_tier"), 16) or None
+        magnitude_tier = _as_str(item.get("magnitude_tier"), 16) or None
+        is_scheduled = _as_bool(item.get("is_scheduled"))
+        is_quantified = _as_bool(item.get("is_quantified"))
+        horizon_type = _as_str(item.get("horizon_type"), 16) or None
+        is_trend_innovation = _as_bool(item.get("is_trend_innovation"))
+        physical_chain = _as_str(item.get("physical_chain")) or None
 
         # 仅按显式 board 字段挂载；无显式 board 时落 unmapped 行（规则词表映射已废除）。
         mentions = _explicit_boards(item, vocab)
@@ -530,6 +608,16 @@ def build_ledger_rows(
                     confidence=confidence,
                     day=day,
                     content_tag=content_tag,
+                    cluster_id=cluster_id,
+                    is_macro_only=is_macro_only,
+                    sources_seen=sources_seen,
+                    relevance_tier=relevance_tier,
+                    magnitude_tier=magnitude_tier,
+                    is_scheduled=is_scheduled,
+                    is_quantified=is_quantified,
+                    horizon_type=horizon_type,
+                    is_trend_innovation=is_trend_innovation,
+                    physical_chain=physical_chain,
                 )
             )
     return rows
@@ -580,6 +668,16 @@ def _model_kwargs(row: Mapping[str, Any]) -> dict[str, Any]:
         "first_seen_date": _coerce_date(row.get("first_seen_date")),
         "last_seen_date": _coerce_date(row.get("last_seen_date")),
         "content_tag": _as_str(row.get("content_tag"), 32) or None,
+        "cluster_id": _as_str(row.get("cluster_id"), 64) or None,
+        "is_macro_only": _as_bool(row.get("is_macro_only")),
+        "sources_seen": _sources_json(row.get("sources_seen")),
+        "relevance_tier": _as_str(row.get("relevance_tier"), 16) or None,
+        "magnitude_tier": _as_str(row.get("magnitude_tier"), 16) or None,
+        "is_scheduled": _as_bool(row.get("is_scheduled")),
+        "is_quantified": _as_bool(row.get("is_quantified")),
+        "horizon_type": _as_str(row.get("horizon_type"), 16) or None,
+        "is_trend_innovation": _as_bool(row.get("is_trend_innovation")),
+        "physical_chain": _as_str(row.get("physical_chain")) or None,
     }
 
 
@@ -612,6 +710,18 @@ def _apply_update(existing: Node4BoardLedgerRecord, row: Mapping[str, Any]) -> N
     existing.trigger_terms = _as_str(row.get("trigger_terms")) or None
     existing.confidence = row.get("confidence")
     existing.content_tag = _as_str(row.get("content_tag"), 32) or None
+    new_cluster_id = _as_str(row.get("cluster_id"), 64)
+    if new_cluster_id:
+        existing.cluster_id = new_cluster_id
+    existing.is_macro_only = _as_bool(row.get("is_macro_only"))
+    existing.sources_seen = _sources_json(row.get("sources_seen"))
+    existing.relevance_tier = _as_str(row.get("relevance_tier"), 16) or None
+    existing.magnitude_tier = _as_str(row.get("magnitude_tier"), 16) or None
+    existing.is_scheduled = _as_bool(row.get("is_scheduled"))
+    existing.is_quantified = _as_bool(row.get("is_quantified"))
+    existing.horizon_type = _as_str(row.get("horizon_type"), 16) or None
+    existing.is_trend_innovation = _as_bool(row.get("is_trend_innovation"))
+    existing.physical_chain = _as_str(row.get("physical_chain")) or None
 
 
 def _upsert_row(session: Any, row: Mapping[str, Any]) -> str:
@@ -747,6 +857,8 @@ def _row_to_item(row: Node4BoardLedgerRecord) -> Optional[dict[str, Any]]:
     item = {
         "item_id": _as_str(row.item_id),
         "event_kind": _as_str(row.event_kind),
+        "board_code": _as_str(row.board_code),
+        "board_name": _as_str(row.board_name) or None,
         "title": _as_str(row.title),
         "summary": _as_str(row.summary) or None,
         "source": _as_str(row.source) or None,
@@ -761,6 +873,16 @@ def _row_to_item(row: Node4BoardLedgerRecord) -> Optional[dict[str, Any]]:
         "first_seen": _iso_date(row.first_seen_date),
         "last_seen": _iso_date(row.last_seen_date),
         "content_tag": _as_str(row.content_tag, 32) or None,
+        "cluster_id": _as_str(row.cluster_id, 64) or None,
+        "is_macro_only": bool(row.is_macro_only),
+        "sources_seen": _parse_sources(row.sources_seen),
+        "relevance_tier": _as_str(row.relevance_tier, 16) or None,
+        "magnitude_tier": _as_str(row.magnitude_tier, 16) or None,
+        "is_scheduled": bool(row.is_scheduled),
+        "is_quantified": bool(row.is_quantified),
+        "horizon_type": _as_str(row.horizon_type, 16) or None,
+        "is_trend_innovation": bool(row.is_trend_innovation),
+        "physical_chain": _as_str(row.physical_chain) or None,
     }
     if _is_exempted_announcement_row(
         item.get("event_kind"), item.get("direction"), item.get("title")

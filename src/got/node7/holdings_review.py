@@ -899,6 +899,15 @@ def review_holdings(
             # 旧版告警兼容：仅 hold -> alert 升级；已有 alert/reduce 绝不降级或覆盖
             alert_level = "alert"
 
+        if alert_level in ("alert", "reduce") and not reasons_text:
+            detail_parts: list[str] = []
+            for detail in (evidence["l2_text"], evidence["l3_text"]):
+                if detail and detail not in detail_parts:
+                    detail_parts.append(detail)
+            reasons_text = "；".join(detail_parts)
+            if reasons_text:
+                board_note = ""
+
         # 1) 体制硬止损优先，压过一切告警
         if pnl_pct < threshold:
             decisions.append(

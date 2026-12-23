@@ -809,6 +809,12 @@ class CatalystEvent(BaseModel):
         description="事件时间相位：pre_run（T-5..T-1）/ landing（T0..T+1）/ "
                     "far（>T+5）/ past（<T-1）；None=距离未知",
     )
+    # Node 4 v3.0 契约字段（默认值保旧归档/旧构造点兼容）
+    is_scheduled: bool = Field(default=False, description="是否日程型事件（可提前排期）")
+    is_quantified: bool = Field(default=False, description="是否含量化数值")
+    schedule_basis: str = Field(default="", description="排期依据（如财报预约/解禁日程）")
+    last_matched_cluster_id: Optional[str] = Field(default=None, description="最近命中的跨日簇 ID")
+    matched_evidence_ids: list[str] = Field(default_factory=list, description="命中的证据 ID 列表")
     created_at: Optional[date] = None
 
 
@@ -880,6 +886,35 @@ class NewsContext(BaseModel):
     node4_v2_meta: Optional[dict] = Field(
         default=None,
         description="v2 运行元数据（桶计数/截断率/幻觉率/feed_status/台账覆盖度等）",
+    )
+    # ── Node 4 v3.0（2026-12-22，全部默认空：旧归档回读/旧构造点不受影响）──
+    feed_diagnostics: dict = Field(
+        default_factory=dict,
+        description="各新闻源供给诊断（成功/失败/条数/延迟等）",
+    )
+    fast_catalysts: list[dict] = Field(
+        default_factory=list,
+        description="快速催化事件（时效优先，供当日决策消费）",
+    )
+    slow_burn_radar: list[dict] = Field(
+        default_factory=list,
+        description="慢变量雷达（跨日趋势/创新/物理链）",
+    )
+    commodity_snapshot: dict = Field(
+        default_factory=dict,
+        description="商品价格快照（与 commodity_signals 并存，供 v3 消费）",
+    )
+    macro_only_cluster_ids: list[str] = Field(
+        default_factory=list,
+        description="仅宏观、无板块归属的簇 ID 列表",
+    )
+    macro_only_normalized_titles: list[str] = Field(
+        default_factory=list,
+        description="仅宏观、无板块归属簇的归一化标题列表（回声检测用）",
+    )
+    node4_v3_meta: Optional[dict] = Field(
+        default=None,
+        description="v3 运行元数据（聚类/注册表/慢变量/降级诊断等）",
     )
     blocked_symbols: list[str] = Field(
         default_factory=list,
@@ -1324,6 +1359,10 @@ class HoldingBrief(BaseModel):
         default_factory=list,
         description="当日 PIT 成分股反查得到的 board_code 列表（确定性，按 code 升序）",
     )
+    primary_board_code: str = Field(
+        default="",
+        description="主驱动板 board_code（holding_thesis.primary_board_code，无则空串）",
+    )
 
 
 class HoldingsContext(BaseModel):
@@ -1349,6 +1388,10 @@ class HoldingsContext(BaseModel):
     entry_source_counts: dict[str, int] = Field(
         default_factory=dict,
         description="{thesis, ambush, none} 计数，供归档判断入口锚覆盖率（n≤2 不出统计）",
+    )
+    primary_board_coverage: dict = Field(
+        default_factory=dict,
+        description="主驱动板覆盖率 {positions_total, primary_board_present, coverage}",
     )
     error: Optional[str] = Field(default=None, description="degraded 时的失败原因（不阻断，供归档归因）")
     generated_at: Optional[datetime] = None

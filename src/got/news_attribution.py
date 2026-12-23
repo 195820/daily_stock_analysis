@@ -26,7 +26,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Any, Awaitable, Callable, Iterable, Optional, Sequence
+from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from src.got.board_aliases import sector_name_variants
@@ -132,6 +132,67 @@ def rolling_window_bounds_utc(
     return _to_utc_naive(start_local), _to_utc_naive(end_local)
 
 
+def _raw_news_row_to_dict(row: Any) -> dict:
+    """`node4_raw_news` ORM 行 → 统一回读形状（新旧列均容错）。"""
+    from src.got.node4.normalization import infer_source_type
+
+    fetched = getattr(row, "fetched_date", None)
+    fetched_iso = fetched.isoformat() if hasattr(fetched, "isoformat") else (fetched or "")
+    created_at = getattr(row, "created_at", None)
+    if isinstance(created_at, datetime):
+        created_at = created_at.strftime("%Y-%m-%d %H:%M:%S")
+    else:
+        created_at = str(created_at or "")
+    raw_id = getattr(row, "id", None)
+    source = getattr(row, "source", "") or ""
+    title = getattr(row, "title_original", "") or ""
+    published_at = getattr(row, "published_at", "") or ""
+    return {
+        "raw_id": raw_id,
+        "id": raw_id,
+        "raw_key": getattr(row, "raw_key", None) or "",
+        "title": title,
+        "title_original": title,
+        "title_normalized": getattr(row, "title_normalized", "") or "",
+        "source": source,
+        "source_type": getattr(row, "source_type", None) or infer_source_type(source),
+        "url": getattr(row, "url", "") or "",
+        "published_at": published_at,
+        "published_date": fetched_iso,
+        "created_at": created_at,
+        "fetched_date": fetched_iso,
+        "snippet": getattr(row, "snippet", "") or "",
+        "level": getattr(row, "level", "") or "",
+        "is_important": bool(getattr(row, "is_important", 0)),
+        "cluster_id": getattr(row, "cluster_id", None) or "",
+        "is_digest": bool(getattr(row, "is_digest", 0)),
+        "heat": getattr(row, "heat", None),
+        "rank": getattr(row, "rank", None),
+    }
+
+
+def _coerce_utc_naive(value: Any) -> Optional[datetime]:
+    """datetime 或 'YYYY-MM-DD HH:MM:SS' 字符串 → UTC-naive datetime。"""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return _to_utc_naive(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return _to_utc_naive(parsed)
+    except ValueError:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    return None
+
+
 def load_raw_news(
     as_of: date,
     *,
@@ -145,7 +206,7 @@ def load_raw_news(
     窗口默认：前一交易日 15:00 → `as_of` 13:30（Asia/Shanghai），覆盖 T-1
     盘后到 T 日午盘落库的滚动新闻；`created_at` 以 UTC-naive 存储。
     旧行 `created_at IS NULL` 时仅按 `fetched_date == as_of` 兜底放行。
-    只读；字段映射到 `news_retrieval` 需要的最小形状。表不可用返回 []（fail-open）。
+    只读；字段映射到 `news_retrieval` / 归属抽取需要的最小形状。表不可用返回 []（fail-open）。
     """
     try:
         from sqlalchemy import and_, or_
@@ -180,25 +241,95 @@ def load_raw_news(
                 .all()
             )
             return [
-                {
-                    "title": row.title_original or "",
-                    "source": row.source or "",
-                    "url": row.url or "",
-                    "published_at": row.published_at or "",
-                    "heat": row.heat,
-                    "rank": row.rank,
-                    "fetched_date": (
-                        row.fetched_date.isoformat()
-                        if hasattr(row.fetched_date, "isoformat")
-                        else (row.fetched_date or "")
-                    ),
-                }
+                _raw_news_row_to_dict(row)
                 for row in rows
-                if (row.title_original or "").strip()
+                if (getattr(row, "title_original", "") or "").strip()
             ]
     except Exception as exc:  # noqa: BLE001 — 归属是供数旁路，DB 失败不得阻断 GOT
         logger.warning("[Node 4][attribution] 读取 node4_raw_news 失败（返回空）: %s", exc)
         return []
+
+
+def load_raw_news_window(
+    start_utc: Any,
+    end_utc: Any,
+    limit: int = 8000,
+) -> list[dict]:
+    """72h 专用窗口回读（含正文/重要性/簇等全量列，fail-open 返回 []）。
+
+    主条件：`published_at BETWEEN start_utc AND end_utc`；
+    迟到补采兜底：`created_at BETWEEN start_utc AND end_utc` 且
+    `published_at >= start_utc - 24h`。严格使用归一化 UTC-naive 字符串比较。
+    """
+    try:
+        from sqlalchemy import and_, or_
+
+        from src.storage import DatabaseManager, Node4RawNewsRecord
+
+        start_dt = _coerce_utc_naive(start_utc)
+        end_dt = _coerce_utc_naive(end_utc)
+        if start_dt is None or end_dt is None:
+            return []
+        start_str = start_dt.strftime("%Y-%m-%d %H:%M:%S")
+        end_str = end_dt.strftime("%Y-%m-%d %H:%M:%S")
+        late_floor_str = (start_dt - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
+
+        with DatabaseManager().session_scope() as session:
+            published_cond = and_(
+                Node4RawNewsRecord.published_at >= start_str,
+                Node4RawNewsRecord.published_at <= end_str,
+            )
+            late_cond = and_(
+                Node4RawNewsRecord.created_at >= start_dt,
+                Node4RawNewsRecord.created_at <= end_dt,
+                Node4RawNewsRecord.published_at >= late_floor_str,
+            )
+            rows = (
+                session.query(Node4RawNewsRecord)
+                .filter(or_(published_cond, late_cond))
+                .order_by(
+                    Node4RawNewsRecord.published_at.desc(),
+                    Node4RawNewsRecord.id.desc(),
+                )
+                .limit(int(limit))
+                .all()
+            )
+            return [
+                _raw_news_row_to_dict(row)
+                for row in rows
+                if (getattr(row, "title_original", "") or "").strip()
+            ]
+    except Exception as exc:  # noqa: BLE001 — 回读旁路 fail-open
+        logger.warning("[Node 4][attribution] 读取 node4_raw_news 72h 窗口失败（返回空）: %s", exc)
+        return []
+
+
+def update_raw_news_cluster_ids(raw_key_to_cluster: Mapping[str, str]) -> int:
+    """单事务按 `raw_key` 批量回写 `node4_raw_news.cluster_id`；fail-open 返回 0。"""
+    pairs = [
+        (str(raw_key).strip(), str(cluster_id).strip())
+        for raw_key, cluster_id in (raw_key_to_cluster or {}).items()
+        if str(raw_key or "").strip() and str(cluster_id or "").strip()
+    ]
+    if not pairs:
+        return 0
+    try:
+        from src.storage import DatabaseManager, Node4RawNewsRecord
+
+        updated_total = 0
+        with DatabaseManager().session_scope() as session:
+            for raw_key, cluster_id in pairs:
+                count = session.query(Node4RawNewsRecord).filter(
+                    Node4RawNewsRecord.raw_key == raw_key,
+                ).update(
+                    {Node4RawNewsRecord.cluster_id: cluster_id},
+                    synchronize_session=False,
+                )
+                updated_total += int(count or 0)
+        return updated_total
+    except Exception as exc:  # noqa: BLE001 — 回写失败不阻断聚类主流程
+        logger.warning("[Node 4][attribution] 回写 cluster_id 失败（返回 0）: %s", exc)
+        return 0
 
 
 def build_board_context(shortlist: Sequence[Any]) -> list[BoardContext]:

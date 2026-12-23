@@ -211,6 +211,7 @@ def build_holdings_context(
 
         sector_name = str(getattr(thesis, "sector_name", "") or "") if thesis else ""
         catalyst_id = str(getattr(thesis, "catalyst_event_id", "") or "") if thesis else ""
+        primary_board_code = str(getattr(thesis, "primary_board_code", "") or "") if thesis else ""
         if sector_name and sector_name not in sector_wishes:
             sector_wishes.append(sector_name)
         if catalyst_id and catalyst_id not in catalyst_ids:
@@ -228,12 +229,23 @@ def build_holdings_context(
             catalyst_event_id=catalyst_id,
             entry_source=entry_source,
             board_codes=board_index.get(symbol, []),
+            primary_board_code=primary_board_code,
         ))
 
     zero_board = sum(1 for p in positions if not p.board_codes)
     logger.info(
         "[Holdings] PIT 成分反查: %d/%d 只持仓命中 board_code（%d 只留空）",
         len(positions) - zero_board, len(positions), zero_board,
+    )
+    primary_present = sum(1 for p in positions if p.primary_board_code)
+    primary_board_coverage = {
+        "positions_total": len(positions),
+        "primary_board_present": primary_present,
+        "coverage": (primary_present / len(positions)) if positions else 0.0,
+    }
+    logger.info(
+        "[Holdings] 主驱动板覆盖: %d/%d（coverage=%.3f）",
+        primary_present, len(positions), primary_board_coverage["coverage"],
     )
     logger.info(
         "[Holdings] 持仓上下文: %d 只持仓, %d 个板块诉求, %d 个催化剂锚（入口锚 %s）",
@@ -246,5 +258,6 @@ def build_holdings_context(
         sector_wishes=sector_wishes,
         catalyst_ids=catalyst_ids,
         entry_source_counts=source_counts,
+        primary_board_coverage=primary_board_coverage,
         generated_at=datetime.now(),
     )

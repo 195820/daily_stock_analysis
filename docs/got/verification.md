@@ -1,6 +1,6 @@
 # GOT 待验证 / 影子期清单
 
-> 更新：2026-12-21。旧版已退役影子线与历史读数已清理；当前保留生效中的验证事项与 2026-12-10 基线、2026-12-17 复盘修复验证、2026-12-21 四包实施验证。
+> 更新：2026-12-23。旧版已退役影子线与历史读数已清理；当前保留生效中的验证事项与 2026-12-10 基线、2026-12-17 复盘修复验证、2026-12-21 四包实施验证、2026-12-23 Node 4 v3.0 实施验证。
 
 ## 当前生效影子（登记真源：`src/got/shadow_registry.py`）
 
@@ -103,12 +103,32 @@ python scripts/check_shadow_registry.py --fail-on-expired
 | 唤醒到期 | `880491 半导体` 维持 `excluded=wake_episode_expired` |
 | `watch_alerts` | **0**（本次重放未注入 holdings） |
 
+## 2026-12-23 Node 4 v3.0 实施验证
+
+- **离线回放**：`scripts/replay_node4_v3.py` 导入 ECS 12-22 实盘 `raw_pool.jsonl`（2242 行，title/source/published_at 非空率 100%）与 `ledger_30d.jsonl`（12831 行），恢复原 `created_at/fetched_date` 并显式传 72h UTC 窗口（2026-12-19 05:34 → 2026-12-22 05:34）；`--with-fixture` 实测：`woken_boards_diff.zero_loss=true`（880710/880361/880312 三行动级休眠唤醒板全保留）、`pension_in_outputs=[]` 且 `pension_in_pull=[]`（当前事件 + 历史台账双口径排除）、GPT-Ada Fixture 原型 Top8 命中 880703+880675、`board_events` 双板、priority≈0.70、`event_primary_board=880703`；`macro_events_diff` v2/v3 均 1 条（kept 1 / removed 0 / added 0）、`major_events` 包含全部 11 条原负面告警（v2 128 / v3 121，kept 112 / removed 16 / added 9，差异为 v3 阈值/去重口径，告警零丢失）；单次迭代 45.3s（冷缓存 1000 条 2.9s）、tracemalloc 峰值 99.4MB（门槛 90s/1200M）；`latency_p95_worst_case` 与 `memory_peak` 为固定输出 8 指标之二。
+- **真实 API 审计（P0-3 早期基线，修复前）**：在用户显式授权（`GOT_AUDIT_ALLOW_LLM=1`）下，用临时 SQLite/embed cache/trace 复跑 12-22 replay 数据（真实网络调用，不写生产库/归档；非 LLM 辅助源与 URL 抓取临时跳过）。实测步骤均已执行：`text-embedding-v3` 嵌入 300 条、`embedded_items=302`、`cache_hits=0`、`cancelled=0`、`deadline_exceeded=0`、`embed_ms=4508.65`（当时环境变量 `qwen3.7-text-embedding` 返回 HTTP 400 `AllocationQuota.FreeTierOnly`，本轮改用 `text-embedding-v3`；配额恢复后的 qwen 复跑见下节）；真实精读 6/6 批、`waves=2`、`batch_timeouts=0`、`parse_failures=0`、`output_events=46`（runtime 7/7 ok、28,783 tokens，模型 `deepseek/deepseek-v4-flash`）；全链路 `status=normal`、63.48s、`board_events_boards=6`、`macro_only=43`、`ledger_total_items=11656`。因全链路只有 1 条 eligible direct，Listwise 按契约 `candidates_le_top_k` 跳过；另以 6 条 direct 候选单跑 `rerank_fast_catalysts` 验证真实 LLM：`llm_used=true`、返回 Top5、297 tokens、0 失败。审计证据：`data/got_node4/replay/20261222/live_audit_20261222.json`。
+- **定向回归**：前轮全量定向 **642 passed**（2m46s）；复核后补齐 `_load_ledger_rows_30d` 脱钩与 DashScope batch≤10 回归后，指定套件（`tests/test_node4_mode.py` + `tests/test_node4_v3_*.py` + `tests/test_node7_holdings_review.py`）**205 passed**（1m32s），另 `tests/test_news_retrieval.py` **13 passed**。本轮修复包含：negative Top3 成分股守卫、defensive_supply 全正市值分母、30d 台账 session-safe 映射、DashScope embedding batch=10 上限。未在 ECS 执行代码同步/数据库迁移/定时器重启。
+- **数据/开关**：`GOT_NODE4_V3_ENABLED` 缺省 `false`（生产继续 v2）；`node4_mode()` 四格矩阵与 `V2=0,V3=1` WARNING 回退已单测；`shadow_registry.py` 登记 gate `status=off`，`scripts/check_shadow_registry.py --fail-on-expired` 通过（entries=12 discovered=12）；`board_prototypes_314.json` 314/314 覆盖且 GPT-Ada 正例 Top8 命中、泛宏观/娱乐负例拒绝。
+- **约束**：v3 的 `board_events.confidence` 保持原始值，Node 6 仍按 `confidence >= 0.70` 唤醒；`PriorityScore` 仅排序/独立字段，未接入 Node 6 唤醒；线上切换前仍需完成 ECS 回放 diff 审计与 15 个交易日单盲观察（见 backlog）。
+
+### 召回异常定位与最终真实 API 复跑（2026-12-23）
+
+- **修复前定位证据**：`data/got_node4/replay/20261222/live_diagnostic_20261222.json` 显示原型 `prototype_cards=314` 但 `prototype_vectors_by_code=0`（仅 1 次簇文本 embedding 调用，`_embed_prototype_vectors` 未触发/3s 截断且任一缺失向量触发全量词法回退），48 精读池 `P2=48/P3=0/P4=0`（全宏观），46 事件中 `macro_only=42`、`direct=3`、`board_events_boards=6`，三唤醒板均为 false；同时冷缓存只嵌最新 300 条使旧催化簇无向量。
+- **代码修复**：原型/簇文本 embedding 并行启动且原型用完整 15s deadline；部分原型向量混合召回（embedding 优先 + 缺失卡 lexical 补齐；不同量纲不混排）；精读池对无成员向量簇补嵌（本次 31 簇，597ms 级、≤5s）；选池前轻量 314 原型词法预筛 + P2 16/P3 12/P4 余量配额 + 主题族 cap 4（P1 优先，负面桶不因政策关键词误保送）；原型卡补充原油/布伦特/霍尔木兹/战略石油储备与厄尔尼诺/拉尼娜/大米/小麦/玉米/大豆/育种/农机/粮食生产/油料等主题语义词；精读 Prompt 明确农业播种/种业/生物育种/农机政策与原油供给冲击直连板块，不因海外产地/价格播报降为间接。
+- **真实 API 审计（text-embedding-v3 路径）**（用户显式授权、`GOT_AUDIT_ALLOW_LLM=1`；临时 SQLite/embed cache/trace，非 LLM 辅助源跳过、URL 正文补读开启 30/30 成功）：`text-embedding-v3` 簇文本 300 条 + 原型 314/314 向量 + 精读池补嵌 31/31、0 取消/0 deadline；精读 6/6 批/2 波、48 事件、0 超时/解析失败；`direct=18 / indirect_1hop=18 / macro_only=12`；真实 Listwise 18 候选 `llm_used=true`、Top5；`board_events_rows=38`、`board_events_boards=27`，**880312/880361/880710 三唤醒板全部命中**；端到端 81.0s（embed 5.05s、deepread 34.27s、rerank 0.68s；总 80.61s < 85s deadline），runtime 8/8 ok、50,178 tokens。审计证据：`data/got_node4/replay/20261222/live_audit_20261222.json`；最终诊断：`live_diagnostic_v4_20261222.json`（本地审计资产，`.gitignore` `/data/`）。当时 `qwen3.7-text-embedding` 返回 HTTP 400 `AllocationQuota.FreeTierOnly`，本路径仅进程内使用 `text-embedding-v3`；配额恢复后的生产默认模型复跑见下节。
+- **生产默认 qwen3.7-text-embedding 配额恢复复跑（2026-12-23，用户显式授权 `GOT_AUDIT_ALLOW_LLM=1`）**：未覆盖模型环境，使用临时 SQLite/embed cache/trace。
+  - **冷缓存**：3 文本探针 8.95s/1024 维/归一化正常；全链路 83.4s（embed 5.50s、deepread 30.04s），3 次 embedding 调用：簇 300、原型 314/314、精读补嵌 31/31，0 取消/0 deadline；`direct=21 / indirect=15 / macro_only=12`、`board_events=28 板/50 行`、三唤醒板 880312/880361/880710 全命中；因 `elapsed>=75s` Listwise 按契约跳过（`llm_unavailable`），仅用于召回验收。证据 `live_diagnostic_qwen_20261222.json`。
+  - **预热缓存**：预热 314 原型 + 最新 300 簇文本后，簇 embedding 命中 300/未嵌旧文本、原型命中 314/314、精读池补嵌 21 簇（0.91s）；端到端 **73.63s**（stage 73.37s < 75s Listwise 门、<85s deadline；embed 0.35s、deepread 29.36s、rerank 0.90s）；`direct=22 / indirect=14 / macro_only=12`、`board_events=32 板/51 行`、三唤醒板全命中；真实 Listwise 14 候选 `llm_used=true`、返回 Top5、runtime 8/8 ok、50,532 tokens。证据 `live_diagnostic_qwen_warm2_20261222.json`。
+  - **审计期修复**：deepseek-v4-flash 对 `cls:` 前缀会返回无前缀后缀 ID，现 `rerank_fast_catalysts` 对唯一后缀确定性归一（歧义后缀保持拒绝）且 Prompt 要求保留完整 ID；`embed_texts_cached_v3` 的 `max_miss` 仅作用于最新窗口内未命中项，预热后不再向旧文本补嵌。回归：`test_rerank_resolves_unique_suffix_when_llm_drops_prefix`、`test_rerank_rejects_ambiguous_suffix_without_prefix`、`test_max_miss_warm_newest_window_does_not_embed_older_items`。
+- **最终定向回归**：`tests/test_node4_mode.py` + `tests/test_node4_v3_*.py` + `tests/test_node4_v2_*.py` + `tests/test_node7_holdings_review.py` + `tests/test_news_retrieval.py` 共 **465 passed**（1m59s）；`py_compile` / shadow registry / 文档链接检查通过。
+
 ## 待验证事项
 
 1. **Node 2/3/4/6 v2.0 运行期验收**：使用 fresh 13:30 快照连续运行，确认 Node 3 资金博弈供数、Node 4 台账/证据闭包、Node 6 `v5_defensive` 硬删/软 caution/唤醒与 `watch_alerts` 稳定；不以 2026 OOS 调参。
 2. **Node 7 持仓 LLM 复核影子**：按 `GOT_HOLDINGS_LLM_REVIEW_SHADOW` 判据积累 15–20 个新鲜交易日；缺省关闭键 `=0` 零 LLM 调用。
 3. **30m 13:30 增量性能（可选口径）**：241s > 150s 门禁；D2 方案 B 切换后不再作为生产缺省依赖，仅在显式 `--vol-surge-mode 30m` / 离线 parity 场景评估。
 4. **2026-12-21 四包 ECS 上线步骤与回滚**：上线前备份 `data/stock_analysis.db`（首次启动将幂等迁移 `trade_plans.base_quantity` 与 `holding_thesis_snapshots` 新建档列）；ECS 首次无缓存先运行 `scripts/build_board_ohlcv_cache.py` 全量首建（已有缓存则跑 `scripts/update_board_ohlcv_cache.py` 增量），确认 `data/_replay/board_ohlcv_cache.json` 最新日期未落后于 10 自然日过期阈值，再启用 `dsa-board-ohlcv.timer`（Mon..Fri 13:05，错开 13:15 PIT 与 13:30 GOT）；回滚设 `GOT_HOLDINGS_ONBOARDING_AGENT=0` 关闭建档 Agent 的 LLM 调用、`GOT_NODE4_V2_ENABLED=0` 回退 Node 4 旧链路；上线后观察 Node 4 trace/metrics 的 `unmapped_rate` 与 `feed_detail`（`root_coverage` / `history_gap_days`）。本次未在 ECS 执行同步、定时器重启与真实 LLM 在线调用。
+5. **Node 4 v3.0 灰度前审计与观察**：ECS 备份 `data/stock_analysis.db` 与 `data/got_node4/` 后同步代码、更新 `data/got_node4/board_prototypes_314.json` 并核查商品历史 root-code 迁移；默认保持 `GOT_NODE4_V3_ENABLED=false`，先用 `scripts/replay_node4_v3.py` 生成逐板/行级 diff 与性能/内存报告并人工复核，再在连续 15 个交易日用 `scripts/eval_node4_v3_observational.py` 做 Top5 单盲 A/B/C 评审（固定分母 75，C 档误报率观察基线 <10%）。任何阶段回滚只需保持/恢复 `GOT_NODE4_V3_ENABLED=false`。
 
 ## 口径提醒
 

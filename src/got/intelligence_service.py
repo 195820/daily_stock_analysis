@@ -62,6 +62,13 @@ RSS_MAX_ITEMS = 30
 RSS_LOOKBACK_DAYS = 7
 RSS_MAX_ITEMS_PER_QUERY = 40
 
+# v3.0 海外科技 RSS 独立通道：48h 回溯（至少 2 天）、30 条上限、800 字正文上限
+GLOBAL_TECH_LOOKBACK_DAYS = 2
+GLOBAL_TECH_MAX_ITEMS = 30
+GLOBAL_TECH_SNIPPET_MAX_CHARS = 800
+RSS_SNIPPET_MAX_CHARS = 200
+UNTRUSTED_TEXT_MAX_CHARS = 800
+
 # 通用
 DEFAULT_TIMEOUT = 10
 MAX_CONTENT_LENGTH = 2 * 1024 * 1024  # 2MB
@@ -107,6 +114,23 @@ RSS_BUILTIN_SOURCES = [
      "scope_type": "market", "scope_value": "cn"},
     {"url": "https://www.gov.cn/pushinfo/v150203/rss.xml", "name": "中国政府网原创推荐",
      "scope_type": "market", "scope_value": "cn"},
+]
+
+# 海外科技一手 RSS 源（v3.0 Phase 1）：弥补隔夜海外科技盲区，独立 market="global"
+# 通道、48h 窗口、30 条上限；正文剥离 HTML/脚本并截断至 800 字后以
+# <untrusted_news> 定界送 LLM。
+RSS_GLOBAL_TECH_SOURCES = [
+    {"url": "https://openai.com/blog/rss.xml", "name": "OpenAI Blog",
+     "scope_type": "global_tech", "scope_value": "en", "market": "global"},
+    {"url": "https://nvidianews.nvidia.com/rss/newsroom.xml", "name": "NVIDIA Newsroom",
+     "scope_type": "global_tech", "scope_value": "en", "market": "global"},
+    {"url": "https://www.anthropic.com/news/rss.xml", "name": "Anthropic News",
+     "scope_type": "global_tech", "scope_value": "en", "market": "global"},
+    {"url": "https://techcrunch.com/category/artificial-intelligence/feed/",
+     "name": "TechCrunch AI",
+     "scope_type": "global_tech", "scope_value": "en", "market": "global"},
+    {"url": "https://techcrunch.com/category/robotics/feed/", "name": "TechCrunch Robotics",
+     "scope_type": "global_tech", "scope_value": "en", "market": "global"},
 ]
 
 
@@ -180,6 +204,42 @@ def _to_utc_naive(dt: datetime) -> datetime:
     if dt.tzinfo is not None and dt.utcoffset() is not None:
         return dt.astimezone(timezone.utc).replace(tzinfo=None)
     return dt.replace(tzinfo=None)
+
+
+_SCRIPT_STYLE_BLOCK_RE = re.compile(
+    r"<(script|style)\b[^>]*>.*?</\1\s*>", re.IGNORECASE | re.DOTALL
+)
+_SCRIPT_STYLE_TAG_RE = re.compile(r"</?(?:script|style)\b[^>]*>", re.IGNORECASE)
+_HTML_TAG_RE = re.compile(r"</?[A-Za-z][^>]*>|<!--.*?-->", re.DOTALL)
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_WHITESPACE_RE = re.compile(r"\s+")
+_UNTRUSTED_BOUNDARY_TAG_RE = re.compile(r"</?untrusted_news\s*>", re.IGNORECASE)
+
+
+def sanitize_untrusted_text(
+    text: Any, limit: int = UNTRUSTED_TEXT_MAX_CHARS
+) -> str:
+    """清洗外部不可信文本：剥离 HTML/script/style/控制字符，折叠空白并截断。"""
+    if text is None:
+        return ""
+    if not isinstance(text, str):
+        text = str(text)
+    cleaned = text.replace("<![CDATA[", " ").replace("]]>", " ")
+    cleaned = _SCRIPT_STYLE_BLOCK_RE.sub(" ", cleaned)
+    cleaned = _SCRIPT_STYLE_TAG_RE.sub(" ", cleaned)
+    cleaned = _HTML_TAG_RE.sub(" ", cleaned)
+    cleaned = _CONTROL_CHAR_RE.sub("", cleaned)
+    cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
+    if limit is not None and limit > 0 and len(cleaned) > limit:
+        cleaned = cleaned[:limit]
+    return cleaned
+
+
+def wrap_untrusted_news(text: Any) -> str:
+    """将外部新闻文本包进 <untrusted_news> 数据定界符，阻断 Prompt Injection 逃逸。"""
+    body = "" if text is None else str(text)
+    body = _UNTRUSTED_BOUNDARY_TAG_RE.sub("", body)
+    return f"<untrusted_news>{body}</untrusted_news>"
 
 
 def _parse_pubdate(raw: Optional[str]) -> Optional[datetime]:
@@ -367,8 +427,10 @@ def _fetch_newsnow_template(template_id: str) -> List[Dict[str, Any]]:
 # RSS 采集
 # =============================================================================
 
-def _fetch_rss(url: str) -> List[Dict[str, Any]]:
-    """从 RSS 源采集数据"""
+def _fetch_rss(
+    url: str, snippet_limit: int = RSS_SNIPPET_MAX_CHARS
+) -> List[Dict[str, Any]]:
+    """从 RSS 源采集数据（默认正文 200 字；海外科技源传 800 字）。"""
     cache_key = f"rss:{url}"
     cached = _cache_get(cache_key)
     if cached is not None:
@@ -406,7 +468,10 @@ def _fetch_rss(url: str) -> List[Dict[str, Any]]:
             block = match.group(1)
 
             title_match = title_pattern.search(block)
-            title = title_match.group(1).strip() if title_match else ""
+            title = (
+                sanitize_untrusted_text(title_match.group(1), limit=UNTRUSTED_TEXT_MAX_CHARS)
+                if title_match else ""
+            )
             if not title:
                 continue
 
@@ -415,8 +480,8 @@ def _fetch_rss(url: str) -> List[Dict[str, Any]]:
 
             desc_match = desc_pattern.search(block)
             desc = desc_match.group(1).strip() if desc_match else ""
-            # 去除 HTML 标签
-            desc = re.sub(r"<[^>]+>", "", desc)[:200]
+            # 剥离 HTML/脚本并控制正文长度（CN 兼容 200 字，global_tech 800 字）
+            desc = sanitize_untrusted_text(desc, limit=snippet_limit)
 
             # W5：解析发布时间（此前 pubdate_pattern 定义却从未使用）
             pubdate_match = pubdate_pattern.search(block)
@@ -506,10 +571,10 @@ class IntelligenceService:
         name: str,
         scope_type: Optional[str] = None,
         scope_value: Optional[str] = None,
-        market: str = "cn",
+        market: Optional[str] = None,
         enabled: bool = True,
     ) -> str:
-        """注册 RSS 源"""
+        """注册 RSS 源（已存在时仅刷新显式传入的 market/scope 字段）"""
         if not _is_safe_url(url):
             raise ValueError(f"不安全的 URL: {url}")
 
@@ -522,6 +587,12 @@ class IntelligenceService:
                 existing.url = url
                 existing.name = name
                 existing.enabled = enabled
+                if market:
+                    existing.market = market
+                if scope_type is not None:
+                    existing.scope_type = scope_type
+                if scope_value is not None:
+                    existing.scope_value = scope_value
                 existing.updated_at = utc_naive_now()
             else:
                 record = IntelligenceSourceRecord(
@@ -531,7 +602,7 @@ class IntelligenceService:
                     name=name,
                     scope_type=scope_type,
                     scope_value=scope_value,
-                    market=market,
+                    market=market or "cn",
                     enabled=enabled,
                 )
                 session.add(record)
@@ -609,7 +680,13 @@ class IntelligenceService:
             if src["source_type"] == "newsnow" and src["template_id"]:
                 items = _fetch_newsnow_template(src["template_id"])
             elif src["source_type"] == "rss" and src["url"]:
-                items = _fetch_rss(src["url"])
+                if (src.get("scope_type") == "global_tech"
+                        or src.get("market") == "global"):
+                    items = _fetch_rss(
+                        src["url"], snippet_limit=GLOBAL_TECH_SNIPPET_MAX_CHARS
+                    )
+                else:
+                    items = _fetch_rss(src["url"])
 
             if items:
                 self._persist_items(src["source_id"], items, src)
@@ -652,14 +729,27 @@ class IntelligenceService:
                 .filter(IntelligenceItemRecord.item_id.in_(candidate_ids))
                 .all()
             }
+            is_global_source = (
+                source_meta.get("market") == "global"
+                or source_meta.get("scope_type") == "global_tech"
+            )
             for item_id, published_at, item in prepared:
                 if item_id in existing_ids:
                     continue  # 去重
+                record_title = (item.get("title") or "").strip()
+                record_summary = item.get("summary", "") or ""
+                if is_global_source:
+                    record_title = sanitize_untrusted_text(
+                        record_title, limit=UNTRUSTED_TEXT_MAX_CHARS
+                    )
+                    record_summary = sanitize_untrusted_text(
+                        record_summary, limit=GLOBAL_TECH_SNIPPET_MAX_CHARS
+                    )
                 record = IntelligenceItemRecord(
                     item_id=item_id,
                     source_id=source_id,
-                    title=(item.get("title") or "").strip(),
-                    summary=item.get("summary", "") or "",
+                    title=record_title,
+                    summary=record_summary,
                     url=item.get("url", "") or "",
                     published_at=published_at,
                     scope_type=source_meta.get("scope_type"),
@@ -806,43 +896,67 @@ def fetch_intelligence_items(
         情报条目列表，格式与 news_feeds 输出兼容。
     """
     service = get_intelligence_service()
+    is_global = market == "global"
 
     # 采集（内部有 60s/30s 缓存，批量分析时不会重复打源站）
     stats = service.fetch_enabled_sources()
     total = sum(stats.values())
 
-    # W9：按 market/scope 过滤查询
-    result = service.list_items(days=days, market=market, scope_type=scope_type, limit=100)
-    items = list(result.get("items", []))
-
-    # P1-2：权威 RSS 源单独取片。热榜源（newsnow-*）的 published_at 是采集时刻，
-    # 按 desc 排序会占满全局 limit，政策源的 feed pubDate（往往 1–3 天前）永远被饿死。
-    # 政策/统计线发布节奏是周级，故 RSS 片段用独立窗口（RSS_LOOKBACK_DAYS）。
-    try:
-        rss_result = service.list_items(
-            days=max(days, RSS_LOOKBACK_DAYS), market=market, scope_type=scope_type,
-            limit=RSS_MAX_ITEMS_PER_QUERY, source_id_prefix="rss-",
+    items: List[Dict[str, Any]] = []
+    if is_global:
+        # v3.0 海外科技通道：显式 market="global" 启用 48h 回溯（至少 2 天）与 30 条上限
+        lookback_days = max(days or 1, GLOBAL_TECH_LOOKBACK_DAYS)
+        result = service.list_items(
+            days=lookback_days,
+            market="global",
+            scope_type=scope_type or "global_tech",
+            limit=GLOBAL_TECH_MAX_ITEMS,
         )
-        seen_ids = {it.get("item_id") for it in items}
-        for it in rss_result.get("items", []):
-            if it.get("item_id") in seen_ids:
-                continue
-            items.append(it)
-    except Exception as e:  # noqa: BLE001 — RSS 取片失败不阻断热榜通道
-        logger.warning("[Intelligence] RSS 条目查询失败（降级跳过）: %s", e)
+        items = list(result.get("items", []))[:GLOBAL_TECH_MAX_ITEMS]
+    else:
+        # W9：按 market/scope 过滤查询（默认 market="cn" 兼容既有行为）
+        result = service.list_items(days=days, market=market, scope_type=scope_type, limit=100)
+        items = list(result.get("items", []))
+
+        # P1-2：权威 RSS 源单独取片。热榜源（newsnow-*）的 published_at 是采集时刻，
+        # 按 desc 排序会占满全局 limit，政策源的 feed pubDate（往往 1–3 天前）永远被饿死。
+        # 政策/统计线发布节奏是周级，故 RSS 片段用独立窗口（RSS_LOOKBACK_DAYS）。
+        try:
+            rss_result = service.list_items(
+                days=max(days, RSS_LOOKBACK_DAYS), market=market, scope_type=scope_type,
+                limit=RSS_MAX_ITEMS_PER_QUERY, source_id_prefix="rss-",
+            )
+            seen_ids = {it.get("item_id") for it in items}
+            for it in rss_result.get("items", []):
+                if it.get("item_id") in seen_ids:
+                    continue
+                items.append(it)
+                seen_ids.add(it.get("item_id"))
+        except Exception as e:  # noqa: BLE001 — RSS 取片失败不阻断热榜通道
+            logger.warning("[Intelligence] RSS 条目查询失败（降级跳过）: %s", e)
 
     # 转换为 news_feeds 兼容格式
     merged: List[Dict[str, Any]] = []
     for item in items:
         title = item.get("title", "") or ""
+        snippet = item.get("summary") or title[:150]  # C4：对齐 news_feeds 字段名
+        if is_global:
+            title = sanitize_untrusted_text(title, limit=UNTRUSTED_TEXT_MAX_CHARS)
+            snippet = sanitize_untrusted_text(
+                snippet, limit=GLOBAL_TECH_SNIPPET_MAX_CHARS
+            )
+            if not snippet:
+                snippet = title[:150]
         merged.append({
             "title": title,
-            "snippet": item.get("summary") or title[:150],  # C4：对齐 news_feeds 字段名
+            "snippet": snippet,
             "source": f"intelligence_{item.get('source_id', 'unknown')}",
-            "source_type": "intelligence",
+            "source_type": "global_tech" if is_global else "intelligence",
             "url": item.get("url", "") or "",
             "published_date": item.get("published_at", "") or "",  # C4：对齐 news_feeds 字段名
         })
+        if is_global and len(merged) >= GLOBAL_TECH_MAX_ITEMS:
+            break
 
     logger.info("[Intelligence] 返回 %d 条情报（本次采集 %d 条）", len(merged), total)
     return merged
@@ -879,8 +993,13 @@ def initialize_builtin_sources() -> int:
         except Exception as e:
             logger.warning("[Intelligence] 注册 %s 失败: %s", template_id, e)
 
-    # P1-2 权威 RSS 源（幂等：source_id 由 URL md5 派生，已存在则跳过）
-    for src in RSS_BUILTIN_SOURCES:
+    # P1-2 权威 RSS 源 + v3.0 海外科技 RSS 源（幂等：source_id 由 URL md5 派生，已存在则跳过）
+    builtin_rss_entries = [
+        (src, "cn") for src in RSS_BUILTIN_SOURCES
+    ] + [
+        (src, "global") for src in RSS_GLOBAL_TECH_SOURCES
+    ]
+    for src, default_market in builtin_rss_entries:
         source_id = f"rss-{hashlib.md5(src['url'].encode()).hexdigest()[:12]}"
         if source_id in existing_ids:
             continue
@@ -888,6 +1007,7 @@ def initialize_builtin_sources() -> int:
             service.register_rss_source(
                 src["url"], src["name"],
                 scope_type=src.get("scope_type"), scope_value=src.get("scope_value"),
+                market=src.get("market", default_market),
             )
             registered += 1
         except Exception as e:
