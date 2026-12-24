@@ -762,3 +762,82 @@ def test_rank_deepread_pool_prototypes_applies_quotas_and_family_cap():
         if c.get("prototype_prefilter_family") == "医药"
     ]
     assert len(medicine) <= 4
+
+
+def test_merge_partial_groups_bigram_index_matches_similarity_and_scales():
+    import time
+    from src.got.node4.v3_clusters import _merge_partial_groups
+
+    bases = [
+        {"title": "国家发改委发布新能源储能专项补贴政策"},
+        {"title": "国家发改委发布新能源储能专项补贴政策细则"},
+        {"title": "完全无关的某公司季度财报电话会纪要"},
+    ]
+    # 再追加 600 个互不相关标题，验证倒排索引在较大规模下耗时极短。
+    # 不能用共享模板的编号字符串：仅数字不同的标题 character-bigram Jaccard
+    # 仍会高于 0.45（如 A0000/A0001 约 0.74），会被正确归并。
+    import hashlib
+
+    for idx in range(600):
+        digest = hashlib.sha1(f"unrelated-seed-{idx}".encode()).hexdigest()[:24]
+        bases.append({"title": f"短讯{digest}独立"})
+    groups = [[i] for i in range(len(bases))]
+
+    started = time.monotonic()
+    merged = _merge_partial_groups(bases, groups)
+    elapsed = time.monotonic() - started
+
+    assert merged[0] == [0, 1]
+    assert len(merged) == len(bases) - 1
+    assert elapsed < 2.0
+
+
+def test_registry_index_matches_vector_member_key_and_title_similarity():
+    import json
+    from src.got.node4.v3_clusters import _RegistryIndex
+
+    rows = [
+        SimpleNamespace(
+            cluster_id="cls:vec",
+            first_seen_date="2026-12-20",
+            first_member_title="无关标题A",
+            centroid_embedding=json.dumps([1.0, 0.0]),
+            member_ids=json.dumps(["rk-vec"]),
+        ),
+        SimpleNamespace(
+            cluster_id="cls:key",
+            first_seen_date="2026-12-21",
+            first_member_title="无关标题B",
+            centroid_embedding=None,
+            member_ids=json.dumps(["rk-shared"]),
+        ),
+        SimpleNamespace(
+            cluster_id="cls:title",
+            first_seen_date="2026-12-22",
+            first_member_title="工信部印发算力基础设施高质量发展行动计划",
+            centroid_embedding=None,
+            member_ids=json.dumps(["rk-title"]),
+        ),
+    ]
+    index = _RegistryIndex(rows)
+
+    vec_hits = index.match({
+        "representative": {"title": "新标题"},
+        "centroid": [0.99, 0.01],
+        "member_ids": ["rk-new-1"],
+    })
+    assert [row.cluster_id for row, _ in vec_hits] == ["cls:vec"]
+
+    key_hits = index.match({
+        "representative": {"title": "新标题"},
+        "centroid": None,
+        "member_ids": ["rk-shared"],
+    })
+    assert [row.cluster_id for row, _ in key_hits] == ["cls:key"]
+
+    title_hits = index.match({
+        "representative": {"title": "工信部印发算力基础设施高质量发展行动计划通知"},
+        "centroid": None,
+        "member_ids": ["rk-new-2"],
+    })
+    assert [row.cluster_id for row, _ in title_hits] == ["cls:title"]

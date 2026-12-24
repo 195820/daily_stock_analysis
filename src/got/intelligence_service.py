@@ -20,6 +20,7 @@ Intelligence 情报服务（§6 远端整合）
                                      与 news_feeds 合并去重 → LLM 事件提取 → NewsContext
 """
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import ipaddress
 import json
@@ -30,7 +31,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import urlparse
 
 import requests
@@ -56,6 +57,8 @@ NEWSNOW_TIMEOUT = 10
 
 # RSS 解析
 RSS_TIMEOUT = 12
+# 海外科技 RSS 独立短超时（connect=4s, read=8s），避免国内节点直连超时拖慢主链
+GLOBAL_TECH_RSS_TIMEOUT: Tuple[int, int] = (4, 8)
 RSS_MAX_ITEMS = 30
 # 权威 RSS 源的独立查询窗口/条数（P1-2）：政策/统计线周级节奏，且 published_at 比热榜源旧，
 # 混在全局 limit 里会被热榜条挤掉
@@ -80,8 +83,12 @@ _CACHE_TTL_FAILURE = 30
 _cache_lock = threading.Lock()
 _cache: Dict[str, Tuple[float, Any]] = {}
 
+# 分源 RSS 诊断快照（线程安全，供 Node 4 trace 观测单个海外源可用性）
+_rss_diag_lock = threading.Lock()
+_last_rss_diagnostics: Dict[str, Dict[str, Any]] = {}
+
 # 并发保护
-_fetch_semaphore = threading.BoundedSemaphore(2)
+_fetch_semaphore = threading.BoundedSemaphore(4)
 
 # 全局单例锁（双重检查，防竞态）
 _session_lock = threading.Lock()
@@ -119,12 +126,16 @@ RSS_BUILTIN_SOURCES = [
 # 海外科技一手 RSS 源（v3.0 Phase 1）：弥补隔夜海外科技盲区，独立 market="global"
 # 通道、48h 窗口、30 条上限；正文剥离 HTML/脚本并截断至 800 字后以
 # <untrusted_news> 定界送 LLM。
+# 2026-12-24 URL 核验：修正 OpenAI/NVIDIA 官方 feed 路径，移除无官方 RSS 的
+# anthropic.com/news/rss.xml，替换为官方稳定 RSS（DeepMind / Hugging Face）。
 RSS_GLOBAL_TECH_SOURCES = [
-    {"url": "https://openai.com/blog/rss.xml", "name": "OpenAI Blog",
+    {"url": "https://openai.com/news/rss.xml", "name": "OpenAI News",
      "scope_type": "global_tech", "scope_value": "en", "market": "global"},
-    {"url": "https://nvidianews.nvidia.com/rss/newsroom.xml", "name": "NVIDIA Newsroom",
+    {"url": "https://nvidianews.nvidia.com/rss.xml", "name": "NVIDIA Newsroom",
      "scope_type": "global_tech", "scope_value": "en", "market": "global"},
-    {"url": "https://www.anthropic.com/news/rss.xml", "name": "Anthropic News",
+    {"url": "https://deepmind.google/blog/rss.xml", "name": "Google DeepMind Blog",
+     "scope_type": "global_tech", "scope_value": "en", "market": "global"},
+    {"url": "https://huggingface.co/blog/feed.xml", "name": "Hugging Face Blog",
      "scope_type": "global_tech", "scope_value": "en", "market": "global"},
     {"url": "https://techcrunch.com/category/artificial-intelligence/feed/",
      "name": "TechCrunch AI",
@@ -132,6 +143,13 @@ RSS_GLOBAL_TECH_SOURCES = [
     {"url": "https://techcrunch.com/category/robotics/feed/", "name": "TechCrunch Robotics",
      "scope_type": "global_tech", "scope_value": "en", "market": "global"},
 ]
+
+# 历史已失效/路径错误的内置海外 RSS URL（initialize_builtin_sources 自动停用）
+DEPRECATED_GLOBAL_TECH_URLS = frozenset({
+    "https://openai.com/blog/rss.xml",
+    "https://nvidianews.nvidia.com/rss/newsroom.xml",
+    "https://www.anthropic.com/news/rss.xml",
+})
 
 
 # =============================================================================
@@ -427,28 +445,69 @@ def _fetch_newsnow_template(template_id: str) -> List[Dict[str, Any]]:
 # RSS 采集
 # =============================================================================
 
+def _record_rss_diag(url: str, diag: Dict[str, Any]) -> None:
+    with _rss_diag_lock:
+        _last_rss_diagnostics[url] = dict(diag)
+
+
+def get_last_global_tech_diagnostics() -> Dict[str, Dict[str, Any]]:
+    """返回最近一次海外科技 RSS 各分源诊断快照（按源名映射）。"""
+    with _rss_diag_lock:
+        snap = dict(_last_rss_diagnostics)
+    result: Dict[str, Dict[str, Any]] = {}
+    for src in RSS_GLOBAL_TECH_SOURCES:
+        url = src["url"]
+        name = src["name"]
+        entry = snap.get(url)
+        if entry is not None:
+            result[name] = {**entry, "name": name, "url": url}
+        else:
+            result[name] = {
+                "name": name,
+                "url": url,
+                "status": "not_fetched",
+                "http_status": None,
+                "count": 0,
+                "elapsed_ms": None,
+                "error": None,
+            }
+    return result
+
+
 def _fetch_rss(
-    url: str, snippet_limit: int = RSS_SNIPPET_MAX_CHARS
+    url: str,
+    snippet_limit: int = RSS_SNIPPET_MAX_CHARS,
+    timeout: Union[int, float, Tuple[int, int]] = RSS_TIMEOUT,
 ) -> List[Dict[str, Any]]:
-    """从 RSS 源采集数据（默认正文 200 字；海外科技源传 800 字）。"""
+    """从 RSS 源采集数据（默认正文 200 字；海外科技源传 800 字与短超时）。"""
     cache_key = f"rss:{url}"
     cached = _cache_get(cache_key)
     if cached is not None:
         return cached
 
+    started = time.monotonic()
     if not _is_safe_url(url):
+        _record_rss_diag(url, {
+            "status": "blocked_url",
+            "http_status": None,
+            "count": 0,
+            "elapsed_ms": round((time.monotonic() - started) * 1000.0, 2),
+            "error": "unsafe_or_unresolvable_url",
+        })
         _cache_set(cache_key, [], success=False)
         return []
 
+    http_status: Optional[int] = None
     try:
         with _fetch_semaphore:
             resp = _get_session().get(
                 url,
-                timeout=RSS_TIMEOUT,
+                timeout=timeout,
                 headers={"User-Agent": "Mozilla/5.0"},
                 stream=True,
             )
             try:
+                http_status = getattr(resp, "status_code", None)
                 resp.raise_for_status()
                 content = _read_body_limited(resp)
             finally:
@@ -460,6 +519,7 @@ def _fetch_rss(
         item_pattern = re.compile(r"<(?:item|entry)[^>]*>(.*?)</(?:item|entry)>", re.DOTALL)
         title_pattern = re.compile(r"<title[^>]*>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>", re.DOTALL)
         link_pattern = re.compile(r"<link[^>]*>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</link>", re.DOTALL)
+        link_href_pattern = re.compile(r"<link\b[^>]*\bhref=[\"']([^\"']+)[\"']", re.IGNORECASE)
         desc_pattern = re.compile(r"<(?:description|summary)[^>]*>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</(?:description|summary)>", re.DOTALL)
         pubdate_pattern = re.compile(r"<(?:pubDate|published|updated)[^>]*>(.*?)</(?:pubDate|published|updated)>", re.DOTALL)
 
@@ -477,6 +537,9 @@ def _fetch_rss(
 
             link_match = link_pattern.search(block)
             link = link_match.group(1).strip() if link_match else ""
+            if not link:
+                href_match = link_href_pattern.search(block)
+                link = href_match.group(1).strip() if href_match else ""
 
             desc_match = desc_pattern.search(block)
             desc = desc_match.group(1).strip() if desc_match else ""
@@ -498,11 +561,25 @@ def _fetch_rss(
             if len(items) >= RSS_MAX_ITEMS:
                 break
 
+        _record_rss_diag(url, {
+            "status": "ok" if items else "empty",
+            "http_status": http_status,
+            "count": len(items),
+            "elapsed_ms": round((time.monotonic() - started) * 1000.0, 2),
+            "error": None,
+        })
         _cache_set(cache_key, items, success=True)
         return items
 
     except Exception as e:
         logger.warning("[Intelligence] RSS %s 采集失败: %s", url, e)
+        _record_rss_diag(url, {
+            "status": "error",
+            "http_status": http_status,
+            "count": 0,
+            "elapsed_ms": round((time.monotonic() - started) * 1000.0, 2),
+            "error": str(e)[:200],
+        })
         _cache_set(cache_key, [], success=False)
         return []
 
@@ -656,13 +733,27 @@ class IntelligenceService:
             ]
             return {"sources": sources, "total": len(sources)}
 
-    def fetch_enabled_sources(self) -> Dict[str, int]:
-        """采集所有启用的源，返回 {source_id: item_count}"""
+    def disable_source(self, source_id: str) -> bool:
+        """停用指定源（幂等），返回是否发生状态变更。"""
+        db = self._get_db()
+        with db.session_scope() as session:
+            record = session.query(IntelligenceSourceRecord).filter_by(source_id=source_id).first()
+            if record is None or not record.enabled:
+                return False
+            record.enabled = False
+            record.updated_at = utc_naive_now()
+            return True
+
+    def fetch_enabled_sources(self, market: Optional[str] = None) -> Dict[str, int]:
+        """采集启用的源（可选按 market 过滤，多源并发 HTTP + 主线程落库），返回 {source_id: item_count}。"""
         db = self._get_db()
         sources_to_fetch = []
 
         with db.session_scope() as session:
-            enabled_sources = session.query(IntelligenceSourceRecord).filter_by(enabled=True).all()
+            query = session.query(IntelligenceSourceRecord).filter_by(enabled=True)
+            if market:
+                query = query.filter(IntelligenceSourceRecord.market == market)
+            enabled_sources = query.all()
             for src in enabled_sources:
                 sources_to_fetch.append({
                     "source_id": src.source_id,
@@ -674,8 +765,7 @@ class IntelligenceService:
                     "market": src.market,
                 })
 
-        stats: Dict[str, int] = {}
-        for src in sources_to_fetch:
+        def _fetch_one(src: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
             items: List[Dict[str, Any]] = []
             if src["source_type"] == "newsnow" and src["template_id"]:
                 items = _fetch_newsnow_template(src["template_id"])
@@ -683,16 +773,35 @@ class IntelligenceService:
                 if (src.get("scope_type") == "global_tech"
                         or src.get("market") == "global"):
                     items = _fetch_rss(
-                        src["url"], snippet_limit=GLOBAL_TECH_SNIPPET_MAX_CHARS
+                        src["url"],
+                        snippet_limit=GLOBAL_TECH_SNIPPET_MAX_CHARS,
+                        timeout=GLOBAL_TECH_RSS_TIMEOUT,
                     )
                 else:
                     items = _fetch_rss(src["url"])
+            return src, items
 
+        fetched: List[Tuple[Dict[str, Any], List[Dict[str, Any]]]] = []
+        if len(sources_to_fetch) <= 1:
+            for src in sources_to_fetch:
+                fetched.append(_fetch_one(src))
+        else:
+            max_workers = min(4, len(sources_to_fetch))
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = [pool.submit(_fetch_one, src) for src in sources_to_fetch]
+                for fut in as_completed(futures):
+                    try:
+                        fetched.append(fut.result())
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("[Intelligence] 并发采集单源异常: %s", exc)
+
+        stats: Dict[str, int] = {}
+        for src, items in fetched:
             if items:
                 self._persist_items(src["source_id"], items, src)
             stats[src["source_id"]] = len(items)
 
-        logger.info("[Intelligence] 采集完成: %s", stats)
+        logger.info("[Intelligence] 采集完成(market=%s): %s", market or "all", stats)
         return stats
 
     def _persist_items(
@@ -898,8 +1007,14 @@ def fetch_intelligence_items(
     service = get_intelligence_service()
     is_global = market == "global"
 
-    # 采集（内部有 60s/30s 缓存，批量分析时不会重复打源站）
-    stats = service.fetch_enabled_sources()
+    # 采集（内部有 60s/30s 缓存；global 通道只采集 global 源，避免重刷国内源）
+    if is_global:
+        try:
+            stats = service.fetch_enabled_sources(market="global")
+        except TypeError:
+            stats = service.fetch_enabled_sources()
+    else:
+        stats = service.fetch_enabled_sources()
     total = sum(stats.values())
 
     items: List[Dict[str, Any]] = []
@@ -975,12 +1090,21 @@ def initialize_builtin_sources() -> int:
     """
     service = get_intelligence_service()
     try:
-        existing_ids = {
-            s["source_id"] for s in service.list_sources().get("sources", [])
-        }
+        existing_sources = service.list_sources().get("sources", [])
+        existing_ids = {s["source_id"] for s in existing_sources}
     except Exception as e:
         logger.warning("[Intelligence] 读取现有源失败，跳过初始化: %s", e)
         return 0
+
+    # 自动停用已知失效的历史海外 RSS URL（避免老死链反复超时）
+    for existing in existing_sources:
+        if existing.get("url") in DEPRECATED_GLOBAL_TECH_URLS and existing.get("enabled", True):
+            try:
+                disable_fn = getattr(service, "disable_source", None)
+                if callable(disable_fn):
+                    disable_fn(existing["source_id"])
+            except Exception as e:
+                logger.warning("[Intelligence] 停用历史失效源 %s 失败: %s", existing.get("url"), e)
 
     registered = 0
     for template_id in NEWSNOW_TEMPLATES:

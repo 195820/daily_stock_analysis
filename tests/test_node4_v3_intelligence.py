@@ -30,12 +30,17 @@ def _fake_response(body: bytes) -> MagicMock:
 
 class TestGlobalTechSources:
     def test_global_tech_source_constants(self):
+        from src.got.intelligence_service import DEPRECATED_GLOBAL_TECH_URLS
+
         names = {src["name"] for src in RSS_GLOBAL_TECH_SOURCES}
-        assert "OpenAI Blog" in names
+        urls = {src["url"] for src in RSS_GLOBAL_TECH_SOURCES}
+        assert "OpenAI News" in names
         assert "NVIDIA Newsroom" in names
-        assert "Anthropic News" in names
+        assert "Google DeepMind Blog" in names
+        assert "Hugging Face Blog" in names
         assert "TechCrunch AI" in names
         assert "TechCrunch Robotics" in names
+        assert not (urls & DEPRECATED_GLOBAL_TECH_URLS)
         for src in RSS_GLOBAL_TECH_SOURCES:
             assert src["url"].startswith("http")
             assert src["scope_type"] == "global_tech"
@@ -265,3 +270,53 @@ class TestSanitizerAndRssLimits:
         assert len(global_items) == 1
         assert len(cn_items[0]["summary"]) == RSS_SNIPPET_MAX_CHARS == 200
         assert len(global_items[0]["summary"]) == GLOBAL_TECH_SNIPPET_MAX_CHARS == 800
+
+    @patch("src.got.intelligence_service.get_intelligence_service")
+    def test_initialize_builtin_sources_disables_deprecated_global_urls(self, mock_get_service):
+        from src.got.intelligence_service import DEPRECATED_GLOBAL_TECH_URLS
+
+        deprecated_list = sorted(DEPRECATED_GLOBAL_TECH_URLS)
+        mock_service = MagicMock()
+        mock_service.list_sources.return_value = {
+            "sources": [
+                {
+                    "source_id": f"rss-old-{idx}",
+                    "url": old_url,
+                    "enabled": True,
+                }
+                for idx, old_url in enumerate(deprecated_list)
+            ],
+            "total": len(deprecated_list),
+        }
+        mock_get_service.return_value = mock_service
+
+        initialize_builtin_sources()
+        disabled_ids = [call.args[0] for call in mock_service.disable_source.call_args_list]
+        assert disabled_ids == [f"rss-old-{idx}" for idx in range(len(deprecated_list))]
+
+    def test_global_tech_diagnostics_tracks_per_source_status(self):
+        import src.got.intelligence_service as mod
+
+        mod._cache_clear()
+        target = RSS_GLOBAL_TECH_SOURCES[0]
+        xml = (
+            "<feed><entry><title>Atom Entry</title>"
+            "<link href=\"https://example.com/post\"/>"
+            "<summary>New model</summary></entry></feed>"
+        ).encode("utf-8")
+        try:
+            with patch.object(mod, "_is_safe_url", return_value=True), \
+                 patch.object(mod, "_get_session") as mock_session:
+                resp = _fake_response(xml)
+                resp.status_code = 200
+                mock_session.return_value.get.return_value = resp
+                items = mod._fetch_rss(target["url"], snippet_limit=GLOBAL_TECH_SNIPPET_MAX_CHARS)
+                diag = mod.get_last_global_tech_diagnostics()
+        finally:
+            mod._cache_clear()
+
+        assert len(items) == 1
+        assert items[0]["url"] == "https://example.com/post"
+        assert diag[target["name"]]["status"] == "ok"
+        assert diag[target["name"]]["http_status"] == 200
+        assert diag[target["name"]]["count"] == 1

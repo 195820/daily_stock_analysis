@@ -335,7 +335,12 @@ def build_dual_shadow_report(
             "v2_actionable_dormant_woken": woken,
             "v3_present": woken_present,
             "v3_missing": woken_missing,
-            "zero_loss": not woken_missing,
+            "zero_loss": (not woken_missing) if woken else None,
+            "status": (
+                "not_applicable"
+                if not woken
+                else ("ok" if not woken_missing else "missing")
+            ),
         },
         "inputs": {
             "raw_news_source": raw_news_source,
@@ -349,7 +354,7 @@ def build_dual_shadow_report(
                 "v3_ran": bool(v3),
                 "v3_status_normal": v3_status == "normal",
                 "v3_has_board_events": bool(v3_board_codes),
-                "woken_zero_loss": not woken_missing,
+                "woken_zero_loss": (not woken_missing) if woken else None,
                 "macro_only_ratio": macro_only_ratio,
                 "rerank_llm_used": bool(rerank.get("llm_used")),
                 "v2_archive_present": bool(v2),

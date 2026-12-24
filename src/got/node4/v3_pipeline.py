@@ -744,7 +744,9 @@ async def run_v3(
     raw_news, raw_pool, data_quality = await node._fetch_news(
         skip_sources=("newsnow", "nga_forum", "ths_hot")
     )
+    global_tech_started = time.monotonic()
     global_items = await asyncio.to_thread(_fetch_global_tech_items)
+    timings["global_tech_ms"] = round((time.monotonic() - global_tech_started) * 1000.0, 2)
     if global_items:
         raw_news = _merge_extra_items(node, raw_news, global_items)
         raw_pool = _merge_extra_items(node, raw_pool, global_items)
@@ -814,14 +816,22 @@ async def run_v3(
         logger.warning("[Node 4 v3] embedding 阶段失败（降级 Jaccard）: %s", exc)
         embed_stats = {"error": str(exc)}
     try:
+        t0 = time.monotonic()
         candidates = cluster_items(items, vectors_by_raw_key=vectors)
+        timings["cluster_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
+        t1 = time.monotonic()
         clusters = await asyncio.to_thread(
             merge_with_registry, candidates, as_of=business_date,
         )
+        timings["registry_ms"] = round((time.monotonic() - t1) * 1000.0, 2)
+        t2 = time.monotonic()
         await asyncio.to_thread(write_cluster_ids, clusters)
+        timings["write_cluster_ids_ms"] = round((time.monotonic() - t2) * 1000.0, 2)
+        t3 = time.monotonic()
         burst_stats = await asyncio.to_thread(
             compute_burst_scores, clusters, window_end_utc=window_end,
         )
+        timings["burst_ms"] = round((time.monotonic() - t3) * 1000.0, 2)
     except Exception as exc:  # noqa: BLE001
         logger.warning("[Node 4 v3] 聚类/注册表失败（降级空）: %s", exc)
         clusters = []
@@ -829,6 +839,7 @@ async def run_v3(
 
     _attach_holding_primary_candidates(clusters, holdings_context, prototypes)
 
+    t_rank = time.monotonic()
     active_events = await asyncio.to_thread(_load_active_calendar_events, business_date)
     selected_clusters, rank_meta = rank_deepread_pool(
         clusters,
@@ -838,6 +849,7 @@ async def run_v3(
         prototypes=prototypes,
         as_of=business_date,
     )
+    timings["rank_ms"] = round((time.monotonic() - t_rank) * 1000.0, 2)
     if proto_task is not None:
         try:
             proto_vectors = await proto_task
@@ -872,6 +884,7 @@ async def run_v3(
                 selected_embed_stats["error"] = str(exc)
         embed_stats["selected_cluster_backfill"] = dict(selected_embed_stats)
     if selected_clusters:
+        t_recall = time.monotonic()
         try:
             prototype_recall_for_clusters(
                 selected_clusters,
@@ -881,10 +894,12 @@ async def run_v3(
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("[Node 4 v3] 原型召回失败（降级空）: %s", exc)
+        timings["recall_ms"] = round((time.monotonic() - t_recall) * 1000.0, 2)
 
     # URL 正文补读（Top 簇；预算 ≤12s，为精读与重排留足时间）
     backfill_stats: dict[str, Any] = {}
     if selected_clusters:
+        t_backfill = time.monotonic()
         remaining = deadline - time.monotonic() - 40.0
         if remaining > 0.5:
             try:
@@ -898,6 +913,7 @@ async def run_v3(
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("[Node 4 v3] URL 正文补读失败（已忽略）: %s", exc)
+        timings["backfill_ms"] = round((time.monotonic() - t_backfill) * 1000.0, 2)
 
     # ── 3. 精读（≤48 簇、严格 2 波） ──
     llm_call = _make_llm_call(node)
@@ -1388,9 +1404,17 @@ async def run_v3(
     except Exception:  # noqa: BLE001
         feed_diagnostics = {}
     feed_diagnostics = dict(feed_diagnostics)
+    global_tech_by_source: dict[str, Any] = {}
+    try:
+        from src.got.intelligence_service import get_last_global_tech_diagnostics
+
+        global_tech_by_source = get_last_global_tech_diagnostics()
+    except Exception:  # noqa: BLE001
+        global_tech_by_source = {}
     feed_diagnostics["global_tech"] = {
         "status": "ok" if global_items else "empty",
         "count": len(global_items),
+        "by_source": global_tech_by_source,
     }
 
     feed_status = {"announcements": ann_status, "commodity": com_status}

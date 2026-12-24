@@ -139,6 +139,8 @@ python scripts/check_shadow_registry.py --fail-on-expired
 - **人工检查清单**：① `decision_impact == "none"` 且 `mode=="dual_shadow_v2_primary"`（确认未改主决策）；② `shadow.status=="normal"`、`window_items>0`、`deepread.batches_total>0`；③ `woken_boards.v3_missing==[]` 且 `zero_loss==true`；④ `board_diff.v3_only/v2_only`、`row_diff` 与 `major_events_diff` 逐项抽检，解释 v2_only 与 v3_only 的板块/标题；⑤ `review.flags` 为空（否则按 flag 查 trace：`woken_missing` / `v3_no_board_events` / `v3_status_*` / `v3_deepread_error` / `v3_macro_only_gt_50pct`）；⑥ `shadow.fast_catalysts` Top5 标题与 `v3_priority_score` 复检，15 交易日累计后用 `eval_node4_v3_observational.py` 做单盲评分。任何异常先保持 `GOT_NODE4_V3_ENABLED=false`；关闭双跑只设 `GOT_NODE4_V3_DUAL_SHADOW=false`。
 - **定向回归**：`tests/test_node4_v3_dual_shadow.py`（7 项）+ `tests/test_shadow_registry.py` + `tests/test_archive_pre_archive_artifacts.py` 共 **20 passed**；`py_compile` 通过；`scripts/check_shadow_registry.py --fail-on-expired` OK（entries=13 discovered=13）。
 
+- **2026-12-24 复核修复验证**：聚焦回归 94 passed、扩大 Node4 回归 585 passed；12-24 离线回放（3,892 raw/15,598 ledger，Jaccard 口径）确定性阶段 load 345ms / normalize 95ms / cluster 3.56s / merge 678ms / write ids 168ms / burst 140ms，`_replay_once` 6.67s；`_merge_partial_groups` 3,642 真实标题约 978ms。新增 `node4_v3_shadow.db` 跨日影子状态库（仅 registry/slow_burn）与空集 `zero_loss=null/status=not_applicable` 回归。真实 `timings_ms` 与 `global_tech.by_source` 仍需 ECS 补跑确认。
+
 ## 待验证事项
 
 1. **Node 2/3/4/6 v2.0 运行期验收**：使用 fresh 13:30 快照连续运行，确认 Node 3 资金博弈供数、Node 4 台账/证据闭包、Node 6 `v5_defensive` 硬删/软 caution/唤醒与 `watch_alerts` 稳定；不以 2026 OOS 调参。

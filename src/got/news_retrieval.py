@@ -362,16 +362,48 @@ def _jaccard_pairs(bases: Sequence[dict]) -> set:
 
     候选对=共享 ≥1 个 character bigram，因此不会漏掉任何 `title_similarity > 0`
     的真实重题；不按日龄截断（同一事件跨日转载应并入一簇）。
+    通过预计算原始标题 bigram 集合、长度上界剪枝与 seen_pairs 去重，
+    保持与 `title_similarity` 严格等价的同时大幅降低高重复桶开销。
     """
+    raw_titles = [str(base.get("title") or "") for base in bases]
+    raw_bigrams = [
+        {t[k:k + 2] for k in range(len(t) - 1)} if len(t) >= 2 else set()
+        for t in raw_titles
+    ]
+    raw_lens = [len(bg) for bg in raw_bigrams]
+
     pairs: set = set()
+    checked: set = set()
     for bucket in _bigram_buckets(bases).values():
-        if len(bucket) < 2:
+        b_len = len(bucket)
+        if b_len < 2:
             continue
-        for a in range(len(bucket)):
-            for b in range(a + 1, len(bucket)):
-                i, j = bucket[a], bucket[b]
-                if title_similarity(bases[i]["title"], bases[j]["title"]) >= JACCARD_FALLBACK_THRESHOLD:
-                    pairs.add((i, j))
+        for a in range(b_len):
+            i = bucket[a]
+            ti = raw_titles[i]
+            bi = raw_bigrams[i]
+            li = raw_lens[i]
+            for b in range(a + 1, b_len):
+                j = bucket[b]
+                key = (i, j) if i < j else (j, i)
+                if key in checked:
+                    continue
+                checked.add(key)
+                tj = raw_titles[j]
+                if not ti or not tj:
+                    continue
+                if ti == tj:
+                    pairs.add(key)
+                    continue
+                lj = raw_lens[j]
+                if not li or not lj:
+                    continue
+                # 长度上界剪枝：即使完全包含，Jaccard 也不超过 min/max
+                if (li if li < lj else lj) < JACCARD_FALLBACK_THRESHOLD * (li if li > lj else lj):
+                    continue
+                inter = len(bi & raw_bigrams[j])
+                if inter and inter / (li + lj - inter) >= JACCARD_FALLBACK_THRESHOLD:
+                    pairs.add(key)
     return pairs
 
 

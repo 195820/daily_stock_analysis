@@ -307,25 +307,26 @@ def load_raw_news_window(
 def update_raw_news_cluster_ids(raw_key_to_cluster: Mapping[str, str]) -> int:
     """单事务按 `raw_key` 批量回写 `node4_raw_news.cluster_id`；fail-open 返回 0。"""
     pairs = [
-        (str(raw_key).strip(), str(cluster_id).strip())
+        {"rk": str(raw_key).strip(), "cid": str(cluster_id).strip()}
         for raw_key, cluster_id in (raw_key_to_cluster or {}).items()
         if str(raw_key or "").strip() and str(cluster_id or "").strip()
     ]
     if not pairs:
         return 0
     try:
+        from sqlalchemy import text
         from src.storage import DatabaseManager, Node4RawNewsRecord
 
+        table_name = Node4RawNewsRecord.__tablename__
+        stmt = text(f"UPDATE {table_name} SET cluster_id = :cid WHERE raw_key = :rk")
         updated_total = 0
+        chunk_size = 500
         with DatabaseManager().session_scope() as session:
-            for raw_key, cluster_id in pairs:
-                count = session.query(Node4RawNewsRecord).filter(
-                    Node4RawNewsRecord.raw_key == raw_key,
-                ).update(
-                    {Node4RawNewsRecord.cluster_id: cluster_id},
-                    synchronize_session=False,
-                )
-                updated_total += int(count or 0)
+            for start in range(0, len(pairs), chunk_size):
+                res = session.execute(stmt, pairs[start:start + chunk_size])
+                rowcount = getattr(res, "rowcount", 0)
+                if isinstance(rowcount, int) and rowcount > 0:
+                    updated_total += rowcount
         return updated_total
     except Exception as exc:  # noqa: BLE001 — 回写失败不阻断聚类主流程
         logger.warning("[Node 4][attribution] 回写 cluster_id 失败（返回 0）: %s", exc)

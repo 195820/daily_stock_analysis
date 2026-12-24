@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from datetime import date
 from pathlib import Path
 
@@ -126,12 +127,34 @@ def test_dual_shadow_report_ok_when_all_woken_present():
 
     assert report["board_diff"]["v3_only"] == ["880003"]
     assert report["woken_boards"]["zero_loss"] is True
+    assert report["woken_boards"]["status"] == "ok"
     assert report["woken_boards"]["v3_missing"] == []
     assert report["review"]["auto_status"] == "ok"
     assert report["review"]["flags"] == []
     assert report["row_diff"]["shared_count"] == 1
     assert report["major_events_diff"]["shared_count"] == 1
     assert report["major_events_diff"]["removed_count"] == 1
+
+
+def test_dual_shadow_report_woken_zero_loss_is_none_when_no_woken_actionable():
+    unified = {
+        "node6_v5_meta": {"woken_dormant": ["880002"]},
+        "confirmed_sectors": [
+            {"code": "880002", "classification": "watch"},
+        ],
+    }
+    report = dual_shadow.build_dual_shadow_report(
+        business_date="2026-12-24",
+        v2_news=_v2_news(),
+        v2_unified=unified,
+        v3_context=_v3_context(include_880003=False),
+        v3_trace={"node4_v3_meta": {"status": "normal"}},
+        v3_runtime={"status": "ok"},
+    )
+    assert report["woken_boards"]["v2_actionable_dormant_woken"] == []
+    assert report["woken_boards"]["zero_loss"] is None
+    assert report["woken_boards"]["status"] == "not_applicable"
+    assert report["review"]["checks"]["woken_zero_loss"] is None
 
 
 def test_derive_woken_actionable_ignores_non_actionable_and_supports_mapping():
@@ -232,3 +255,61 @@ def test_local_runner_invokes_dual_shadow_script(monkeypatch, tmp_path):
     assert called["cmd"][1].endswith("run_node4_v3_dual_shadow.py")
     assert called["cmd"][2:] == ["--date", "2026-12-24"]
     assert called["cwd"] == str(tmp_path)
+
+
+def test_shadow_state_db_roundtrip_persists_registry_and_slow_burn(tmp_path):
+    from scripts import run_node4_v3_dual_shadow as runner
+
+    work_db = tmp_path / "work.db"
+    state_db = tmp_path / "node4_v3_shadow.db"
+    target_db = tmp_path / "target.db"
+
+    con = sqlite3.connect(str(work_db))
+    con.execute(
+        "CREATE TABLE node4_cluster_registry "
+        "(cluster_id TEXT PRIMARY KEY, last_seen_date TEXT, member_ids TEXT)"
+    )
+    con.execute(
+        "CREATE TABLE node4_slow_burn_state "
+        "(cluster_id TEXT PRIMARY KEY, observed_trading_days INTEGER)"
+    )
+    con.execute(
+        "INSERT INTO node4_cluster_registry VALUES ('cls:a', '2026-12-24', '[\"rk1\"]')"
+    )
+    con.execute(
+        "INSERT INTO node4_slow_burn_state VALUES ('cls:a', 3)"
+    )
+    con.commit()
+    con.close()
+
+    saved = runner._save_shadow_state(work_db, state_db)
+    assert saved == {"node4_cluster_registry": 1, "node4_slow_burn_state": 1}
+    assert state_db.is_file()
+
+    # 模拟生产快照的新临时库：目标表初始为空（或含主库旧行），应被影子状态替换。
+    con = sqlite3.connect(str(target_db))
+    con.execute(
+        "CREATE TABLE node4_cluster_registry "
+        "(cluster_id TEXT PRIMARY KEY, last_seen_date TEXT, member_ids TEXT)"
+    )
+    con.execute(
+        "CREATE TABLE node4_slow_burn_state "
+        "(cluster_id TEXT PRIMARY KEY, observed_trading_days INTEGER)"
+    )
+    con.execute(
+        "INSERT INTO node4_cluster_registry VALUES ('cls:prod', '2026-12-24', '[]')"
+    )
+    con.commit()
+    con.close()
+
+    restored = runner._restore_shadow_state(state_db, target_db)
+    assert restored == {"node4_cluster_registry": 1, "node4_slow_burn_state": 1}
+
+    con = sqlite3.connect(str(target_db))
+    assert con.execute(
+        "SELECT cluster_id, member_ids FROM node4_cluster_registry"
+    ).fetchall() == [("cls:a", "[\"rk1\"]")]
+    assert con.execute(
+        "SELECT cluster_id, observed_trading_days FROM node4_slow_burn_state"
+    ).fetchall() == [("cls:a", 3)]
+    con.close()

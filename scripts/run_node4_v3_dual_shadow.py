@@ -5,6 +5,9 @@
 在 ``main.py --got`` 完成并归档后运行：
 - 复制生产 SQLite 到临时文件，所有 v3 写入只落临时库；
 - 复用 v2 当天已落库的 ``node4_raw_news`` 72h 窗口，避免重复网络采集导致输入漂移；
+- 跨日复用独立影子状态库（默认 ``data/node4_v3_shadow.db``，仅
+  ``node4_cluster_registry`` / ``node4_slow_burn_state`` 两张 v3 状态表），
+  保证 30d 注册表、Novelty 与慢变量连续，同时绝不写生产主库；
 - 完整运行 v3 流水线（Embedding / 精读 / Listwise / 日历/慢变量旁路）；
 - 输出 ``data/got_daily/YYYYMMDD/node4_v3_trace.json`` 与
   ``node4_v3_dual_shadow.json``；不改主决策、不写生产 DB。
@@ -33,6 +36,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 logger = logging.getLogger(__name__)
+
+SHADOW_STATE_TABLES: tuple[str, ...] = (
+    "node4_cluster_registry",
+    "node4_slow_burn_state",
+)
 
 
 def _parse_date(text: str) -> date:
@@ -83,6 +91,91 @@ def _atomic_copy(source: Path, target: Path) -> None:
     tmp = target.with_name(target.name + ".tmp")
     shutil.copyfile(source, tmp)
     os.replace(tmp, target)
+
+
+def _default_shadow_state_db() -> Path:
+    return ROOT / "data" / "node4_v3_shadow.db"
+
+
+def _restore_shadow_state(state_db: Path, target_db: Path) -> dict[str, int]:
+    """把跨日影子状态表从 state_db 注入本次临时库；不触碰生产库。"""
+    restored: dict[str, int] = {}
+    if not state_db.is_file() or state_db.stat().st_size == 0:
+        return restored
+    conn = sqlite3.connect(str(target_db))
+    try:
+        conn.execute("ATTACH DATABASE ? AS state_db", (str(state_db),))
+        for table in SHADOW_STATE_TABLES:
+            try:
+                exists = conn.execute(
+                    "SELECT 1 FROM state_db.sqlite_master WHERE type='table' AND name=?",
+                    (table,),
+                ).fetchone()
+                if not exists:
+                    continue
+                target_exists = conn.execute(
+                    "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?",
+                    (table,),
+                ).fetchone()
+                if not target_exists:
+                    schema_row = conn.execute(
+                        "SELECT sql FROM state_db.sqlite_master WHERE type='table' AND name=?",
+                        (table,),
+                    ).fetchone()
+                    if schema_row and schema_row[0]:
+                        conn.execute(schema_row[0])
+                conn.execute(f'DELETE FROM main."{table}"')
+                cursor = conn.execute(
+                    f'INSERT INTO main."{table}" SELECT * FROM state_db."{table}"'
+                )
+                restored[table] = int(cursor.rowcount) if cursor.rowcount >= 0 else 0
+            except sqlite3.Error as exc:
+                logger.warning("[Node4 dual-shadow] 恢复影子状态表 %s 失败: %s", table, exc)
+        conn.commit()
+        conn.execute("DETACH DATABASE state_db")
+    except sqlite3.Error as exc:
+        logger.warning("[Node4 dual-shadow] 恢复影子状态库失败（降级空状态）: %s", exc)
+    finally:
+        conn.close()
+    return restored
+
+
+def _save_shadow_state(work_db: Path, state_db: Path) -> dict[str, int]:
+    """从本次临时库原子保存 v3 状态表到跨日影子状态库（不保存生产数据）。"""
+    state_db.parent.mkdir(parents=True, exist_ok=True)
+    tmp = state_db.with_name(state_db.name + ".tmp")
+    saved: dict[str, int] = {}
+    try:
+        if tmp.exists():
+            tmp.unlink()
+        conn = sqlite3.connect(str(tmp))
+        try:
+            conn.execute("ATTACH DATABASE ? AS work_db", (str(work_db),))
+            for table in SHADOW_STATE_TABLES:
+                schema_row = conn.execute(
+                    "SELECT sql FROM work_db.sqlite_master WHERE type='table' AND name=?",
+                    (table,),
+                ).fetchone()
+                if not schema_row or not schema_row[0]:
+                    continue
+                conn.execute(schema_row[0])
+                cursor = conn.execute(
+                    f'INSERT INTO main."{table}" SELECT * FROM work_db."{table}"'
+                )
+                saved[table] = int(cursor.rowcount) if cursor.rowcount >= 0 else 0
+            conn.commit()
+            conn.execute("DETACH DATABASE work_db")
+        finally:
+            conn.close()
+        os.replace(tmp, state_db)
+    except (OSError, sqlite3.Error) as exc:
+        logger.warning("[Node4 dual-shadow] 保存影子状态库失败（不影响本次观测）: %s", exc)
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+    return saved
 
 
 def _load_jsonl_rows(path: Path) -> list[dict[str, Any]]:
@@ -333,6 +426,7 @@ def run_dual_shadow(
     force: bool = False,
     allow_live_fetch: bool = False,
     raw_pool_jsonl: Optional[Path] = None,
+    shadow_state_db: Optional[Path] = None,
 ) -> dict[str, Any]:
     from src.got import catalyst_config
 
@@ -344,12 +438,14 @@ def run_dual_shadow(
 
     output_dir.mkdir(parents=True, exist_ok=True)
     source_db = _resolve_database_path()
+    state_db = Path(shadow_state_db) if shadow_state_db else _default_shadow_state_db()
 
     with tempfile.TemporaryDirectory(prefix="node4_v3_dual_") as tmp_name:
         tmp = Path(tmp_name)
         tmp_db = tmp / "shadow.db"
         trace_root = tmp / "trace"
         _copy_sqlite(source_db, tmp_db)
+        restored_state = _restore_shadow_state(state_db, tmp_db)
 
         raw_pool_rows = _load_jsonl_rows(raw_pool_jsonl) if raw_pool_jsonl else None
         old_db_env = os.environ.get("DATABASE_PATH")
@@ -371,6 +467,10 @@ def run_dual_shadow(
                     allow_live_fetch=allow_live_fetch,
                 )
             )
+            saved_state = _save_shadow_state(tmp_db, state_db)
+            report.setdefault("inputs", {})["shadow_state_db"] = str(state_db)
+            report["inputs"]["shadow_state_restored"] = dict(restored_state)
+            report["inputs"]["shadow_state_saved"] = dict(saved_state)
         finally:
             try:
                 from src.config import Config
@@ -400,6 +500,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--force", action="store_true", help="忽略 GOT_NODE4_V3_DUAL_SHADOW 与 mode 检查（人工补跑）")
     parser.add_argument("--allow-live-fetch", action="store_true", help="主跑 raw_news 为空时允许真实重新采集")
     parser.add_argument("--raw-pool-jsonl", type=Path, default=None, help="历史补跑注入 raw_pool.jsonl（替代 DB 窗口）")
+    parser.add_argument(
+        "--shadow-db",
+        type=Path,
+        default=None,
+        help="跨日影子状态库（默认 data/node4_v3_shadow.db；仅保存 v3 registry/slow_burn）",
+    )
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -423,6 +529,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             force=bool(args.force),
             allow_live_fetch=bool(args.allow_live_fetch),
             raw_pool_jsonl=args.raw_pool_jsonl,
+            shadow_state_db=args.shadow_db,
         )
     except Exception as exc:  # noqa: BLE001 — 影子失败不得影响主链
         logger.exception("[Node4 dual-shadow] 失败: %s", exc)
