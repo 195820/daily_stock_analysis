@@ -87,6 +87,19 @@ SHADOW_REGISTRY: dict[str, ShadowRecord] = {
         expiry="2027-01-31",
         note="回滚键：设 GOT_NODE4_V3_ENABLED=false 退回 v2；status=off 不触发 expired_gates()，生产启用前须通过 12-22 回放审计。",
     ),
+    "GOT_NODE4_V3_DUAL_SHADOW": ShadowRecord(
+        env="GOT_NODE4_V3_DUAL_SHADOW",
+        default="false",
+        kind="trace",
+        data_basis="replayable",
+        status="trace",
+        artifact="node4_v3_dual_shadow.json",
+        metric="v2/v3 逐板与行级 diff、快催化 Top5、wake 板零丢失；不改决策",
+        note=(
+            "影子期双跑：v2 主决策不变；GOT 完成后由独立脚本在临时 SQLite 副本跑 v3，"
+            "写 node4_v3_trace.json + node4_v3_dual_shadow.json。回滚设 false。"
+        ),
+    ),
     "GOT_THEME_LEDGER": ShadowRecord(
         env="GOT_THEME_LEDGER",
         default="off",

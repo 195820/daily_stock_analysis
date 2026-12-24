@@ -437,6 +437,8 @@ GOT_NODE4_V2_ENABLED = _env_bool("GOT_NODE4_V2_ENABLED", True)
 # Node 4 v3.0（2026-12-22）：三轨 + 一锚事件驱动情报引擎总开关（缺省 false）。
 # 依赖 v2 底座：仅 V2=1 且 V3=1 时解析为 v3；矩阵见 node4_mode()。
 GOT_NODE4_V3_ENABLED = _env_bool("GOT_NODE4_V3_ENABLED", False)
+# 影子期双跑（2026-12-24）：v2 保持主决策，独立脚本用隔离 DB 副本跑 v3 只写 diff trace。
+GOT_NODE4_V3_DUAL_SHADOW = _env_bool("GOT_NODE4_V3_DUAL_SHADOW", False)
 # 精排门槛（初值 0.18，待回放分位数最终标定）：低于该值的 direct 簇不产出 board_events。
 GOT_NODE4_V3_MIN_PRIORITY = _bounded_float(
     "GOT_NODE4_V3_MIN_PRIORITY",

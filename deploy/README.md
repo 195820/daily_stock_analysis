@@ -106,7 +106,7 @@ collector 失败则 GOT 不跑，避免陈旧 supply 兜底）。旧 `dsa-got.ti
 |---|---|
 | `deploy/systemd/dsa-pit-tdx.service` | `Type=oneshot`，`ExecStart=/opt/dsa/venv/bin/python scripts/archive_pit_tdx_snapshot.py --refresh`；按日归档 `block_gn.dat` 等 10 个 TDX 原始文件 + 派生成分表 |
 | `deploy/systemd/dsa-pit-tdx.timer` | `OnCalendar=Mon..Fri 13:15`，`AccuracySec=1s`，**不设 Persistent**（错过不补 stale 快照） |
-| `deploy/systemd/dsa-intraday-1330.service` | `Type=oneshot`，两步链：`scripts/collect_intraday_1330_snapshot.py --build-supply && /opt/dsa/venv/bin/python main.py --got`；写 fresh 13:30 快照 + 75 日 supply，随后跑完整 GOT（Phase 1+2）；`TimeoutStartSec=3600`、`MemoryMax=1400M` |
+| `deploy/systemd/dsa-intraday-1330.service` | `Type=oneshot`，三步链：`scripts/collect_intraday_1330_snapshot.py --build-supply && main.py --got && (scripts/run_node4_v3_dual_shadow.py || true)`；写 fresh 13:30 快照 + 75 日 supply，跑完整 GOT（Phase 1+2），归档后按 `GOT_NODE4_V3_DUAL_SHADOW` 在隔离库做 v3 双跑观测（失败不阻断 unit）；`TimeoutStartSec=3600`、`MemoryMax=1400M` |
 | `deploy/systemd/dsa-intraday-1330.timer` | `OnCalendar=Mon..Fri 13:30`，`AccuracySec=1s`，**不设 Persistent**（收盘后不得补 13:30 样本） |
 
 ```bash

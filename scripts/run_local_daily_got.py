@@ -57,6 +57,7 @@ ARCHIVE_SCRIPT = Path("scripts") / "archive_pit_tdx_snapshot.py"
 SUPPLY_SCRIPT = Path("scripts") / "build_defensive_supply.py"
 INTRADAY_SCRIPT = Path("scripts") / "collect_intraday_1330_snapshot.py"
 INTRADAY_30M_SCRIPT = Path("scripts") / "update_intraday_30m_store.py"
+DUAL_SHADOW_SCRIPT = Path("scripts") / "run_node4_v3_dual_shadow.py"
 INTRADAY_DIR = Path("data") / "intraday_1330"
 DAILY_ARCHIVE_ROOT = Path("data") / "got_daily"
 V5_ARTIFACT_NAMES = (
@@ -272,6 +273,34 @@ def _run_phase1(
         return asyncio.run(
             orchestrator.run(check_date=check_date, phase1_only=phase1_only)
         )
+
+
+def _run_v3_dual_shadow(as_of: str, repo_root: Path = ROOT) -> bool:
+    """主 GOT 完成后按 GOT_NODE4_V3_DUAL_SHADOW 触发 v3 双跑（失败不阻断）。"""
+    script = repo_root / DUAL_SHADOW_SCRIPT
+    if not script.is_file():
+        return False
+    try:
+        completed = subprocess.run(
+            [sys.executable, str(script), "--date", as_of],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+        )
+    except Exception as exc:  # noqa: BLE001 — 影子旁路失败不阻断主链
+        print(f"⚠️ Node 4 v3 双跑启动失败（已忽略）：{exc}", file=sys.stderr)
+        return False
+    if completed.stdout.strip():
+        print(completed.stdout.rstrip())
+    if completed.returncode != 0:
+        print(
+            f"⚠️ Node 4 v3 双跑失败（exit {completed.returncode}，不阻断主链）",
+            file=sys.stderr,
+        )
+        if completed.stderr.strip():
+            print(completed.stderr.strip()[-2000:], file=sys.stderr)
+        return False
+    return True
 
 
 def _intel_payload(intel: Any) -> dict:
@@ -535,6 +564,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.include_phase2:
         day_dir = repo_root / DAILY_ARCHIVE_ROOT / as_of.replace("-", "")
         print(f"- Phase 2 产物：{day_dir / 'portfolio_decision.json'}（摘要渲染仍为 Phase 1）")
+    _run_v3_dual_shadow(as_of, repo_root)
     return 0
 
 

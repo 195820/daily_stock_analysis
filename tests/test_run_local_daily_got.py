@@ -186,6 +186,7 @@ def _stub_main(monkeypatch):
     monkeypatch.setattr(runner, "_validate_supply_snapshot", lambda *a, **k: (True, "stub"))
     monkeypatch.setattr(runner, "_run_phase1", lambda *a, **k: SimpleNamespace())
     monkeypatch.setattr(runner, "_render_summary", lambda *a, **k: [])
+    monkeypatch.setattr(runner, "_run_v3_dual_shadow", lambda *a, **k: False)
     return runner, calls, labels
 
 

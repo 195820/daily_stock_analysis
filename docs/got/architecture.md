@@ -1,6 +1,6 @@
 # GOT 架构现状
 
-> 更新：2026-12-21。本文只描述当前代码实际实现；旧版失效架构与历史过程稿不再披露（见 [`archive/README.md`](archive/README.md)）。
+> 更新：2026-12-24。本文只描述当前代码实际实现；旧版失效架构与历史过程稿不再披露（见 [`archive/README.md`](archive/README.md)）。
 > 规则真源：[`../AGENTS.md`](../AGENTS.md)；配置说明：[`.env.example`](../../.env.example)。
 
 ## 1. 总览
@@ -86,6 +86,7 @@ GOT 是市场级多节点决策系统：Phase 1 并行/串行产出市场、板�
   - 兼容：`NewsContext` 新增 7 个可选字段（`feed_diagnostics/fast_catalysts/slow_burn_radar/commodity_snapshot/macro_only_cluster_ids/macro_only_normalized_titles/node4_v3_meta`）；v3 trace 落 `data/got_daily/YYYYMMDD/node4_v3_trace.json` 并登记 `archive.PRE_ARCHIVE_ARTIFACTS`；负面 `trigger_board` 先于外溢判定（停牌/权重缺失回退并记 trace），Node 7 `holdings_review` 在 alert 缺失明细时回退 L2/L3 文本且去重，保持 `adapter._ALERT_LEVELS` 不变。
 
   - 召回/选池复核修复（2026-12-23）：原型向量嵌入与簇文本嵌入并行启动并使用完整 15s deadline；`prototype_recall_for_clusters` 支持部分向量 cosine + 缺失卡词法补召回；精读池无成员向量簇补嵌（≤48、独立 ≤5s）；rank 前用 314 原型确定性词法预筛，48 池按 P2 16 / P3 12 / P4 余量配额 + 每主题族 cap 4（P1 绝对优先）截断；原型卡补充原油/布伦特/霍尔木兹与厄尔尼诺/大米/生物育种/粮食生产等主题语义词；精读 Prompt 明确农业政策/供给冲击与原油事件直连板块、不因海外产地或价格播报降为间接。
+  - 影子期双跑（2026-12-24，`GOT_NODE4_V3_DUAL_SHADOW=true`，缺省 false）：v2 主链路与 Node 6/7 决策完全不变；`dsa-intraday-1330.service` 在 `main.py --got` 归档后调用 `scripts/run_node4_v3_dual_shadow.py`，复制生产 SQLite 到临时目录、复用主跑 `node4_raw_news` 72h 窗口在隔离库跑 v3，写 `data/got_daily/YYYYMMDD/node4_v3_trace.json` + `node4_v3_dual_shadow.json`（逐板/行级/major/fast_catalysts/woken diff，`decision_impact=none`）。历史补跑可传 `--raw-pool-jsonl`；人工审核用 `python scripts/review_node4_v3_dual_shadow.py --days 15`，15 日 Top5 单盲评分复用 `scripts/eval_node4_v3_observational.py`。
 
 ### Node 5 情绪面（`src/got/nodes/sentiment_analysis.py`）
 输出 `SentimentContext`：情绪评分/阶段状态机、持续性、恐贪指数、分化与动量。旁路归档两类 JSON-safe 快照（缺失/异常 fail-open 为 `{}`）：
@@ -163,6 +164,7 @@ Node 7 v2.0 是薄壳编排层，不读取 Node 1–5 原始字段：
 | `GOT_NODE4_V3_ENABLED` | `false` | Node 4 v3.0 引擎（需 `V2=1` 且通过 12-22 离线回放；shadow_registry 已登记，回滚设 `false`） |
 | `GOT_NODE4_V3_MIN_PRIORITY` | `0.18` | v3 `PriorityScore` 精排门槛（待回放分位数标定） |
 | `GOT_NODE4_V3_DEEPREAD_MAX` | `48` | v3 精读池硬上限（6 批 × 8 簇，严格 2 波） |
+| `GOT_NODE4_V3_DUAL_SHADOW` | `false` | 影子期双跑只观测开关：v2 主决策不变，隔离库跑 v3 写 `node4_v3_dual_shadow.json`；回滚设 `false`（本地 `.env` 已开，ECS 待同步） |
 | `GOT_NODE4_PULL_MAX_BOARDS` | `40` | Node 4 Pull 板块上限 |
 | `GOT_NODE4_COMMODITY_HARD_EXCLUDE_PCT` | `8.0` | 商品期货硬排除幅度 |
 | `GOT_DEFENSIVE_SUPPLY_DATE` | 当日 | 回放/历史供数指定日期 |
@@ -177,6 +179,6 @@ Node 7 v2.0 是薄壳编排层，不读取 Node 1–5 原始字段：
 
 - 登记唯一真源：`src/got/shadow_registry.py`；机器检查：`scripts/check_shadow_registry.py --fail-on-expired`。
 - 当前生效 gate 影子：`GOT_HOLDINGS_LLM_REVIEW_SHADOW`（15–20 新鲜日对比触发后回撤规避与误杀率，缺省 1）。
-- 当前 trace：`GOT_THEME_LEDGER`（`theme_ledger.json` / `theme_watch_shadow`）、`GOT_ATTENTION_SHADOW`、`GOT_ANTIBIAS_SHADOW`、`GOT_AUDIT_ENABLED`；其余条目为 off / converted。
+- 当前 trace：`GOT_THEME_LEDGER`（`theme_ledger.json` / `theme_watch_shadow`）、`GOT_ATTENTION_SHADOW`、`GOT_ANTIBIAS_SHADOW`、`GOT_AUDIT_ENABLED`、`GOT_NODE4_V3_DUAL_SHADOW`（`node4_v3_dual_shadow.json` / `node4_v3_trace.json`）；其余条目为 off / converted。
 - `reasoning.md` 末尾「🧪 影子模式观测」只渲染主题观察提醒、持仓数据供给与 Node 7 持仓 LLM 复核影子。
-- 本版未新增影子条目；持仓入库建档 Agent 为生产链路（受 `GOT_HOLDINGS_ONBOARDING_AGENT` 开关控制），非影子模式。
+- 本版新增 Node 4 v3 双跑 trace（只读观测，非 gate 影子）；`GOT_NODE4_V3_ENABLED` 仍为 `off`；持仓入库建档 Agent 为生产链路（受 `GOT_HOLDINGS_ONBOARDING_AGENT` 开关控制），非影子模式。

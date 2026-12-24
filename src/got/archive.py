@@ -743,6 +743,8 @@ BOARD_NEWS_ATTRIBUTION_ARTIFACT = "board_news_attribution.json"
 NODE4_V2_TRACE_ARTIFACT = "node4_v2_trace.json"
 # Node 4 v3.0：三轨 + 一锚流水线 trace（pipeline 在归档前直写当日目录）。
 NODE4_V3_TRACE_ARTIFACT = "node4_v3_trace.json"
+# Node 4 v3.0 影子期双跑对比产物（v2 主决策，v3 只读观测）。
+NODE4_V3_DUAL_SHADOW_ARTIFACT = "node4_v3_dual_shadow.json"
 
 # 归档前直写当日目录、必须随原子替换搬运进 tmp 的产物（单一登记点）。
 # 新增此类旁挂文件时同时登记于此，否则同日后跑一次就会被删除（2026-10-30 实锤：
@@ -759,6 +761,7 @@ PRE_ARCHIVE_ARTIFACTS = (
     BOARD_NEWS_ATTRIBUTION_ARTIFACT,
     NODE4_V2_TRACE_ARTIFACT,
     NODE4_V3_TRACE_ARTIFACT,
+    NODE4_V3_DUAL_SHADOW_ARTIFACT,
     SHADOW_ATTENTION_ARTIFACT,
     SHADOW_SHORTLIST_QUOTA_ARTIFACT,
     "agent_run.json",

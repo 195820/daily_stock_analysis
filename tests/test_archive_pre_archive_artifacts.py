@@ -48,6 +48,7 @@ def _archive(base, run_date: date) -> None:
         arch.SHADOW_SHORTLIST_QUOTA_ARTIFACT,
         arch.THEME_LEDGER_ARTIFACT,
         arch.NODE4_V3_TRACE_ARTIFACT,
+        arch.NODE4_V3_DUAL_SHADOW_ARTIFACT,
     ],
 )
 def test_pre_archive_artifact_survives_atomic_replace(tmp_path, artifact):
