@@ -8,6 +8,7 @@
 - ``merge_positions``：全账户持仓合并视图（旧 ``_all_positions`` 语义）；
 - ``estimate_current_drawdown``：按持仓成本/市值估算当前回撤；
 - ``apply_drawdown_scaling``：回撤分级缩放仓位上限（含 20% 下限、不抬高上限）；
+- ``apply_position_buffer``：跨日目标仓位无交易缓冲带（Carver / Gârleanu-Pedersen）；
 - ``build_risk_plan``：装配 ``PortfolioRiskAssessment`` 与买入冻结判定；
 - ``compute_buy_budget``：仅用现金与目标仓位缺口计算买入预算（不含卖出回款）。
 
@@ -39,6 +40,10 @@ MAX_SINGLE_BOARD_PCT = 0.30
 
 # 回撤缩放后的仓位下限（不高于基础上限）
 DRAWDOWN_FLOOR = 0.20
+
+# 无交易缓冲带（Carver / Gârleanu-Pedersen）：目标仓位偏离前日超过半宽才调至带边缘
+POSITION_BUFFER_WIDTH = 0.08
+POSITION_BUFFER_ENV_KEY = "GOT_NODE7_POSITION_BUFFER"
 
 # 持续超配渐进降仓：市值 > 2x 有效仓位上限，连续 3 日后开始按 10%/日递减，累计上限 30%
 OVERWEIGHT_MULTIPLE = 2.0
@@ -257,8 +262,57 @@ def _resolve_risk_state_path(state_path: Optional[str | Path]) -> Path:
     return Path(RISK_STATE_PATH)
 
 
-def _load_overweight_state(path: Path, as_of: date) -> Optional[tuple[date, int]]:
-    """读取历史超配状态；任何异常/无效/未来日期均视作无状态（fail-open）。"""
+def get_position_buffer_width() -> float:
+    """读取无交易缓冲带半宽（环境变量覆盖，<=0 表示关闭，默认 0.08）。"""
+    raw = os.environ.get(POSITION_BUFFER_ENV_KEY)
+    if raw is None or not raw.strip():
+        return POSITION_BUFFER_WIDTH
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        return POSITION_BUFFER_WIDTH
+    if not math.isfinite(value):
+        return POSITION_BUFFER_WIDTH
+    return max(0.0, min(0.5, value))
+
+
+def apply_position_buffer(
+    target_limit: float,
+    prev_limit: Optional[float],
+    buffer_width: float = POSITION_BUFFER_WIDTH,
+) -> float:
+    """目标仓位无交易缓冲带：偏离超过 buffer_width 时才调整至带边缘。
+
+    - target_limit <= 0.0（硬停机/失败）直接穿透，不缓冲；
+    - prev_limit 缺失或 buffer_width <= 0 时原样返回。
+    """
+    target = min(1.0, max(0.0, _to_float(target_limit, 0.0)))
+    if (
+        target <= 0.0
+        or prev_limit is None
+        or not math.isfinite(buffer_width)
+        or buffer_width <= 0.0
+    ):
+        return target
+    prev = min(1.0, max(0.0, _to_float(prev_limit, target)))
+    if target > prev + buffer_width:
+        return min(1.0, max(0.0, target - buffer_width))
+    if target < prev - buffer_width:
+        return min(1.0, max(0.0, target + buffer_width))
+    return prev
+
+
+def _parse_optional_limit(raw_value: Any) -> Optional[float]:
+    if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
+        return None
+    val = float(raw_value)
+    if not math.isfinite(val) or val < 0.0 or val > 1.0:
+        return None
+    return val
+
+
+def _load_risk_state(path: Path, as_of: date) -> Optional[dict[str, Any]]:
+    """读取跨日风控状态（超配天数 + 缓冲仓位）；任何异常/未来日期 fail-open。"""
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
@@ -277,23 +331,41 @@ def _load_overweight_state(path: Path, as_of: date) -> Optional[tuple[date, int]
     streak_raw = raw.get("streak")
     if isinstance(streak_raw, bool) or not isinstance(streak_raw, (int, float)):
         return None
-    try:
-        streak_float = float(streak_raw)
-    except (TypeError, ValueError):
-        return None
+    streak_float = float(streak_raw)
     if not math.isfinite(streak_float) or streak_float < 0 or streak_float != int(streak_float):
         return None
-    return stored_date, int(streak_float)
+    return {
+        "as_of": stored_date,
+        "streak": int(streak_float),
+        "buffered_position_limit": _parse_optional_limit(raw.get("buffered_position_limit")),
+        "prev_buffered_position_limit": _parse_optional_limit(
+            raw.get("prev_buffered_position_limit")
+        ),
+    }
 
 
-def _save_overweight_state(path: Path, as_of: date, streak: int) -> None:
-    """原子落盘超配状态（临时文件 + os.replace）；失败静默忽略。"""
+def _save_risk_state(
+    path: Path,
+    as_of: date,
+    streak: int,
+    *,
+    buffered_position_limit: Optional[float] = None,
+    prev_buffered_position_limit: Optional[float] = None,
+) -> None:
+    """原子落盘风控状态（streak + 缓冲仓位；临时文件 + os.replace）；失败静默忽略。"""
     tmp_path: Optional[Path] = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        payload: dict[str, Any] = {"as_of": as_of.isoformat(), "streak": streak}
+        if buffered_position_limit is not None:
+            payload["buffered_position_limit"] = round(float(buffered_position_limit), 4)
+        if prev_buffered_position_limit is not None:
+            payload["prev_buffered_position_limit"] = round(
+                float(prev_buffered_position_limit), 4
+            )
         with open(tmp_path, "w", encoding="utf-8") as handle:
-            json.dump({"as_of": as_of.isoformat(), "streak": streak}, handle, ensure_ascii=False)
+            json.dump(payload, handle, ensure_ascii=False)
         os.replace(tmp_path, path)
     except Exception:
         if tmp_path is not None:
@@ -314,7 +386,8 @@ def build_risk_plan(
 
     - 权益无效（缺失/<=0/非有限）时不缩放回撤，并给出告警；
     - 当前市值超过有效仓位上限 -> 买入冻结（``buy_frozen``）；
-    - 提供 ``as_of`` 时追踪持续超配天数并 progressive 降仓；未提供时不做任何文件 IO；
+    - 提供 ``as_of`` 时应用目标仓位无交易缓冲带、追踪持续超配天数并 progressive 降仓；
+      未提供时不做任何文件 IO；
     - 无效快照一律 fail-open，不抛出。
     """
     if not isinstance(portfolio, dict):
@@ -327,7 +400,26 @@ def build_risk_plan(
 
     regime = _get_regime(unified)
     stop_loss_threshold = STOP_LOSS_BY_REGIME.get(regime, STOP_LOSS_BY_REGIME[_DEFAULT_REGIME])
-    base_position_limit = _get_position_limit(unified)
+    raw_base_position_limit = _get_position_limit(unified)
+
+    # 跨日风控状态（仅在提供 as_of 时读取；含无交易缓冲带与持续超配天数）
+    resolved_state_path: Optional[Path] = None
+    loaded_risk_state: Optional[dict[str, Any]] = None
+    prev_buffered_limit: Optional[float] = None
+    base_position_limit = raw_base_position_limit
+    if as_of is not None:
+        resolved_state_path = _resolve_risk_state_path(state_path)
+        loaded_risk_state = _load_risk_state(resolved_state_path, as_of)
+        if loaded_risk_state is not None:
+            if loaded_risk_state["as_of"] == as_of:
+                # 同日重跑幂等：沿用昨日基线
+                prev_buffered_limit = loaded_risk_state.get("prev_buffered_position_limit")
+            else:
+                prev_buffered_limit = loaded_risk_state.get("buffered_position_limit")
+        buffer_width = get_position_buffer_width()
+        base_position_limit = apply_position_buffer(
+            raw_base_position_limit, prev_buffered_limit, buffer_width
+        )
 
     warnings: list[str] = []
     if bool(portfolio.get("default_cash")):
@@ -371,15 +463,14 @@ def build_risk_plan(
     overweight_days = 0
     overweight_de_risk = False
     overweight_trim_fraction = 0.0
-    if as_of is not None:
-        resolved_state_path = _resolve_risk_state_path(state_path)
-        loaded_state = _load_overweight_state(resolved_state_path, as_of)
+    if as_of is not None and resolved_state_path is not None:
         if not is_overweight:
             overweight_days = 0
-        elif loaded_state is None:
+        elif loaded_risk_state is None:
             overweight_days = 1
         else:
-            stored_date, previous_streak = loaded_state
+            stored_date = loaded_risk_state["as_of"]
+            previous_streak = loaded_risk_state["streak"]
             if stored_date == as_of:
                 overweight_days = previous_streak if previous_streak > 0 else 1
             else:
@@ -390,7 +481,13 @@ def build_risk_plan(
                 OVERWEIGHT_TRIM_CAP,
                 OVERWEIGHT_TRIM_STEP * (overweight_days - OVERWEIGHT_STREAK_DAYS + 1),
             )
-        _save_overweight_state(resolved_state_path, as_of, overweight_days)
+        _save_risk_state(
+            resolved_state_path,
+            as_of,
+            overweight_days,
+            buffered_position_limit=base_position_limit,
+            prev_buffered_position_limit=prev_buffered_limit,
+        )
     if is_overweight:
         overweight_warning = (
             f"当前市值超过有效仓位上限的 {OVERWEIGHT_MULTIPLE:.0f} 倍"
@@ -415,6 +512,11 @@ def build_risk_plan(
         f"单板块上限 {MAX_SINGLE_BOARD_PCT:.0%}",
         f"单笔风险预算 {risk_budget:.1%}（派生展示值，当前未接线）",
     ]
+    if abs(base_position_limit - raw_base_position_limit) > 1e-4:
+        constraint_parts.insert(
+            2,
+            f"缓冲带平滑 {raw_base_position_limit:.0%}→{base_position_limit:.0%}",
+        )
     if equity_valid and current_drawdown > 0.05:
         constraint_parts.insert(
             2,

@@ -44,7 +44,7 @@ GOT 是市场级多节点决策系统：Phase 1 并行/串行产出市场、板�
 ## 2. Phase 1 节点
 
 ### Node 1 大盘（`src/got/nodes/market_analysis.py`）
-输出 `MarketContext`：趋势/波动率/攻击力、全局 regime、仓位上限与置信度。数据来自指数 K 线、宽度与 T-0 行情。盘中（如 13:30）T-0 指数 bar 尚未收盘时，量价指标口径由 `GOT_NODE1_INTRADAY_BAR_POLICY` 控制：缺省 `exclude` 剔除 T-0 未完成 bar；`scale` 按交易时段进度（13:30≈0.75）折算部分成交量；`keep` 沿用旧口径保留未完成 bar；非法值回退 `exclude`。`orchestrator` 将业务日 `as_of` 与 `bar_complete` 透传 Node 1/Node 2。
+输出 `MarketContext`：趋势/波动率/攻击力、全局 regime、仓位上限与置信度。数据来自指数 K 线、宽度与 T-0 行情。仓位上限采用两层结构：Layer 1 为 70/30 短长期混合相对波动率缩放（`[0.65, 1.20]`，长期基准取当日前 20 日滚动波动率中位数，不足 40 日回退 30%），Layer 2 为方向主轴 + 一致性放大的有向状态缩放（`[0.25, 0.95]`，修复 `broad_decline` 反向抬仓），最终 `position_limit` 裁剪至 `[0.20, 1.00]`；`attack_power` 风险分按 `[0.2, 1.0]` 归一化。`MarketContext` 显式落 `cross_index_consistency`（0 ~ 1）供标定脚本直读，旧归档缺省 `None` 时回退反推。盘中（如 13:30）T-0 指数 bar 尚未收盘时，量价指标口径由 `GOT_NODE1_INTRADAY_BAR_POLICY` 控制：缺省 `exclude` 剔除 T-0 未完成 bar；`scale` 按交易时段进度（13:30≈0.75）折算部分成交量；`keep` 沿用旧口径保留未完成 bar；非法值回退 `exclude`。`orchestrator` 将业务日 `as_of` 与 `bar_complete` 透传 Node 1/Node 2。
 
 ### Node 2 板块（`src/got/nodes/sector_analysis.py` → `src/got/node2/`）
 - 板块宇宙：314 个有效 `board_code`（108 叶级行业 + 206 概念；排除 21 父级与 4 风格 meta）。
@@ -119,7 +119,7 @@ GOT 是市场级多节点决策系统：Phase 1 并行/串行产出市场、板�
 Node 7 v2.0 是薄壳编排层，不读取 Node 1–5 原始字段：
 
 1. `adapter.Phase2InputAdapter`：只读提取 `market_regime` / `final_position_limit`、`node6_v5_meta.watch_alerts`、`confirmed_sectors` 的 actionable `sector_code`、PIT tier members、`defensive_supply["stocks"]`。
-2. `risk.build_risk_plan`：回撤分级缩放、负权益防护、买入冻结、单股 15% / 单板块 30% 硬上限；空账户无持仓且权益/现金 ≤0 时用 10 万元演示预算并标 `default_cash`。持续超配追踪：总市值 > 2× 有效仓位上限 × 总权益时累计连续天数（状态持久化至 `data/got_node7/risk_state.json`，可用 `GOT_NODE7_RISK_STATE_PATH` 覆盖；`as_of` 早于状态日期或文件异常 fail-open），连续 ≥3 交易日后由 `apply_overweight_trim` 启动渐进降仓（每日 10%，累计上限 30%，`reason_code=overweight_trim`）。
+2. `risk.build_risk_plan`：基础仓位上限先经无交易缓冲带（默认半宽 0.08，`GOT_NODE7_POSITION_BUFFER` 覆写，`<=0` 关闭，0.0 硬停机/失败直接穿透）平滑，再做回撤分级缩放、负权益防护、买入冻结、单股 15% / 单板块 30% 硬上限；空账户无持仓且权益/现金 ≤0 时用 10 万元演示预算并标 `default_cash`。持续超配追踪：总市值 > 2× 有效仓位上限 × 总权益时累计连续天数（状态持久化至 `data/got_node7/risk_state.json`，可用 `GOT_NODE7_RISK_STATE_PATH` 覆盖；`as_of` 早于状态日期或文件异常 fail-open），连续 ≥3 交易日后由 `apply_overweight_trim` 启动渐进降仓（每日 10%，累计上限 30%，`reason_code=overweight_trim`）。
 3. `holdings_review.review_holdings`：100% 确定性动作表（严格顺序：硬止损 EXIT > 时间止损 EXIT > 漂移超时 EXIT > reduce 减半/不足 1 手清仓 > 板块衰减减半/清仓 > 催化过期减半/清仓 > alert HOLD+冻结加仓 > hold）；时间维度含 `time_stop`（持有满 20 交易日且 `pnl<=0`）、`drift_timeout`（进入 `drift_watch` 满 5 交易日）、`sector_decay_*`（板块连续走弱 ≥3 交易日且浮亏）、`catalyst_stale_*`（thesis 绑定催化不在当日日历且浮亏）；thesis 四态状态机；局部 LLM 复核影子（只留痕）。硬止损清仓标的进入 5 交易日冷却（当日硬止损 + DB 近 5 交易日 `holding_exit`/`immediate` 有效清仓计划），由 `selector` 从候选中剔除；Phase 2 在持仓快照可靠时调用 `close_orphan_theses` 关闭已清仓的孤立 open thesis。
 4. `selector.select_candidates`：PIT 板块成分内纯本地粗选容量中军（先剔除 `defensive_supply` 排雷票与冷却标的）。
 5. `allocator.allocate`：等权整手配仓与下游兼容投影。
@@ -144,7 +144,7 @@ Node 7 v2.0 是薄壳编排层，不读取 Node 1–5 原始字段：
 | `data/aggregator_contexts/` | `persistence.py` | EMA 基线、前日 `UnifiedContext`、时序监控 |
 | `data/got_timeseries/ths_hot_sector_history.json` | `node2/data.py`（写）、`nodes/sentiment_analysis.py`（读） | 同花顺板块热度按日快照（最近 30 日；Node 5 输出最新快照） |
 | `data/got_timeseries/hard_sentiment_series.json` | `nodes/sentiment_analysis.py` | 硬情绪序列（最近 30 日；Node 5 输出最近 ≤10 日） |
-| `data/got_node7/risk_state.json` | `node7/risk.py` | Node 7 持续超配连续天数状态（`as_of` / `streak`；可由 `GOT_NODE7_RISK_STATE_PATH` 覆盖） |
+| `data/got_node7/risk_state.json` | `node7/risk.py` | Node 7 持续超配连续天数与仓位缓冲状态（`as_of` / `streak` / `buffered_position_limit` / `prev_buffered_position_limit`；可由 `GOT_NODE7_RISK_STATE_PATH` 覆盖） |
 | `data/got_node4/board_prototypes_314.json` | `scripts/build_board_prototypes_314.py` | 314 板块语义原型卡（PIT 成分股 + 13:30 float_mv Top10、别名、家族主题词；本地生成并纳入 ECS 数据同步清单） |
 | `data/got_node4/embed_cache_v3.sqlite` | `news_retrieval.EmbedCacheV3` | Node 4 v3 跨日 embedding 缓存（sha1(text) 键 + 30 天淘汰） |
 | `data/got_node4/replay/20261222/` | `scripts/replay_node4_v3.py` | ECS 12-22 实盘 raw_pool/30d ledger 快照 + GPT-Ada fixture + 离线回放报告（本地审计资产，不入 git） |
@@ -173,7 +173,8 @@ Node 7 v2.0 是薄壳编排层，不读取 Node 1–5 原始字段：
 | `GOT_HOLDING_PRIMARY_BOARD_READ` | `1` | 持仓主驱动板读取开关；`=0` 回退 `unknown_primary`，不触发 L2 板块级硬告警 |
 | `GOT_HOLDINGS_ONBOARDING_AGENT` | `1` | Node 7 持仓入库建档 Agent；`=0` 关闭建档 LLM 调用（回滚） |
 | `GOT_BOARD_OHLCV_CACHE_PATH` | `data/_replay/board_ohlcv_cache.json` | 板块 OHLCV 缓存路径（主驱动板归因与建档 Agent 读取） |
-| `GOT_NODE7_RISK_STATE_PATH` | `data/got_node7/risk_state.json` | Node 7 持续超配渐进降仓状态文件路径 |
+| `GOT_NODE7_RISK_STATE_PATH` | `data/got_node7/risk_state.json` | Node 7 跨日风控状态文件路径（超配 streak + 缓冲仓位） |
+| `GOT_NODE7_POSITION_BUFFER` | `0.08` | Node 7 目标仓位无交易缓冲带半宽（`<=0` 关闭；0.0 目标直接穿透） |
 
 ## 7. 影子与观测
 

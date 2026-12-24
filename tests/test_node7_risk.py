@@ -333,7 +333,14 @@ def test_overweight_streak_progresses_trim_and_same_day_is_idempotent(tmp_path):
         if day >= 3:
             assert any("渐进降仓" in warning for warning in plan.warnings)
         saved = json.loads(state_path.read_text(encoding="utf-8"))
-        assert saved == {"as_of": as_of.isoformat(), "streak": day}
+        expected_saved = {
+            "as_of": as_of.isoformat(),
+            "streak": day,
+            "buffered_position_limit": 0.5,
+        }
+        if day >= 2:
+            expected_saved["prev_buffered_position_limit"] = 0.5
+        assert saved == expected_saved
 
         # 同一交易日重复运行：幂等，不重复累加（必须在推进到下一交易日之前）
         rerun = build_risk_plan(
@@ -370,6 +377,8 @@ def test_overweight_streak_resets_when_no_longer_overweight(tmp_path):
     assert json.loads(state_path.read_text(encoding="utf-8")) == {
         "as_of": "2026-12-05",
         "streak": 0,
+        "buffered_position_limit": 0.5,
+        "prev_buffered_position_limit": 0.5,
     }
 
     restart = build_risk_plan(
@@ -411,6 +420,7 @@ def test_invalid_or_future_state_is_fail_open(tmp_path, payload):
     assert json.loads(state_path.read_text(encoding="utf-8")) == {
         "as_of": "2026-12-10",
         "streak": 1,
+        "buffered_position_limit": 0.5,
     }
 
 
@@ -448,6 +458,8 @@ def test_state_path_env_override_is_used(tmp_path, monkeypatch):
     assert json.loads(env_state.read_text(encoding="utf-8")) == {
         "as_of": "2026-12-02",
         "streak": 2,
+        "buffered_position_limit": 0.5,
+        "prev_buffered_position_limit": 0.5,
     }
     assert not (tmp_path / "data" / "got_node7" / "risk_state.json").exists()
 

@@ -191,7 +191,12 @@ class MarketContext(BaseModel):
     )
     mid_small_cap: StyleSignal
     large_cap: StyleSignal
-    position_limit: float = Field(..., ge=0.0, le=1.5, description="仓位上限（新版：0.2 ~ 1.5）")
+    position_limit: float = Field(
+        ...,
+        ge=0.0,
+        le=1.5,
+        description="仓位上限（当前公式输出 0.2 ~ 1.0；上界 1.5 兼容旧归档）",
+    )
     confidence: float = Field(..., ge=0.0, le=1.0)
     key_levels: KeyLevels
     reasoning: Optional[str] = None
@@ -205,17 +210,21 @@ class MarketContext(BaseModel):
         description="市场宽度（涨跌家数）: {up_count, down_count, limit_up_count, limit_down_count}",
     )
     # 三层仓位系统中间值（用于调试和透明度）
+    cross_index_consistency: Optional[float] = Field(
+        default=None,
+        description="跨指数方向一致性（0 ~ 1，标定/回放直读；旧归档缺省 None）",
+    )
     realized_volatility: Optional[float] = Field(
         default=None,
         description="实现波动率（年化，用于波动率调整）",
     )
     vol_adjusted_position: Optional[float] = Field(
         default=None,
-        description="波动率调整后仓位（Layer 1 输出）。**参考值，当前不参与 `final_position_limit`**",
+        description="相对波动率缩放因子（Layer 1 输出，0.65 ~ 1.20，参与计算 position_limit）",
     )
     regime_scale: Optional[float] = Field(
         default=None,
-        description="状态缩放因子（Layer 2 输出，0.2 ~ 1.0）。**参考值，当前不参与 `final_position_limit`**",
+        description="有方向状态缩放因子（Layer 2 输出，0.25 ~ 0.95，参与计算 position_limit）",
     )
 
 

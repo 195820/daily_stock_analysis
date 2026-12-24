@@ -333,7 +333,7 @@ class MarketAnalysisNode:
         regime_metadata = tech_growth.get("regime_metadata", {})
         confidence = self._calculate_confidence(cross_consistency, timeframe_got, regime_metadata)
 
-        # Step 8: 仓位上限计算（依赖 cross_consistency）
+        # Step 8: 仓位上限计算（依赖 cross_consistency 与 tech_growth 方向分）
         # 使用创业板指的收盘价作为价格历史（代表成长股波动率）
         price_history = index_data.get("399006.SZ", pd.Series()).get("close")
         position_details = self._calculate_position_limit_v2(
@@ -342,6 +342,7 @@ class MarketAnalysisNode:
             large_trend=large_cap.get("trend", "neutral"),
             price_history=price_history,
             cross_index_consistency=cross_consistency,
+            tech_score=tech_growth.get("score"),
         )
         position_limit = position_details["position_limit"]
 
@@ -391,6 +392,7 @@ class MarketAnalysisNode:
             ),
             today_change=today_change,
             market_breadth=breadth_data,
+            cross_index_consistency=cross_consistency,
             realized_volatility=position_details.get("realized_volatility"),
             vol_adjusted_position=position_details.get("vol_adjusted_position"),
             regime_scale=position_details.get("regime_scale"),
@@ -416,7 +418,7 @@ class MarketAnalysisNode:
         attack_power 合成：
         - 动量分: tech_score (-1~1) → (score+1)/2
         - mini-GOT 分: unified_score (-1~1) → (unified_score+1)/2
-        - 风险分: position_limit (0.2~1.5) → 归一化
+        - 风险分: position_limit (0.2~1.0) → 归一化
         - 暴跌 override: 最弱指数 < -3% 时强制压低到 0.15（防守优先）
         """
         # 1. 基础攻击力：技术面 + mini-GOT 加权
@@ -427,9 +429,9 @@ class MarketAnalysisNode:
         base_power = 0.5 * momentum_power + 0.5 * mini_power
 
         # 2. 风险状态：position_limit 反映风险预算（越低压仓越保守）
-        # position_limit 范围约 [0.2, 1.5]，映射到 0~1
+        # A 股多头无杠杆 position_limit 范围 [0.2, 1.0]，映射到 0~1
         pos_limit = float(position_limit or 0.5)
-        risk_power = min(max((pos_limit - 0.2) / 1.3, 0.0), 1.0)
+        risk_power = min(max((pos_limit - 0.2) / 0.8, 0.0), 1.0)
 
         # 3. 合成攻击力（动量 50% + 风险预算 50%）
         attack_power = 0.5 * base_power + 0.5 * risk_power
@@ -761,72 +763,101 @@ class MarketAnalysisNode:
 
         return max(0.05, annualized_vol)  # 最低 5%
 
+    def _estimate_long_run_volatility(
+        self,
+        price_series: Optional[pd.Series],
+        lookback_days: int = 20,
+        min_history: int = 40,
+        default_vol: float = 0.30,
+    ) -> float:
+        """估计长期基准波动率（严格因果：仅使用当日前历史滚动波动率的中位数）。
+
+        避免照搬美股 15% 固定目标波动率导致 A 股成长指数长期贴死地板。
+        数据长度不足时回退至 A 股成长风格常态波动率 30%。
+        """
+        if price_series is None or len(price_series) < min_history:
+            return default_vol
+
+        log_returns = np.log(price_series / price_series.shift(1)).dropna()
+        # 严格排除最新一日，避免前视/自含偏差
+        prior_returns = log_returns.iloc[:-1]
+        if len(prior_returns) < lookback_days + 5:
+            return default_vol
+
+        rolling_vol = prior_returns.rolling(lookback_days).std().dropna() * np.sqrt(252)
+        if len(rolling_vol) == 0:
+            return default_vol
+
+        median_vol = float(rolling_vol.median())
+        if not np.isfinite(median_vol) or median_vol <= 0:
+            return default_vol
+        return max(0.10, median_vol)
+
     def _calculate_volatility_adjusted_position(
         self,
         realized_vol: float,
-        target_vol: float = 0.15,
+        target_vol: Optional[float] = None,
+        short_weight: float = 0.70,
     ) -> float:
-        """
-        波动率目标制：仓位 = target_vol / realized_vol
+        """相对波动率缩放（短长期 70/30 混合，无杠杆多头口径）。
 
-        核心思想：波动率高时降低仓位，波动率低时提高仓位，保持组合风险恒定
-
-        参考：Moreira & Muir (2017)
+        核心思想：将短期实现波动率与标的自身长期中位波动率混合（Carver / Menaldo 70/30），
+        常态下锚定 1.0x，仅在波动率显著高于自身常态时温和压缩（下限 0.65x，上限 1.20x），
+        避免牛市放量上涨时因波动率抬升被压死在 0.5x 地板。
 
         Args:
-            realized_vol: 实现波动率（年化）
-            target_vol: 目标波动率（默认 15%）
+            realized_vol: 短期实现波动率（年化）
+            target_vol: 长期基准波动率（缺省 0.30）
+            short_weight: 短期波动率混合权重（默认 0.70）
 
         Returns:
-            position_scale: 0.5 ~ 1.5
+            position_scale: 0.65 ~ 1.20
         """
         if realized_vol <= 0:
             return 1.0
 
-        scale = target_vol / realized_vol
+        anchor_vol = float(target_vol) if (target_vol is not None and target_vol > 0) else 0.30
+        blended_vol = short_weight * realized_vol + (1.0 - short_weight) * anchor_vol
+        if blended_vol <= 0:
+            return 1.0
 
-        # 限制范围：0.5x ~ 1.5x（提高最低限制，避免高波动时仓位过低）
-        return clip(scale, 0.5, 1.5)
+        scale = anchor_vol / blended_vol
+        return clip(scale, 0.65, 1.20)
 
     def _calculate_regime_scaling(
         self,
         timeframe_got: TimeframeGOTResult,
         cross_index_consistency: float,
+        tech_score: Optional[float] = None,
     ) -> float:
-        """
-        状态感知缩放：连续函数替代二元判定
+        """有方向的状态感知缩放（修复无方向一致性在 broad_decline 时反向抬仓的问题）。
 
-        参考：
-        - AlgoKing "Dynamic Position Sizing with Kelly + Regime"
-        - MSCI "Adaptive Multi-Factor Allocation"
-
-        核心思想：根据多个因子的置信度加权平均，输出 0.2 ~ 1.0 的连续缩放因子
+        机制：
+        - 以方向分（tech_score 与 timeframe unified_score 均值）为主轴；
+        - 一致性（时间框架置信度 + 跨指数一致性）只用于放大当前方向的强弱：
+          多头高一致 → 抬高仓位；中性/分化 → 保持中性基准 0.60；空头高一致 → 压低至 0.25~0.35。
 
         Args:
             timeframe_got: 时间框架 GOT 结果
             cross_index_consistency: 跨指数一致性（0 ~ 1）
+            tech_score: 科技成长综合技术分（-1 ~ 1，缺省回退 unified_score）
 
         Returns:
-            regime_scale: 0.2 ~ 1.0（永远不会归零）
+            regime_scale: 0.25 ~ 0.95
         """
-        # 因子 1: 时间框架一致性（0 ~ 1）
-        tf_factor = timeframe_got.timeframe_confidence
+        tf_factor = clip(float(timeframe_got.timeframe_confidence), 0.0, 1.0)
+        cross_factor = clip(float(cross_index_consistency), 0.0, 1.0)
+        tf_score = clip(float(timeframe_got.unified_score), -1.0, 1.0)
+        if tech_score is None:
+            direction = tf_score
+        else:
+            direction = 0.5 * clip(float(tech_score), -1.0, 1.0) + 0.5 * tf_score
 
-        # 因子 2: 跨指数一致性（0 ~ 1）
-        cross_factor = cross_index_consistency
+        consensus = 0.5 * tf_factor + 0.5 * cross_factor
+        signed_strength = direction * (0.5 + 0.5 * consensus)
+        regime_scale = 0.60 + 0.45 * signed_strength
 
-        # 因子 3: 方向强度（unified_score 映射到 0.3 ~ 1.0）
-        score = timeframe_got.unified_score
-        direction_factor = clip((score + 1.0) / 2.0, 0.3, 1.0)
-
-        # 加权平均（置信度加权）
-        regime_scale = (
-            tf_factor * 0.40 +
-            cross_factor * 0.30 +
-            direction_factor * 0.30
-        )
-
-        return clip(regime_scale, 0.2, 1.0)
+        return clip(regime_scale, 0.25, 0.95)
 
     def _calculate_position_limit_v2(
         self,
@@ -835,46 +866,47 @@ class MarketAnalysisNode:
         large_trend: str,
         price_history: Optional[pd.Series] = None,
         cross_index_consistency: float = 0.5,
+        tech_score: Optional[float] = None,
     ) -> dict:
-        """
-        新版仓位上限：两层决策系统
+        """新版仓位上限：两层决策系统（680 日全周期样本外滚动标定）。
 
-        Layer 1: 波动率调整 → 保持风险恒定
-        Layer 2: 状态感知缩放 → 适应市场环境
-
-        参考：
-        - Moreira & Muir (2017), "The Impact of Volatility Targeting"
-        - AlgoKing "Dynamic Position Sizing with Kelly + Regime"
+        Layer 1: 相对波动率调整（70/30 短长期混合，基准为历史滚动波动率中位数）
+        Layer 2: 有方向的状态感知缩放（方向为主轴，一致性放大符号）
 
         Args:
             timeframe_got: 时间框架 GOT 结果
             mid_trend: 中期趋势（未使用，保留兼容性）
             large_trend: 长期趋势（未使用，保留兼容性）
-            price_history: 价格历史（用于波动率估计）
+            price_history: 价格历史（用于短期与长期波动率估计）
             cross_index_consistency: 跨指数一致性
+            tech_score: 科技成长综合技术分（可选）
 
         Returns:
-            dict: {position_limit, realized_volatility, vol_adjusted_position, regime_scale}
+            dict: {position_limit, realized_volatility, long_run_volatility,
+                   vol_adjusted_position, regime_scale}
         """
-        # Layer 1: 波动率调整
+        # Layer 1: 相对波动率调整（严格因果长期中位数锚定）
         realized_vol = self._estimate_realized_volatility(price_history)
-        vol_adjusted = self._calculate_volatility_adjusted_position(realized_vol)
+        long_run_vol = self._estimate_long_run_volatility(price_history)
+        vol_adjusted = self._calculate_volatility_adjusted_position(
+            realized_vol,
+            target_vol=long_run_vol,
+        )
 
-        # Layer 2: 状态感知缩放
+        # Layer 2: 有方向的状态感知缩放
         regime_scale = self._calculate_regime_scaling(
             timeframe_got,
             cross_index_consistency,
+            tech_score=tech_score,
         )
 
-        # 基础仓位 = 波动率调整 × 状态缩放
-        position_limit = vol_adjusted * regime_scale
-
-        # 限制范围：0.2 ~ 1.5
-        position_limit = clip(position_limit, 0.2, 1.5)
+        # 基础仓位 = 相对波动率调整 × 有向状态缩放（多头无杠杆限制在 0.20 ~ 1.00）
+        position_limit = clip(vol_adjusted * regime_scale, 0.20, 1.00)
 
         return {
             "position_limit": position_limit,
             "realized_volatility": realized_vol,
+            "long_run_volatility": long_run_vol,
             "vol_adjusted_position": vol_adjusted,
             "regime_scale": regime_scale,
         }
