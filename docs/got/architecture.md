@@ -164,7 +164,7 @@ Node 7 v2.0 是薄壳编排层，不读取 Node 1–5 原始字段：
 | `GOT_NODE4_V3_ENABLED` | `false` | Node 4 v3.0 引擎（需 `V2=1` 且通过 12-22 离线回放；shadow_registry 已登记，回滚设 `false`） |
 | `GOT_NODE4_V3_MIN_PRIORITY` | `0.18` | v3 `PriorityScore` 精排门槛（待回放分位数标定） |
 | `GOT_NODE4_V3_DEEPREAD_MAX` | `48` | v3 精读池硬上限（6 批 × 8 簇，严格 2 波） |
-| `GOT_NODE4_V3_DUAL_SHADOW` | `false` | 影子期双跑只观测开关：v2 主决策不变，隔离库跑 v3 写 `node4_v3_dual_shadow.json`；回滚设 `false`（本地 `.env` 已开，ECS 待同步） |
+| `GOT_NODE4_V3_DUAL_SHADOW` | `false` | 影子期双跑只观测开关：v2 主决策不变，隔离库跑 v3 写 `node4_v3_dual_shadow.json`；回滚设 `false`（2026-12-24 本地与 ECS `.env` 均已开） |
 | `GOT_NODE4_PULL_MAX_BOARDS` | `40` | Node 4 Pull 板块上限 |
 | `GOT_NODE4_COMMODITY_HARD_EXCLUDE_PCT` | `8.0` | 商品期货硬排除幅度 |
 | `GOT_DEFENSIVE_SUPPLY_DATE` | 当日 | 回放/历史供数指定日期 |

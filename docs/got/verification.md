@@ -11,7 +11,7 @@
 | `GOT_ATTENTION_SHADOW` | trace / forward_only | trace | 新热榜元数据多平台同题抽检；纯观测 |
 | `GOT_ANTIBIAS_SHADOW` | trace / backtestable | trace | 反偏见层 `counter_thesis` 留痕；纯观测 |
 | `GOT_AUDIT_ENABLED` | trace / n/a | trace | `--got-audit` 只读复盘，不是决策 gate |
-| `GOT_NODE4_V3_DUAL_SHADOW` | trace / replayable | trace（缺省 `false`；本地 `.env` 已设 `true`，ECS 待同步） | 主 v2 不变，隔离 SQLite 副本跑 v3 落 `node4_v3_dual_shadow.json` + `node4_v3_trace.json`（逐板/行级/woken diff，`decision_impact=none`）；15 交易日双跑审核 + Top5 单盲 A/B/C；回滚设 `false` |
+| `GOT_NODE4_V3_DUAL_SHADOW` | trace / replayable | trace（缺省 `false`；2026-12-24 本地与 ECS `.env` 均已设 `true`） | 主 v2 不变，隔离 SQLite 副本跑 v3 落 `node4_v3_dual_shadow.json` + `node4_v3_trace.json`（逐板/行级/woken diff，`decision_impact=none`）；15 交易日双跑审核 + Top5 单盲 A/B/C；回滚设 `false` |
 
 已关闭/已退役（不再计转正天数）：`AGENT_STOCK_REVIEW_SHADOW`、`INTRADAY_GATE_SHADOW`、`GOT_REGIME_JUMP_SHADOW`、`GOT_FAMILY_EMBED_FALLBACK`、`GOT_NEWS_SHORTLIST_QUOTA`、`SECTOR_ALIGN_SHADOW`。机器检查：
 
@@ -125,7 +125,7 @@ python scripts/check_shadow_registry.py --fail-on-expired
 
 ## 2026-12-24 Node 4 v3 影子期双跑
 
-- **实现**：新增 `GOT_NODE4_V3_DUAL_SHADOW`（缺省 `false`，`shadow_registry.py` 登记 `kind=trace/status=trace`，artifact `node4_v3_dual_shadow.json`）与 `scripts/run_node4_v3_dual_shadow.py`。`GOT_NODE4_V3_ENABLED` 仍保持 `false`；v2 主链路与 Node 6/7 决策不变。`dsa-intraday-1330.service` 在 `main.py --got` 成功后调用 runner（失败不阻断 unit）；runner 复制生产 SQLite 到临时目录、复用主跑 `node4_raw_news` 72h 窗口（空窗口/历史补跑可用 `--raw-pool-jsonl`），在隔离库运行 v3，写 `node4_v3_trace.json` + `node4_v3_dual_shadow.json`，`node4_v3_dual_shadow.json` 已登记 `archive.PRE_ARCHIVE_ARTIFACTS`。本地 `.env` 已设置 `GOT_NODE4_V3_DUAL_SHADOW=true`；代码尚未 commit/sync 到 ECS。
+- **实现**：新增 `GOT_NODE4_V3_DUAL_SHADOW`（缺省 `false`，`shadow_registry.py` 登记 `kind=trace/status=trace`，artifact `node4_v3_dual_shadow.json`）与 `scripts/run_node4_v3_dual_shadow.py`。`GOT_NODE4_V3_ENABLED` 仍保持 `false`；v2 主链路与 Node 6/7 决策不变。`dsa-intraday-1330.service` 在 `main.py --got` 成功后调用 runner（失败不阻断 unit）；runner 复制生产 SQLite 到临时目录、复用主跑 `node4_raw_news` 72h 窗口（空窗口/历史补跑可用 `--raw-pool-jsonl`），在隔离库运行 v3，写 `node4_v3_trace.json` + `node4_v3_dual_shadow.json`，`node4_v3_dual_shadow.json` 已登记 `archive.PRE_ARCHIVE_ARTIFACTS`。本地 `.env` 已设置 `GOT_NODE4_V3_DUAL_SHADOW=true`；2026-12-24 已提交 `dfa4a8b` 并同步 ECS（33 个运行时文件 + `board_prototypes_314.json` + systemd unit），ECS `.env` 已设 `GOT_NODE4_V3_DUAL_SHADOW=true`（`GOT_NODE4_V3_ENABLED` 未启用、`node4_mode()=v2`），自 13:30 定时链起生效。
 - **12-22 样本端到端演练**（`--raw-pool-jsonl data/got_node4/replay/20261222/raw_pool.jsonl`，输出 `data/got_node4/dual_shadow/20261222/`）：v2 主链 59 板/108 行/51 major；v3 33 板/62 行（`status=normal`，`window_items=2259`，`clusters=1957`，精读 48 事件，`direct=20 / indirect=18 / macro_only=10`，`major_events=18`，`fast_catalysts=5`，`rerank.candidates=15 / llm_used=true`，runtime 8/8 ok）。**880312/880361/880710 三唤醒板 `v3_present` 全命中、`v3_missing=[]`、`zero_loss=true`**；`review.auto_status=ok`、`decision_impact=none`。stage `62.6s`（embed 1.44s / deepread 20.56s / rerank 0.52s），进程 wall ~73s。
 - **每日审核文件**（`data/got_daily/YYYYMMDD/`）：
   - `node4_v3_dual_shadow.json`：主审核入口（`primary`、`shadow`、`board_diff`、`row_diff`、`major_events_diff`、`woken_boards`、`fast_catalysts`、`review.flags/auto_status`）。
@@ -145,7 +145,7 @@ python scripts/check_shadow_registry.py --fail-on-expired
 2. **Node 7 持仓 LLM 复核影子**：按 `GOT_HOLDINGS_LLM_REVIEW_SHADOW` 判据积累 15–20 个新鲜交易日；缺省关闭键 `=0` 零 LLM 调用。
 3. **30m 13:30 增量性能（可选口径）**：241s > 150s 门禁；D2 方案 B 切换后不再作为生产缺省依赖，仅在显式 `--vol-surge-mode 30m` / 离线 parity 场景评估。
 4. **2026-12-21 四包 ECS 上线步骤与回滚**：上线前备份 `data/stock_analysis.db`（首次启动将幂等迁移 `trade_plans.base_quantity` 与 `holding_thesis_snapshots` 新建档列）；ECS 首次无缓存先运行 `scripts/build_board_ohlcv_cache.py` 全量首建（已有缓存则跑 `scripts/update_board_ohlcv_cache.py` 增量），确认 `data/_replay/board_ohlcv_cache.json` 最新日期未落后于 10 自然日过期阈值，再启用 `dsa-board-ohlcv.timer`（Mon..Fri 13:05，错开 13:15 PIT 与 13:30 GOT）；回滚设 `GOT_HOLDINGS_ONBOARDING_AGENT=0` 关闭建档 Agent 的 LLM 调用、`GOT_NODE4_V2_ENABLED=0` 回退 Node 4 旧链路；上线后观察 Node 4 trace/metrics 的 `unmapped_rate` 与 `feed_detail`（`root_coverage` / `history_gap_days`）。本次未在 ECS 执行同步、定时器重启与真实 LLM 在线调用。
-5. **Node 4 v3.0 影子期双跑与 15 日观察**：本地已开启 `GOT_NODE4_V3_DUAL_SHADOW=true` 并完成 12-22 隔离样本验证；ECS 部署前仍需备份 DB、同步代码/`data/got_node4/board_prototypes_314.json`/systemd unit 并设置 env（`GOT_NODE4_V3_ENABLED=false` 保持），随后连续 15 交易日按本页「2026-12-24 Node 4 v3 影子期双跑」检查清单审阅 `node4_v3_dual_shadow.json`，并用 `scripts/eval_node4_v3_observational.py` 做 Top5 单盲 A/B/C 评审（固定分母 75，C 档误报率观察基线 <10%）；通过后再评估是否切 `GOT_NODE4_V3_ENABLED=true`。任何阶段回滚只需保持/恢复 `GOT_NODE4_V3_ENABLED=false` 或设 `GOT_NODE4_V3_DUAL_SHADOW=false`。
+5. **Node 4 v3.0 影子期双跑与 15 日观察**：本地已开启 `GOT_NODE4_V3_DUAL_SHADOW=true` 并完成 12-22 隔离样本验证；`dfa4a8b` 已提交并同步 ECS（代码/`board_prototypes_314.json`/systemd unit/env 已到位，`GOT_NODE4_V3_ENABLED=false` 保持），自 2026-12-24 13:30 起连续 15 交易日按本页「2026-12-24 Node 4 v3 影子期双跑」检查清单审阅 `node4_v3_dual_shadow.json`，并用 `scripts/eval_node4_v3_observational.py` 做 Top5 单盲 A/B/C 评审（固定分母 75，C 档误报率观察基线 <10%）；通过后再评估是否切 `GOT_NODE4_V3_ENABLED=true`。任何阶段回滚只需保持/恢复 `GOT_NODE4_V3_ENABLED=false` 或设 `GOT_NODE4_V3_DUAL_SHADOW=false`。
 
 ## 口径提醒
 
