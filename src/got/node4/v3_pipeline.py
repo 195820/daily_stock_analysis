@@ -260,8 +260,16 @@ def _normalize_short_title(node: Any, title: Any) -> str:
 def _fetch_global_tech_items() -> list[dict[str, Any]]:
     """显式 global_tech RSS 取片（48h 上限 30 条，fail-open）。"""
     try:
-        from src.got.intelligence_service import fetch_intelligence_items
+        from src.got.intelligence_service import (
+            fetch_intelligence_items,
+            initialize_builtin_sources,
+        )
 
+        # 影子隔离库的 _fetch_news 被绕过时，也确保内置海外源已注册/失效源已停用。
+        try:
+            initialize_builtin_sources()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[Node 4 v3] intelligence 源初始化失败（继续采集）: %s", exc)
         items = fetch_intelligence_items(days=2, market="global")
         return [dict(item) for item in (items or []) if isinstance(item, Mapping)]
     except Exception as exc:  # noqa: BLE001
