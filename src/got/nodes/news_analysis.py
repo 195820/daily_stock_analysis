@@ -1487,6 +1487,10 @@ class NewsAnalysisNode:
         去重策略：标题相似度 ≥0.6 视为同一事件，复用 _deduplicate_news() 逻辑。
         同一事件多次出现时：mention_count += 1，更新 last_seen，追加 sources_seen。
         as_of：业务日（回放/补跑不读墙钟日）；命中历史相似事件时复用其 event_id/first_seen。
+
+        持久化边界先按 event_id 折叠同批多板块副本（node4_events 无 board 列，
+        一行代表一个逻辑事件），再按 event_id 精确命中（近 7 天 + 全表 IN 兜底），
+        未命中才做标题相似度匹配；避免同批同主键重复 INSERT 导致整批事务回滚。
         """
         if not events:
             return
@@ -1495,24 +1499,61 @@ class NewsAnalysisNode:
             db = DatabaseManager()
             today = as_of or date.today()
 
+            # 先补全稳定 ID，再按 event_id 折叠同批多板块副本：node4_events 是事件级表，
+            # 同一逻辑事件在本批出现多次时只应处理一次，避免 count/trajectory 按板块放大。
+            for event in events:
+                if not getattr(event, "event_id", None):
+                    event.event_id = self._generate_event_id(
+                        event.title, event.source_type or "unknown", today,
+                    )
+
+            def _priority(ev: NewsEvent) -> tuple[float, float]:
+                return (
+                    float(ev.confidence) if ev.confidence is not None else -1.0,
+                    self._impact_to_score(ev.impact_level),
+                )
+
+            deduped: Dict[str, NewsEvent] = {}
+            for event in events:
+                key = str(event.event_id)
+                previous = deduped.get(key)
+                if previous is None or _priority(event) > _priority(previous):
+                    deduped[key] = event
+            unique_events = list(deduped.values())
+
             with db.get_session() as session:
                 # 加载最近 7 天的历史事件用于去重（以业务日为上界）
                 historical_events = self._load_historical_events_from_db(session, days=7, as_of=today)
+                records_by_id: Dict[str, Node4EventRecord] = {
+                    hist_event.event_id: hist_event for hist_event in historical_events
+                }
+                # 窗口外兜底：同日重跑/补跑或显式稳定 ID 仍按主键精确命中更新，不重复 INSERT。
+                batch_ids = list(deduped.keys())
+                for start in range(0, len(batch_ids), 400):
+                    chunk = batch_ids[start:start + 400]
+                    rows = session.query(Node4EventRecord).filter(
+                        Node4EventRecord.event_id.in_(chunk)
+                    ).all()
+                    for row in rows:
+                        records_by_id[row.event_id] = row
 
-                for event in events:
-                    # 在历史事件中查找相似事件
-                    matched_event_id = None
-                    db_event = None
-                    for hist_event in historical_events:
-                        similarity = SequenceMatcher(None, event.title, hist_event.title).ratio()
-                        if similarity >= 0.6:
-                            matched_event_id = hist_event.event_id
-                            db_event = hist_event
-                            break
+                created_count = 0
+                updated_count = 0
+                for event in unique_events:
+                    event_id = str(event.event_id)
+                    db_event = records_by_id.get(event_id)
+                    if db_event is None:
+                        # 精确 ID 未命中再按标题相似度做跨日合并
+                        for hist_event in historical_events:
+                            similarity = SequenceMatcher(None, event.title, hist_event.title).ratio()
+                            if similarity >= 0.6:
+                                db_event = hist_event
+                                break
 
-                    if matched_event_id:
+                    if db_event is not None:
                         # 复用历史身份：本次运行日不得重写 event_id/first_seen
-                        event.event_id = matched_event_id
+                        event.event_id = db_event.event_id
+                        records_by_id.setdefault(db_event.event_id, db_event)
                         if getattr(db_event, "first_seen", None):
                             event.first_seen = str(db_event.first_seen)
                         # A-P0-7: mention_count 改为跨日才增（按日去重）
@@ -1540,6 +1581,7 @@ class NewsAnalysisNode:
                         trajectory.append(sentiment_value)
                         db_event.set_sentiment_trajectory(trajectory[-7:])  # 保留最近 7 天
                         db_event.updated_at = datetime.utcnow()
+                        updated_count += 1
                     else:
                         # 创建新事件（稳定 ID 已在 Step 3.0 生成，缺失时按业务日补）
                         event_id = event.event_id or self._generate_event_id(
@@ -1561,12 +1603,17 @@ class NewsAnalysisNode:
                         db_event.set_sources_seen([event.source_type] if event.source_type else [])
                         db_event.set_sentiment_trajectory([self._sentiment_to_float(event.sentiment)])
                         session.add(db_event)
+                        records_by_id[event_id] = db_event
+                        created_count += 1
 
                 # 更新所有事件的生命周期状态
-                self._update_lifecycle_states(session)
+                self._update_lifecycle_states(session, today=today)
                 session.commit()
 
-            logger.info("[Node 4] 事件持久化完成: %d 个事件", len(events))
+            logger.info(
+                "[Node 4] 事件持久化完成: %d 个事件（去重后 %d，新增 %d，更新 %d）",
+                len(events), len(unique_events), created_count, updated_count,
+            )
 
         except Exception as e:
             logger.error("[Node 4] 事件持久化失败: %s", e, exc_info=True)
@@ -1864,9 +1911,11 @@ class NewsAnalysisNode:
 
     def _load_historical_events_from_db(self, session, days: int = 7, as_of: Optional[date] = None) -> List[Node4EventRecord]:
         """从 SQLite 加载最近 N 天的事件（用于去重和 LLM prompt 注入）。"""
-        cutoff_date = (as_of or date.today()) - timedelta(days=days)
+        today = as_of or date.today()
+        cutoff_date = today - timedelta(days=days)
         return session.query(Node4EventRecord).filter(
-            Node4EventRecord.last_seen >= cutoff_date
+            Node4EventRecord.last_seen >= cutoff_date,
+            Node4EventRecord.last_seen <= today,
         ).order_by(Node4EventRecord.mention_count.desc()).all()
 
     def _load_historical_events_for_prompt(self, days: int = 7) -> List[Dict[str, Any]]:
@@ -1892,7 +1941,7 @@ class NewsAnalysisNode:
             logger.error("[Node 4] 加载历史事件失败: %s", e, exc_info=True)
             return []
 
-    def _update_lifecycle_states(self, session) -> None:
+    def _update_lifecycle_states(self, session, today: Optional[date] = None) -> None:
         """批量更新事件的生命周期状态。
 
         状态机：
@@ -1902,7 +1951,7 @@ class NewsAnalysisNode:
         - fading: last_seen < today 且 mention_count 较峰值下降 >50%
         - archived: last_seen < today - 7 days
         """
-        today = date.today()
+        today = today or date.today()
         events = session.query(Node4EventRecord).all()
 
         for event in events:
